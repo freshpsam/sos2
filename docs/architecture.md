@@ -90,7 +90,7 @@ own programs are the engine, `/bin/sos2-browser`, one process per open page, the
 | --- | --- |
 | `/bin`, `/apps`, `/fonts`, `/certs` | Read-only system resources |
 | `/system`, `/firmware` | Kernel-only system resources |
-| `/settings` | Kernel-only Wi-Fi and clock settings, and the battery's count across a restart |
+| `/settings` | The desktop's Wi-Fi and clock settings, VNC password and battery count across restarts |
 | `/data`, `/tmp` | The process's profile: its files and temporary files |
 | `/data/www` | The browser's local website, `https://www.sos2.local/` |
 | `/data/saved/` | The browser's last saved cookies and web storage (packs and a manifest) |
@@ -290,15 +290,19 @@ SOS2 starts its VNC server automatically at boot (`kernel/net/remote_desktop.c`,
 RFB 3.8 on TCP port 5900). Connect a viewer on the same network using the
 address on the Wi-Fi screen and the password on the desktop's top bar.
 The Wi-Fi screen also shows the address on Ethernet. The button shows
-**VNC WAIT** until secure randomness is ready. Tap it to turn the server
+**VNC WAIT** while the password is being prepared. Tap it to turn the server
 off for this boot. Tap **REMOTE** to turn it back on. A status line beside
 the button names the connected viewer.
 
 - The viewer's mouse button is a finger and its wheel scrolls. Its keys are
   a keyboard's: it sends characters, which become the US layout's keys that
   pages are told.
-- The default boot password has eight random capital letters and digits.
-  Turning the server back on generates a fresh password.
+- On first use, SOS2 generates eight random capital letters and digits.
+  With persistent storage it saves them before accepting a viewer and reuses
+  them on later boots. Filer shows the file at `/data/settings/vnc`. SOS2
+  replaces a malformed password record and retries temporary storage errors.
+  Turning VNC off and on keeps the same password. A RAM-only session keeps
+  its password until shutdown.
 - One viewer at a time: a new one that knows the password takes the place
   of the last. Only addresses on the device's own subnet connect, and after
   a wrong password nothing connects for 2 s.
@@ -319,8 +323,9 @@ the button names the connected viewer.
 - In QEMU, `RUN_ARGS='--remote-port 5900'` forwards port 5900 on localhost
   to the guest for `make run`, `make x64-run` and `make x86-run`. For an
   unattended session, `make run` and `make x86-run` also accept
-  `RUN_ARGS='--remote PASSWORD'`. This supplies the boot password
-  (`sos2.remote=PASSWORD`) and forwards port 5900 by default.
+  `RUN_ARGS='--remote PASSWORD'`. This overrides the password for that boot
+  (`sos2.remote=PASSWORD`) and forwards port 5900 by default. The next
+  normal boot uses the device's own password.
   With virgl, a viewer needs CPU frames. Pages opened while a viewer is
   connected present them. A page already open gives up its GPU until it is
   opened again.

@@ -34,8 +34,12 @@ bool fs_persistent_ready(void);
 bool fs_session_only(void);
 
 /* Desktop-only settings. Call on the serialized I/O worker; never a user path. */
-enum fs_setting { FS_SETTING_WIFI, FS_SETTING_CLOCK, FS_SETTING_BATTERY, FS_SETTING_COUNT };
+enum fs_setting {
+    FS_SETTING_WIFI, FS_SETTING_CLOCK, FS_SETTING_BATTERY, FS_SETTING_VNC, FS_SETTING_COUNT
+};
 
+/* Returns the byte count, USER_ENOENT for a missing record, or USER_EFBIG
+ * when the stored record exceeds capacity. */
 int32_t fs_settings_read(enum fs_setting, void *, unsigned capacity);
 int32_t fs_settings_write(enum fs_setting, const void *, unsigned size);
 /* profile: "browser", "updater" or "apps/<id>", below /profiles; created as

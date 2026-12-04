@@ -2,6 +2,7 @@
 #include "des.h"
 #include "display.h"
 #include "fdt.h"
+#include "fs.h"
 #include "network.h"
 #include "page_host.h"
 #include "pixel_frame.h"
@@ -10,8 +11,8 @@
 #include "lwip/netif.h"
 #include "lwip/tcp.h"
 
-/* The VNC server (remote_desktop.h). Everything runs on CPU 0 in the network
- * poll: lwIP's callbacks only take connections and their bytes.
+/* The VNC server (remote_desktop.h). CPU 0 runs the protocol in the network
+ * poll. Its I/O worker reads and saves the device password.
  *
  * The viewer is sent 16-pixel tiles. The display's damage only says where to
  * look: the server keeps a copy of what the viewer has (the shadow, held
@@ -49,6 +50,7 @@ enum {
     TILE_BYTES_MAX = 12 + 1 + TILE * TILE * 4,
     SCROLLS = 4,
     HANDSHAKE_US = 10000000,
+    PASSWORD_RETRY_US = 30000000,
     /* After a wrong password nothing may connect for this long: 27^8
      * passwords, a guess every two seconds. */
     REFUSAL_US = 2000000,
@@ -102,11 +104,15 @@ struct copy {
     struct user_pixel_rect from, to;
 };
 
+static const char password_characters[] = "ACDEFHJKLMNPRTUVWXY23456789";
+
 static struct {
     const struct framebuffer *desktop;
     unsigned width, columns, tiles;
     bool on; /* requested, even while waiting for a password */
+    enum { LOAD_PASSWORD, GENERATE_PASSWORD, SAVE_PASSWORD, PASSWORD_READY } password_state;
     char password[REMOTE_PASSWORD_MAX + 1];
+    uint64_t password_retry;
     struct tcp_pcb *listener;
     uint64_t now, refused_until;
     struct client clients[CLIENTS];
@@ -815,7 +821,7 @@ static err_t accepted(void *argument, struct tcp_pcb *pcb, err_t error) {
     for (unsigned i = 0; i < CLIENTS && !c; ++i)
         if (state.clients[i].phase == FREE) c = &state.clients[i];
     const struct netif *interface = netif_default;
-    if (!state.password[0] || !c || !interface || state.now < state.refused_until ||
+    if (!remote_desktop_password()[0] || !c || !interface || state.now < state.refused_until ||
         !ip4_addr_net_eq(ip_2_ip4(&pcb->remote_ip), netif_ip4_addr(interface),
                          netif_ip4_netmask(interface)))
         return ERR_MEM;
@@ -856,24 +862,63 @@ static void listen(void) {
 static bool generate_password(void) {
     /* Eight characters from 27 letters and digits that read distinctly
      * on the desktop. Each 16-bit draw selects one character. */
-    static const char characters[] = "ACDEFHJKLMNPRTUVWXY23456789";
     uint32_t words[REMOTE_PASSWORD_MAX / 2];
     if (!network_random_words(words, REMOTE_PASSWORD_MAX / 2)) return false;
-    for (unsigned i = 0; i < REMOTE_PASSWORD_MAX; ++i)
-        state.password[i] =
-            characters[(words[i / 2] >> (16 * (i & 1)) & 0xffff) * (sizeof(characters) - 1) >> 16];
+    for (unsigned i = 0; i < REMOTE_PASSWORD_MAX; ++i) {
+        unsigned draw = words[i / 2] >> (16 * (i & 1)) & 0xffff;
+        state.password[i] = password_characters[draw * (sizeof(password_characters) - 1) >> 16];
+    }
     state.password[REMOTE_PASSWORD_MAX] = 0;
     return true;
+}
+
+bool remote_desktop_settings_pending(void) {
+    return state.on &&
+           (state.password_state == LOAD_PASSWORD || state.password_state == SAVE_PASSWORD) &&
+           loop_time_us() >= state.password_retry;
+}
+
+/* The I/O worker also rechecks before saving: a valid password can be
+ * provisioned while generation waits for entropy or a write is retried. */
+void remote_desktop_settings_service(void) {
+    bool saving = state.password_state == SAVE_PASSWORD;
+    if (!saving && state.password_state != LOAD_PASSWORD) return;
+    char stored[REMOTE_PASSWORD_MAX];
+    int size = fs_settings_read(FS_SETTING_VNC, stored, sizeof(stored));
+    if (size < 0 && size != USER_ENOENT && size != USER_EFBIG) goto retry;
+
+    bool valid = size == REMOTE_PASSWORD_MAX;
+    for (unsigned i = 0; valid && i < sizeof(stored); ++i)
+        valid = memchr(password_characters, stored[i], sizeof(password_characters) - 1);
+    if (valid && (!saving || memcmp(stored, state.password, sizeof(stored)))) {
+        memcpy(state.password, stored, sizeof(stored));
+        state.password[sizeof(stored)] = 0;
+    } else if (!saving) {
+        state.password_state = GENERATE_PASSWORD;
+        return;
+    } else if (fs_settings_write(FS_SETTING_VNC, state.password, sizeof(stored))) {
+        /* A failed device sync can leave our own candidate readable in cache.
+         * Retry the save before showing it or accepting a viewer. */
+        goto retry;
+    }
+    state.password_state = PASSWORD_READY;
+    page_host_redraw();
+    return;
+
+retry:
+    state.password_retry = loop_time_us() + PASSWORD_RETRY_US;
 }
 
 void remote_desktop_poll(uint64_t now, bool addressed) {
     if (!state.desktop) return;
     state.now = now;
-    /* Enable requests wait for randomness. A quick off/on can leave the old
-     * listener here until this poll, but disabling cleared its password. */
-    if (state.on && !state.password[0] && generate_password()) page_host_redraw();
-    if (state.password[0] && !state.listener) listen();
-    if (!state.password[0] && state.listener) {
+    if (state.on && state.password_state == GENERATE_PASSWORD && generate_password()) {
+        state.password_state = fs_persistent_ready() ? SAVE_PASSWORD : PASSWORD_READY;
+        if (state.password_state == PASSWORD_READY) page_host_redraw();
+    }
+    bool enabled = remote_desktop_password()[0] != 0;
+    if (enabled && !state.listener) listen();
+    if (!enabled && state.listener) {
         (void)tcp_close(state.listener);
         state.listener = 0;
     }
@@ -881,10 +926,10 @@ void remote_desktop_poll(uint64_t now, bool addressed) {
         struct client *c = &state.clients[i];
         if (c->phase == FREE) continue;
         bool waited = c != state.viewer && now >= c->deadline;
-        for (unsigned n = 0; n < STEP_MESSAGES && state.password[0] && addressed && !waited &&
+        for (unsigned n = 0; n < STEP_MESSAGES && enabled && addressed && !waited &&
                              !c->failed && message(c);
              ++n) { }
-        if (!state.password[0] || !addressed || waited || c->failed) drop(c);
+        if (!enabled || !addressed || waited || c->failed) drop(c);
     }
     if (state.viewer) {
         flush();
@@ -912,7 +957,9 @@ static char *address_text(char *out, const ip4_addr_t *address) {
     return out;
 }
 
-const char *remote_desktop_password(void) { return state.on ? state.password : ""; }
+const char *remote_desktop_password(void) {
+    return state.on && state.password_state == PASSWORD_READY ? state.password : "";
+}
 
 bool remote_desktop_status(char out[REMOTE_STATUS_MAX]) {
     if (!state.on || ip4_addr_isany_val(state.shown_peer)) return false;
@@ -927,9 +974,7 @@ bool remote_desktop_viewing(void) { return state.viewer != 0; }
 bool remote_desktop_set(bool on) {
     if (!state.desktop) return !on;
     if (!on) {
-        memset(state.password, 0, sizeof(state.password));
-        /* The poll owns the close. Re-enabling before it runs must still
-         * retire every connection admitted with the previous password. */
+        /* The poll owns the close. A quick off/on still ends these sessions. */
         for (unsigned i = 0; i < CLIENTS; ++i) state.clients[i].failed = true;
     }
     state.on = on;
@@ -938,9 +983,12 @@ bool remote_desktop_set(bool on) {
 
 void remote_desktop_boot(const char *bootargs) {
     if (!state.desktop) return;
-    if (boot_argument_copy(bootargs, "sos2.remote=", state.password, sizeof(state.password)) &&
-        !state.password[0])
-        panic("invalid sos2.remote boot argument");
+    if (boot_argument_copy(bootargs, "sos2.remote=", state.password, sizeof(state.password))) {
+        if (!state.password[0]) panic("invalid sos2.remote boot argument");
+        state.password_state = PASSWORD_READY;
+    } else {
+        state.password_state = fs_persistent_ready() ? LOAD_PASSWORD : GENERATE_PASSWORD;
+    }
     state.on = true;
     page_host_redraw();
 }

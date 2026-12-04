@@ -62,7 +62,7 @@ Every other program sees its own [profile](architecture.md#storage) as
 | `/data/profiles/browser/saved` | The browser's saved cookies and web storage (packs and a manifest) |
 | `/data/profiles/apps/<id>`  | What the app `<id>` sees as `/data`                       |
 | `/data/profiles/updater`    | The updater's `/data`                                     |
-| `/data/settings`            | The kernel's Wi-Fi, clock and battery files, and a reserve of space for them |
+| `/data/settings`            | The kernel's Wi-Fi, clock, battery and VNC settings, and a reserve of space for them |
 | `/tmp`                      | The temporary volume from its root: `profiles`, as above  |
 | `/tmp/profiles/browser/state.sqlite3` | The browser's live cookie and web storage database |
 | `/bin`, `/apps`, `/fonts`, `/certs`, `/system`, `/firmware` | The boot files            |

@@ -8,9 +8,9 @@
 
 /* The desktop seen and used from another computer on the same network: a VNC
  * server (RFB 3.8, RFC 6143) on TCP port 5900. It starts automatically
- * with a fresh password on the desktop's top bar. The button turns it off
- * or back on with another password. A new viewer that knows the password
- * takes the place of the last.
+ * with the device's password on the desktop's top bar. The same button turns
+ * it off or back on. A viewer that knows the password can take the place of
+ * the last.
  *
  * VNC's password check is DES, and nothing after it is encrypted: for a
  * network whose computers are trusted. Only addresses on the device's own
@@ -20,11 +20,13 @@ enum { REMOTE_DESKTOP_PORT = 5900, REMOTE_PASSWORD_MAX = 8, REMOTE_STATUS_MAX = 
 /* desktop: the desktop's composition, XRGB8888 and never turned, which the
  * viewer is shown; the viewer's pointer names its pixels. */
 void remote_desktop_init(const struct framebuffer *desktop);
-/* Enable at boot. sos2.remote=PASSWORD supplies a password of 1 to 8
- * characters for unattended runs. Otherwise the network poll generates it. */
+/* Enable at boot. sos2.remote=PASSWORD overrides the device's saved password
+ * for this boot. A device without a saved password generates one. */
 void remote_desktop_boot(const char *bootargs);
-/* Enable or disable the server. The network poll generates a fresh password
- * when enabled and drops the viewer when disabled. Enabling needs a desktop. */
+/* Load/save the device password on the serialized I/O worker. */
+bool remote_desktop_settings_pending(void);
+void remote_desktop_settings_service(void);
+/* Enable or disable the server. Disabling drops the viewer. */
 bool remote_desktop_set(bool on);
 /* Enabled, including while the password is pending. */
 bool remote_desktop_on(void);
@@ -32,7 +34,7 @@ bool remote_desktop_on(void);
  * composition holds (QEMU's virgl shows GPU frames past it; a page open
  * there gives up its GPU, for as long as it stays open). */
 bool remote_desktop_viewing(void);
-/* The password, or "" while waiting for randomness or turned off. */
+/* The password, or "" while it is being prepared or the server is off. */
 const char *remote_desktop_password(void);
 /* The desktop's status line while a viewer is connected, with its address;
  * false without one. The address a viewer connects to is in the Wi-Fi

@@ -76,7 +76,7 @@ static struct fs_pool *pools;
 
 /* One data volume and one temporary volume. The data volume holds kernel
  * settings, and both hold one directory per profile, which is that profile's
- * /data or /tmp:   /settings/{wifi,clock,battery,reserve}
+ * /data or /tmp:   /settings/{wifi,clock,battery,vnc,reserve}
  *                  /profiles/browser/ (every web page), /profiles/apps/<id>/
  * Paths are canonical and cannot climb out of a profile's directory, so
  * nothing inside a profile is hidden. The data volume is littlefs, on the
@@ -429,10 +429,11 @@ bool fs_persistent_ready(void) { return !session_only && volumes[DATA].mounted; 
 
 bool fs_session_only(void) { return session_only; }
 
-static const char *const setting_paths[FS_SETTING_COUNT] = {"/settings/wifi", "/settings/clock",
-                                                            "/settings/battery"};
+static const char *const setting_paths[FS_SETTING_COUNT] = {
+    "/settings/wifi", "/settings/clock", "/settings/battery", "/settings/vnc"};
 static const char *const pending_paths[FS_SETTING_COUNT] = {
-    "/settings/wifi.pending", "/settings/clock.pending", "/settings/battery.pending"};
+    "/settings/wifi.pending", "/settings/clock.pending", "/settings/battery.pending",
+    "/settings/vnc.pending"};
 
 int32_t fs_settings_read(enum fs_setting key, void *out, unsigned capacity) {
     if ((unsigned)key >= FS_SETTING_COUNT) return USER_EINVAL;
@@ -445,13 +446,14 @@ int32_t fs_settings_read(enum fs_setting key, void *out, unsigned capacity) {
     int result = lfs_file_opencfg(&v->fs, &file, setting_paths[key], LFS_O_RDONLY, &config);
     if (result) return result == LFS_ERR_CORRUPT ? USER_EIO : result;
     lfs_soff_t size = lfs_file_size(&v->fs, &file);
-    if (size < 0 || size > (lfs_soff_t)capacity) result = USER_EIO;
+    if (size < 0) result = USER_EIO;
+    else if (size > (lfs_soff_t)capacity) result = USER_EFBIG;
     else {
         result = lfs_file_read(&v->fs, &file, out, (unsigned)size);
         if (result != size) result = USER_EIO;
     }
     int closed = lfs_file_close(&v->fs, &file);
-    if (result >= 0 && closed) result = USER_EIO;
+    if (closed) result = USER_EIO;
     volatile unsigned char *wipe = cache;
     for (unsigned i = 0; i < sizeof(cache); ++i) wipe[i] = 0;
     return result;

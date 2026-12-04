@@ -614,6 +614,11 @@ int32_t network_call(unsigned pid, struct vm_space *space, unsigned call, user_p
     return (int32_t)bytes;
 }
 
-bool network_service_pending(void) { return wifi_setup_pending(); }
+bool network_service_pending(void) {
+    return wifi_setup_pending() || remote_desktop_settings_pending();
+}
 
-void network_service_work(void *argument) { wifi_setup_service(argument); }
+void network_service_work(void *argument) {
+    if (remote_desktop_settings_pending()) remote_desktop_settings_service();
+    else wifi_setup_service(argument);
+}

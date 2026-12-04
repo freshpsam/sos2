@@ -293,7 +293,7 @@ def main():
                              "as on the phone and the tablet (default: pa or pipewire when one runs, else none)")
     parser.add_argument("--remote", metavar="PASSWORD",
                         help="use this VNC password of 1-8 characters at boot and forward the server to "
-                             "localhost (--remote-port). By default SOS2 generates a password on the desktop")
+                             "localhost (--remote-port). The desktop shows the device's saved or generated password")
     parser.add_argument("--remote-port", type=int, metavar="PORT",
                         help="this computer's port that reaches SOS2's remote desktop, for this computer alone "
                              "(default: 5900 with --remote, else none)")
