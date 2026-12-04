@@ -80,6 +80,10 @@ void audio_poll(void) {
         online = device.poll();
         return;
     }
+    audio_discard(due);
+}
+
+void audio_discard(uint64_t due) {
     for (unsigned i = 0; i < STREAMS; ++i) {
         struct stream *s = &streams[i];
         if (s->queue && !s->paused) consume(s, s->count < due ? s->count : (uint32_t)due);

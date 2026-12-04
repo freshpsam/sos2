@@ -41,6 +41,11 @@ enum {
 
 /* MSM8974's controller from cold, its card clock at 400 kHz. */
 bool sdhci_start(struct sdhci *);
+/* Park an idle host with bus power retained. Ungate restores register
+ * access; sdhci_clock then restarts the card at the required rate. */
+void sdhci_gate(struct sdhci *);
+void sdhci_gate_branches(struct sdhci *);
+bool sdhci_ungate(struct sdhci *);
 /* The card clock at 400 kHz or 50 MHz, stopped meanwhile; or GCC's rate
  * alone, which a host changing its own timing around it sets. */
 bool sdhci_clock(struct sdhci *, bool fast);

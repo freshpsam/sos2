@@ -48,7 +48,8 @@ static struct sdhci host = {
 
 /* busy: inside a transfer, which the service worker may have left waiting
  * (its yield) while the main loop runs. */
-static bool ready, failed, busy;
+static bool ready, failed, busy, gated;
+static uint64_t gate_at;
 static uint32_t sector_count;
 static uint8_t ext_csd[512] __attribute__((aligned(4)));
 
@@ -122,6 +123,7 @@ static bool adopt(const struct platform_devices *devices, uint64_t *sectors) {
     if (!ready) {
         if (failed || busy || !devices || !devices->nexus5_hammerhead) return false;
         busy = true;
+        gated = false; /* sdhci_start takes back the bootloader's branches */
         ready = sdhci_start(&host) && card();
         failed = !ready;
         busy = false;
@@ -135,9 +137,28 @@ static bool serving(void) { return ready; }
 
 bool nexus5_emmc_idle(void) { return !busy; }
 
-static bool read_sector(uint64_t sector, void *data) {
-    if (!ready || busy || sector >= sector_count) return false;
+void nexus5_emmc_poll(void) {
+    if (failed || busy || gated || loop_time_us() < gate_at) return;
+    /* A RAM boot can reach the desktop without adopting the controller.
+     * Its card clock is already off, but both bootloader branches are on. */
+    if (ready) sdhci_gate(&host);
+    else sdhci_gate_branches(&host);
+    gated = true;
+}
+
+static bool begin_transfer(void) {
+    if (!ready || busy) return false;
+    if (gated) {
+        if (!sdhci_ungate(&host) || !sdhci_clock(&host, true)) return stop();
+        gated = false;
+    }
+    gate_at = loop_time_us() + 100000;
     busy = true;
+    return true;
+}
+
+static bool read_sector(uint64_t sector, void *data) {
+    if (sector >= sector_count || !begin_transfer()) return false;
     bool done = sdhci_data(&host, 17, (uint32_t)sector, R1_ERRORS, data, 512, 1, false);
     busy = false;
     return done || stop();
@@ -147,17 +168,15 @@ static bool read_sector(uint64_t sector, void *data) {
  * (one sector is CMD17's: CMD18 would leave the card sending). */
 static bool read_sectors(uint64_t sector, void *data, unsigned count) {
     if (count == 1) return read_sector(sector, data);
-    if (!ready || busy || !count || sector >= sector_count || count > sector_count - sector)
+    if (!count || sector >= sector_count || count > sector_count - sector || !begin_transfer())
         return false;
-    busy = true;
     bool done = sdhci_data(&host, 18, (uint32_t)sector, R1_ERRORS, data, 512, count, false);
     busy = false;
     return done || stop();
 }
 
 static bool write_sector(uint64_t sector, const void *data) {
-    if (!ready || busy || sector >= sector_count) return false;
-    busy = true;
+    if (sector >= sector_count || !begin_transfer()) return false;
     bool done = sdhci_data(&host, 24, (uint32_t)sector, R1_ERRORS, (uint8_t *)(uintptr_t)data, 512,
                            1, true) ||
                 stop();
@@ -171,10 +190,9 @@ static bool write_sector(uint64_t sector, const void *data) {
  * as one read is CMD17's). */
 static bool write_sectors(uint64_t sector, const void *data, unsigned count) {
     if (count == 1) return write_sector(sector, data);
-    if (!ready || busy || !count || count > 8 || sector >= sector_count ||
-        count > sector_count - sector)
+    if (!count || count > 8 || sector >= sector_count || count > sector_count - sector ||
+        !begin_transfer())
         return false;
-    busy = true;
     bool done = sdhci_data(&host, 25, (uint32_t)sector, R1_ERRORS, (uint8_t *)(uintptr_t)data, 512,
                            count, true) ||
                 stop();
@@ -184,8 +202,7 @@ static bool write_sectors(uint64_t sector, const void *data, unsigned count) {
 }
 
 static bool flush(void) {
-    if (!ready || busy) return false;
-    busy = true;
+    if (!begin_transfer()) return false;
     bool done = card_ready();
     busy = false;
     return done;

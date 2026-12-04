@@ -11,6 +11,9 @@ struct net_device {
     void (*poll)(void (*receive)(const void *, unsigned));
     bool (*send)(const void *, unsigned);
     void (*stop)(void);
+    /* Absolute time of a timed receiver's next service, or NULL for a NIC
+     * whose hardware RX ring needs regular main-loop polls. */
+    uint64_t (*next_poll)(void);
     uint8_t mac[6];
     uint32_t rx_packets, tx_packets;
 };

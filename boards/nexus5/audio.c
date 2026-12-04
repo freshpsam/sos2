@@ -1,6 +1,7 @@
 #include "audio.h"
 #include "nexus5.h"
 #include "platform.h"
+#include "process.h"
 
 /* The Nexus 5's loudspeaker, played as the stock system plays it: PCM
  * through the audio DSP (adsp.c, apr.c, q6audio.c) to the WCD9320 codec over
@@ -8,7 +9,7 @@
  * speaker (the mixer path "speaker": SLIM RX1 into RX7, its compander, the
  * speaker driver).
  *
- * The DSP's firmware loads once, after boot, on the service worker a step
+ * The DSP's firmware loads once, when the first app or page opens, a step
  * at a time (its 9 MB come from Android's system partition); its links come
  * up from the main loop. Until then, and while sound is off, the streams
  * play silently in real time, as without a device. When a stream has frames
@@ -38,7 +39,7 @@ enum {
 /* Uncached and at its physical address, as the DSP reads it. */
 static int16_t ring[MAP_BYTES / 2] __attribute__((aligned(4096)));
 
-static enum { LOADING, LINKING, IDLE, PLAYING, FAILED } state;
+static enum { DORMANT, LOADING, LINKING, IDLE, PLAYING, FAILED } state;
 
 static unsigned volume = SPEAKER_VOLUME, failures;
 /* silent_at: when the streams last began to pass unheard, and silent_frames
@@ -51,16 +52,11 @@ static uint64_t written, done;
 /* The streams' frames as real time passes, unheard: counted from
  * silent_at, so that no rounding gathers (a frame lasts 20.83 us). */
 static void pass_silently(void) {
-    static struct audio_frame scratch[256] __attribute__((section(".cpu_private")));
     uint64_t frames = (time_us() - silent_at) * USER_AUDIO_RATE / 1000000,
              due = frames - silent_frames;
     if (!due) return;
     silent_frames = frames;
-    while (due) {
-        uint32_t n = due < 256 ? (uint32_t)due : 256;
-        audio_mix(scratch, n);
-        due -= n;
-    }
+    audio_discard(due);
 }
 
 static bool pending(void) { return state == LOADING; }
@@ -158,6 +154,12 @@ static uint32_t latency(void) {
 static bool poll(void) {
     switch (state) {
         case FAILED: return false;
+        case DORMANT:
+            if (process_active()) {
+                silent_at = time_us();
+                state = LOADING;
+            }
+            return true;
         case LOADING: pass_silently(); return true;
         case LINKING:
             pass_silently();
@@ -187,9 +189,7 @@ unsigned nexus5_audio_volume(int step) {
 }
 
 bool nexus5_audio_init(struct audio_device *out) {
-    state = LOADING;
-    silent_at = time_us();
-    silent_frames = 0;
+    state = DORMANT;
     *out = (struct audio_device){
         .poll = poll, .latency = latency, .pending = pending, .service = service};
     return true;

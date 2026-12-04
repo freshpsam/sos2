@@ -20,6 +20,10 @@ own programs are the engine, `/bin/sos2-browser`, one process per open page, the
   other CPUs' system calls and ended time slices and starts their next threads.
   The others run page threads, several of one page at once. Only unmapping or
   protecting memory and suspending a thread pause a page's other threads.
+- When the desktop, scheduler and service worker have no work, CPU 0 waits
+  for up to 8 ms between input polls. Earlier thread deadlines and network
+  polls shorten the wait. A frame that still has pixels to compose gets
+  another turn immediately.
 - The Redmi 2 starts its secondary cores as the vendor kernel does, and skips
   a core that misses a bounded wait.
 - A page with under 64 MiB left, of its quota or of free RAM, has WebKit drop

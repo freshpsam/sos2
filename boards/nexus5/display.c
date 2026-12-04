@@ -39,6 +39,11 @@ enum {
     MDSS_AHB_CBCR = MMCC + 0x2308,
     MDSS_AXI_CBCR = MMCC + 0x2310,
     MDSS_MDP_CBCR = MMCC + 0x231c,
+    MDSS_PCLK0_CBCR = MMCC + 0x2314,
+    MDSS_LUT_CBCR = MMCC + 0x2320,
+    MDSS_VSYNC_CBCR = MMCC + 0x2328,
+    MDSS_BYTE0_CBCR = MMCC + 0x233c,
+    MDSS_ESC0_CBCR = MMCC + 0x2344,
     MDP = 0xfd900100,
     RGB0 = MDP + 0x1d00,
     SRC_SIZE = 0x00,
@@ -59,6 +64,10 @@ enum {
     DSI0_DMA_LENGTH = 0xfd922800 + 0x4c,
     DSI0_DMA_TRIGGER = 0xfd922800 + 0x90,
     DSI0_INTERRUPTS = 0xfd922800 + 0x110,
+    PLL_GLB = 0xfd922a20, /* DSI0's 28 nm HPM PHY */
+    PLL_LOCK_DETECT = 0xfd922a64,
+    PLL_TEST = 0xfd922a68,
+    PLL_STATUS = 0xfd922ac0,
     DMA_LOW_POWER = 1u << 26,
     DMA_DONE = 1u,
     DMA_DONE_MASK = 2u,
@@ -78,6 +87,7 @@ enum {
     FORMAT_RGB888 = 0x0002243f, /* 8 bits a component, 3 bytes, unpacked tight */
     UNPACK_BGR = 0x00020001,    /* bytes: blue, green, red */
     FRAME_US = 16000,
+    CLOCK_IDLE_US = 80000,
     FRAME_TIMEOUT_US = 250000,
     REFRESH_US = 1000000 /* a frame even without damage: what a missed one would hide */
 };
@@ -88,6 +98,72 @@ enum {
 static uintptr_t start_register;
 static uint64_t last_frame;
 static bool asleep, sending, busy_seen, damaged = true;
+static bool power_pending;
+static uint64_t power_retry;
+
+/* The MDSS power domain retains the bootloader's pipe and PHY setup. Once
+ * the panel acknowledges sleep, gate its clock branches from link to bus.
+ * Take back only our enables, bus first, before touching MDP or DSI. */
+static const uintptr_t clocks[] = {MDSS_AHB_CBCR, MDSS_AXI_CBCR, MDSS_MDP_CBCR, MDSS_LUT_CBCR,
+                                   MDSS_VSYNC_CBCR, MDSS_ESC0_CBCR, MDSS_BYTE0_CBCR, MDSS_PCLK0_CBCR};
+static unsigned gated;
+static bool pll_asleep;
+
+/* The HPM PHY keeps its divider and calibration registers while disabled.
+ * Bring up the PLL, power generator, LDO and output in the hardware's
+ * order (Qualcomm's dsi_pll_28nm enable_seq_hpm). */
+static bool wake_pll(void) {
+    nexus5_store(PLL_TEST, 1);
+    delay_us(1);
+    nexus5_store(PLL_TEST, 0);
+    delay_us(1);
+    nexus5_store(PLL_GLB, 1);
+    delay_us(1);
+    nexus5_store(PLL_GLB, 5);
+    delay_us(200);
+    nexus5_store(PLL_GLB, 7);
+    delay_us(500);
+    nexus5_store(PLL_GLB, 15);
+    delay_us(600);
+    nexus5_store(PLL_LOCK_DETECT, 12);
+    delay_us(100);
+    nexus5_store(PLL_LOCK_DETECT, 13);
+    if (!nexus5_wait_bits(PLL_STATUS, 1, true, 1000)) {
+        nexus5_store(PLL_GLB, 0);
+        return false;
+    }
+    pll_asleep = false;
+    return true;
+}
+
+static void gate_clocks(void) {
+    for (unsigned i = sizeof(clocks) / sizeof(clocks[0]); i--;) {
+        uint32_t value = mmio_read32(clocks[i]);
+        if (clocks[i] == MDSS_AHB_CBCR && (value & 1) && !(value & CLOCK_OFF) &&
+            (mmio_read32(MDSS_BYTE0_CBCR) & mmio_read32(MDSS_PCLK0_CBCR) & CLOCK_OFF) &&
+            mmio_read32(PLL_GLB) == 15) {
+            nexus5_store(PLL_GLB, 0);
+            pll_asleep = true;
+        }
+        if (value & 1) {
+            gated |= 1u << i;
+            nexus5_store(clocks[i], value & ~1u);
+        }
+    }
+}
+
+static bool restore_clocks(void) {
+    for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); ++i) {
+        if (clocks[i] == MDSS_AXI_CBCR && pll_asleep && !wake_pll()) return false;
+        if (!(gated & (1u << i))) continue;
+        nexus5_store(clocks[i], mmio_read32(clocks[i]) | 1);
+        if (!nexus5_wait_bits(clocks[i], CLOCK_OFF, false, 1000)) return false;
+        gated &= ~(1u << i);
+    }
+    return true;
+}
+
+static void apply_panel_power(void);
 
 void nexus5_display_damage(void) { damaged = true; }
 
@@ -136,22 +212,26 @@ static bool sent(void) {
 }
 
 void nexus5_display_poll(void) {
-    if (!start_register || asleep || !sent()) return;
+    if (!start_register) return;
+    if (power_pending) apply_panel_power();
+    if (asleep || power_pending || !sent()) return;
     uint64_t age = time_us() - last_frame;
     if (age >= (damaged ? FRAME_US : REFRESH_US)) {
+        if (gated && !restore_clocks()) return;
         damaged = false;
         send();
+    } else if (!gated && age >= CLOCK_IDLE_US && !(mmio_read32(DSI0_STATUS) & DSI_COMMAND_BUSY)) {
+        gate_clocks();
     }
 }
 
 void nexus5_display_flush(void) {
-    if (!start_register) return;
+    if (!start_register || asleep || power_pending || (gated && !restore_clocks())) return;
     while (!sent() || time_us() - last_frame < FRAME_US) { }
     send();
 }
 
 static uint32_t packet[16] __attribute__((aligned(64)));
-static bool panel_asleep;
 
 /* A DCS command without parameters: the packet cleaned from the data cache
  * to RAM, where the DMA reads it (the kernel's memory is mapped at its
@@ -173,18 +253,33 @@ static bool dcs(uint8_t command) {
     return true;
 }
 
+/* Retry either direction after a clock or command timeout. A new power-key
+ * request supersedes a partially completed transition. */
+static void apply_panel_power(void) {
+    if (time_us() < power_retry) return;
+    power_retry = time_us() + FRAME_TIMEOUT_US;
+    if (!restore_clocks()) return;
+    if (asleep) {
+        for (uint64_t start = time_us(); !sent() && time_us() - start < FRAME_TIMEOUT_US;) { }
+        if (!dcs(DISPLAY_OFF)) return;
+        delay_us(50000);
+        if (!dcs(SLEEP_IN)) return;
+        delay_us(100000);
+        gate_clocks();
+    } else {
+        if (!dcs(SLEEP_OUT)) return;
+        delay_us(120000);
+        if (!dcs(DISPLAY_ON)) return;
+        damaged = true;
+    }
+    power_pending = false;
+}
+
 void nexus5_display_standby(bool on) {
     if (on == asleep || !start_register) return;
-    if (on) {
-        nexus5_display_flush();
-        for (uint64_t start = time_us(); !sent() && time_us() - start < FRAME_TIMEOUT_US;) { }
-        panel_asleep = dcs(DISPLAY_OFF);
-        delay_us(50000);
-        if (panel_asleep && dcs(SLEEP_IN)) delay_us(100000);
-    } else if (panel_asleep) {
-        if (dcs(SLEEP_OUT)) delay_us(120000);
-        (void)dcs(DISPLAY_ON);
-        panel_asleep = false;
-    }
+    if (on) nexus5_display_flush();
     asleep = on;
+    power_pending = true;
+    power_retry = 0;
+    apply_panel_power();
 }

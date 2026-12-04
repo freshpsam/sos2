@@ -19,6 +19,11 @@ void process_turnaround(void);
 /* User time all processes have run, in microseconds, as of their last
  * completed slices: the tablet's CPU clocks follow it. */
 uint64_t process_user_us(void);
+/* An open process, including one loading or being reaped. A parked page's
+ * empty desktop slot alone does not need the fast clocks. */
+bool process_active(void);
+/* After process_step: time before the next thread or device needs a turn. */
+uint32_t process_idle_us(uint32_t poll_us);
 /* Standby: stop starting user slices; kernel services keep running. */
 void process_freeze(bool freeze);
 /* Trusted shell only. Close waits for in-flight slices before reclaiming RAM. */

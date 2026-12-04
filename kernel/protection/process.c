@@ -1059,6 +1059,11 @@ static void service_work(void *argument) {
 
 static bool clock_turn;
 
+static bool background_pending(void) {
+    return battery_pending() || audio_service_pending() || system_clock_pending() ||
+           network_service_pending();
+}
+
 static void background_work(void *unused) {
     (void)unused;
     if (battery_pending()) {
@@ -1082,12 +1087,11 @@ static void service_step(void) {
     if (!kernel_io_busy()) {
         io_owner = 0;
         io_thread = 0;
-        bool background_pending = battery_pending() || audio_service_pending() ||
-                                  system_clock_pending() || network_service_pending();
+        bool background = background_pending();
         /* Choose the background turn before advancing either process cursor.
          * Selecting then discarding a process skips the same busy page forever
          * when both page queues and the background queue stay ready. */
-        if (background_pending && background_turn) {
+        if (background && background_turn) {
             background_turn = false;
             kernel_io_start(background_work, 0);
         } else {
@@ -1119,7 +1123,7 @@ static void service_step(void) {
             if (io_owner) {
                 background_turn = true;
                 kernel_io_start(service_work, io_owner);
-            } else if (background_pending) {
+            } else if (background) {
                 background_turn = false;
                 kernel_io_start(background_work, 0);
             }
@@ -1333,7 +1337,7 @@ static void dispatch(unsigned cpu, uint64_t now) {
 /* Gives idle CPUs to ready threads: CPU 0 alone while no worker is online
  * (first 0), else the workers in turn from first. */
 static void dispatch_idle(unsigned first) {
-    if (frozen) return;
+    if (frozen || !processes) return;
     unsigned cpus = first ? CPU_MAX - 1 : 1, order[CPU_MAX];
     bool idle = false;
     for (unsigned i = 0; i < cpus; ++i) {
@@ -1348,6 +1352,38 @@ static void dispatch_idle(unsigned first) {
 }
 
 uint64_t process_user_us(void) { return user_us; }
+
+bool process_active(void) {
+    for (struct process *p = processes; p; p = p->next)
+        if (!p->parked || p->reap_pending) return true;
+    return false;
+}
+
+/* After dispatch, a worker can complete a syscall at any time. Keep polling
+ * while it owns a thread, while a kernel job can advance, or while a GPU
+ * fence needs checking. Otherwise sleep up to the next thread deadline or
+ * device poll, whichever comes first. */
+uint32_t process_idle_us(uint32_t poll_us) {
+    if (kernel_io_busy()) return 0;
+    uint64_t deadline = UINT64_MAX;
+    for (struct process *p = processes; p; p = p->next) {
+        if (p->running_mask || p->reap_pending) return 0;
+        if (p->state != RUNNABLE) continue;
+        for (unsigned i = 0; i < USER_THREAD_LIMIT; ++i) {
+            struct thread *t = &p->threads[i];
+            if (t->state == T_SLEEP || t->state == T_WAIT) {
+                if (t->deadline < deadline) deadline = t->deadline;
+            } else if (t->state != T_UNUSED && t->state != T_DONE &&
+                       !(t->state == T_READY && t->suspended)) return 0;
+        }
+    }
+    if (background_pending()) return 0;
+    uint64_t now = time_us();
+    uint64_t network = network_poll_deadline(now);
+    if (network < deadline) deadline = network;
+    if (now >= deadline) return 0;
+    return deadline - now < poll_us ? (uint32_t)(deadline - now) : poll_us;
+}
 
 /* Standby: no user thread starts a slice; running slices end within 5 ms.
  * Kernel services, including I/O already submitted, keep running. */

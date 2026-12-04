@@ -32,7 +32,7 @@ static struct sdhci host = {
     .yield = kernel_io_wait,
 };
 
-static bool ready, failed;
+static bool ready, failed, gated;
 static unsigned block_size[3];
 
 static bool stop(void) {
@@ -182,7 +182,25 @@ static bool card(uint16_t *manufacturer) {
     return true;
 }
 
-void nexus5_sdio_stop(void) { (void)stop(); }
+void nexus5_sdio_stop(void) {
+    /* Gate the card clock before REG_ON goes low. The host retains its bus
+     * power and I/O voltage, so a restart needs no new power-change ACK. */
+    if (!ready) {
+        sdhci_gate_branches(&host);
+        return;
+    }
+    sdhci_gate(&host);
+    gated = true;
+    ready = false;
+}
+
+static bool start_host(void) {
+    if (!gated) return sdhci_start(&host);
+    if (!sdhci_ungate(&host)) return false;
+    sdhci_bus(&host, 1, false);
+    gated = false;
+    return sdhci_clock(&host, false);
+}
 
 const char *nexus5_sdio_start(void) {
     if (ready) return 0;
@@ -194,7 +212,7 @@ const char *nexus5_sdio_start(void) {
         return why;
     }
     uint16_t manufacturer = 0;
-    if (!sdhci_start(&host) || !card(&manufacturer)) {
+    if (!start_host() || !card(&manufacturer)) {
         failed = true;
         ready = false;
         return "Wi-Fi chip does not answer";

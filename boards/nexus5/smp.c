@@ -69,3 +69,30 @@ bool nexus5_smp_release(unsigned cpu) {
     nexus5_store(acc + CPU_PWR_CTL, POWERED_UP);
     return true;
 }
+
+/* Krait SAW2 v2.1's WFI clock-gating program (MSM8974 SPM). The CPU
+ * keeps its registers, L1 and generic timer while waiting. Only touch the
+ * known controller revision, after the boot-time timing tests finish. */
+enum { SAW = ACC + 0x1000, GICD = 0xf9000000 };
+
+void nexus5_cpu_idle_init(unsigned online) {
+    for (unsigned cpu = 0; cpu < CORES; ++cpu) {
+        uintptr_t saw = SAW + cpu * STRIDE;
+        if (!(online & (1u << cpu)) || (mmio_read32(saw + 0xfd0) >> 16) != 0x2001) continue;
+        nexus5_store(saw + 0x80, 0x000f0b03); /* clock off, clock on, end */
+        nexus5_store(saw + 8, 1);
+        nexus5_store(saw + 0x34, 0x3c102800);
+        nexus5_store(saw + 0x30, (mmio_read32(saw + 0x30) & ~(0x7fu << 4)) | 1);
+    }
+}
+
+void nexus5_cpu_wait_begin(void) {
+    nexus5_store(GICD + 0xf10, 0xff); /* banked SGI 0, from all senders */
+    uintptr_t priority = GICD + 0x400;
+    nexus5_store(priority, (mmio_read32(priority) & ~0xffu) | 0xa0);
+    nexus5_store(GICD + 0x100, 1);
+}
+
+void nexus5_cpu_wait_end(void) { nexus5_store(GICD + 0xf10, 0xff); }
+
+void nexus5_cpu_power_wake(unsigned mask) { nexus5_store(GICD + 0xf00, (mask & 14) << 16); }

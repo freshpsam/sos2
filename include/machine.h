@@ -72,6 +72,6 @@ bool timer_secondary_init(void);
 const char *timer_error(void);
 void timer_arm_us(uint32_t microseconds);
 void timer_stop(bool acknowledge);
-/* Standby only: CPU 0 sleeps for up to `microseconds` (1 s at most). */
+/* Timed idle on CPU 0, also on Krait workers with a banked timer (1 s at most). */
 void cpu_sleep_us(uint32_t microseconds);
 #endif

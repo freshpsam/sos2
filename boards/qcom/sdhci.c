@@ -134,6 +134,22 @@ static bool wait_branch(uintptr_t cbcr) {
     return true;
 }
 
+void sdhci_gate_branches(struct sdhci *h) {
+    wr(h->apps_cbcr, rd(h->apps_cbcr, 4) & ~1u, 4);
+    wr(h->ahb_cbcr, rd(h->ahb_cbcr, 4) & ~1u, 4);
+}
+
+void sdhci_gate(struct sdhci *h) {
+    wr(h->hc + CLOCK, rd(h->hc + CLOCK, 2) & ~4u, 2);
+    sdhci_gate_branches(h);
+}
+
+bool sdhci_ungate(struct sdhci *h) {
+    wr(h->ahb_cbcr, rd(h->ahb_cbcr, 4) | 1, 4);
+    wr(h->apps_cbcr, rd(h->apps_cbcr, 4) | 1, 4);
+    return wait_branch(h->ahb_cbcr) && wait_branch(h->apps_cbcr);
+}
+
 /* The card's clock at GCC, as clk-rcg2 sets it from the frequency table:
  * 400 kHz is the 19.2 MHz crystal / 12 with M/N 1/4 in dual-edge mode;
  * 50 MHz is GPLL0 / fast_divider (MSM8974's 600 MHz / 12, MSM8916's 800 MHz

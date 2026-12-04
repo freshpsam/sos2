@@ -652,7 +652,6 @@ bool nexus5_bcm_firmware(void) {
 
 void nexus5_bcm_stop(void) {
     up = false;
-    failed = true;
     rx_pending = reply_ready = false;
     glom_slots = glom_total = 0;
     memset(rx, 0, sizeof rx);
@@ -674,6 +673,7 @@ const char *nexus5_bcm_start(void (*event)(const uint8_t *, unsigned),
     window = ~0u;
     tx_seq = 255;
     tx_max = 0;
+    flow_control = 0;
     rx_pending = false;
     glom_slots = glom_total = 0;
     if (!nexus5_sdio_block_size(1, 64) || !nexus5_sdio_function(1, true, 1000))

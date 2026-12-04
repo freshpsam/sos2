@@ -165,10 +165,11 @@ adb pull /system/etc/wifi/bcmdhd.cal build/nexus5-stock/wifi-firmware/
 
 - **Polling:** every 2 ms, on the service worker. A poll reads up to 50 waiting
   frames (a whole superframe), giving CPU 0's loop a turn every 0.5 ms.
-- **Power:** while joined, the firmware saves power itself (PM_FAST: the radio
-  sleeps between beacons while the link is idle). In standby the station leaves
-  its network, the firmware takes the radio down and nothing polls the chip;
-  the saved network is joined again about 5 s after the screen is back.
+- A joined station uses the firmware's PM_FAST mode between beacons. Once an
+  unconnected scan finishes, or the station has left its network for standby,
+  SOS2 turns off the chip, its 32 kHz reference and the SDIO clocks. A new
+  scan or connection restarts the chip and reloads its firmware. A saved
+  network is rejoined after wake.
 - **Tried:** one WPA2-PSK router on channel 11: the key exchange, DHCP, the
   clock from the network, pages, idle minutes, standby and back.
 - **Not yet:** 5 GHz (the station scans channels 1 to 11), WPA3 and protected
@@ -185,7 +186,7 @@ codec, whose class-D driver drives the speaker (`boards/nexus5/audio.c`, with
 
 - **DSP firmware:** Android's `/system/vendor/firmware/adsp.mdt` and `adsp.b00`
   to `b12` (9.3 MB), read from the system partition, which SOS2 never writes.
-  Once the desktop is up, the service worker loads it, in about a second, at
+  When the first app or page opens, the service worker loads it in about a second at
   0x0DC00000-0x0F000000 in the firmware hole; TrustZone checks and starts it.
   Without it, sound plays silently.
 - **Start:** the DSP serves this side's channels only if the apps processor's
@@ -197,8 +198,8 @@ codec, whose class-D driver drives the speaker (`boards/nexus5/audio.c`, with
   plays the stock "speaker" path.
 - **Buffering:** the DSP takes 16-bit mono at 48 kHz from a ring in uncached
   RAM, in 20 ms periods, and holds 240 ms, which media playback's clock
-  subtracts (SYS_AUDIO's latency). Everything powers down 3 s after the last
-  frame; a failure powers down what came up and is retried 10 s later, three
+  subtracts (SYS_AUDIO's latency). The speaker and stream shut down 3 s after
+  the last frame. A failure powers down what came up and is retried 10 s later, three
   times at most.
 - **Tried:** a YouTube music video and its ads at full video rate, the DSP
   never short of periods. The speaker was checked through the phone's bottom
@@ -234,17 +235,18 @@ the stock sources they follow.
   prediction. The data cache is on only while the resources expand.
 - **Other cores** (`smp.c`) start as the stock kernel starts them, through
   TrustZone's legacy SCM boot address and each core's ACC (0xF9088000 +
-  n × 0x10000). In standby they wait in WFE, still clocked.
+  n × 0x10000). With no work, Krait's SAW2 stops the core clocks during
+  WFI. The secondary cores retain their execution context and local timers.
 - **CPU clocks** (`cpu_clock.c`): rail voltages follow the speed bin and
   voltage class fused at 0xFC4B80B0 (this phone: bin 1, class 2).
 
   | When | Cores | L2 | CPU rail (PM8841 S5) |
   | --- | --- | --- | --- |
   | As the bootloader leaves them | 960 MHz (CPU 0) | 729.6 MHz | 900 mV |
-  | The floor, from boot | 1497.6 MHz | 1036.8 MHz | 910 mV |
+  | Boot and active-process floor | 1497.6 MHz | 1036.8 MHz | 910 mV |
   | While pages work | 2265.6 MHz | 1728 MHz | 1050 mV |
   | 90 C, or no temperature | 960 MHz | 960 MHz | |
-  | Standby | the floor or below; CPU 0 at 300 MHz | 300 MHz | |
+  | Empty desktop after one idle second, or standby | 300 MHz auxiliary source | 300 MHz | 775 mV |
 
   L2 rates above 1036.8 MHz and HFPLLs above L 104 need the logic rail
   (PM8841 S2) at SUPER_TURBO, which only the RPM sets: SOS2 votes once over
@@ -262,9 +264,10 @@ the stock sources they follow.
 - **Display** (`display.c`): a 1080x1920 command-mode DSI panel. The
   bootloader's splash (MDP pipe RGB0, RGB888 at 0x0D200000) becomes the screen,
   with the desktop turned. The panel shows only frames it is sent: one when the
-  screen has changed, at most every 16 ms, or else once a second. Standby sends
-  a black frame and puts the panel to sleep with DCS commands, through DSI0's
-  command DMA as the bootloader leaves it set up.
+  screen has changed, at most every 16 ms, or else once a second. Between
+  updates the panel holds its image. After 80 ms of inactivity SOS2 gates
+  the display clock branches and stops the DSI PLL. Standby sends a black
+  frame and puts the panel to sleep with DCS commands before gating the clocks.
 - **GPU:** an Adreno 330 (v2, chip ID 0x03030001) at 0xFDB00000, its SMMU at
   0xFDB10000, at 320 MHz; pages paint, composite and draw WebGL on it
   ([Nexus 5 Adreno](gpu.md#nexus-5-adreno)).
@@ -297,6 +300,8 @@ the stock sources they follow.
   the bootloader's driver sets it up, its queue heads and buffers in uncached
   RAM at 0x02600000. A transfer is over only once its ENDPTSTAT bit is clear:
   the token is written back earlier, and a prime made in between is lost.
+  In standby with no external VBUS, SOS2 suspends the PHY and gates both
+  controller clocks. Cable insertion or screen wake restores the gadget.
 - **Wi-Fi bus** (`sdio.c`, on the shared SD host code, `boards/qcom/sdhci.c`):
   the BCM4339 on SDCC2 (0xF98A4000, its SDHCI at 0xF98A4900), 4-bit SDIO at
   50 MHz, powered by TLMM GPIO 26, its 32 kHz sleep clock from PM8941 GPIO 16.
@@ -323,17 +328,72 @@ the stock sources they follow.
   CMD18 (up to 256) with auto CMD12; one sector is CMD17, since a one-sector
   CMD18, never stopped, left the card sending. The data volume writes a
   littlefs block (8 sectors) per CMD25, about 2.4 MB/s; updates still write a
-  sector at a time (CMD24, about 0.5 MB/s).
+  sector at a time (CMD24, about 0.5 MB/s). The card and controller clocks
+  stop between bursts of I/O. The card stays selected and retains bus power.
 - **Randomness** (`kernel/protection/jitter_entropy.c`): jitterentropy seeds an
   HMAC_DRBG. Its 1 MiB of noise memory is uncached, since the 2 MiB L2 would
   hold it all; a collection gets 8 s, since standby's 300 MHz slows it.
 
+## Battery benchmark
+
+On December 4, 2026, the same Nexus 5 D820 ran the original kernel at
+`3fbf96a` and the optimized kernel from RAM. Both used the same browser,
+firmware and default screen brightness. The Wi-Fi profile was empty and no
+user process ran during the desktop and cold standby measurements.
+
+| State | Original battery current | Optimized battery current | Original battery power | Optimized battery power |
+| --- | ---: | ---: | ---: | ---: |
+| Empty desktop, USB data connected | 490.5 mA | 228.4 mA | 1.884 W | 0.955 W |
+| Screen off, USB data connected | 215.2 mA | 149.9 mA | 0.876 W | 0.632 W |
+
+With USB data suspended as well, standby averaged **138.7 mA (0.582 W)**
+from a fresh boot. After opening, freezing, resuming and closing a browser
+page, reading the eMMC, and scanning Wi-Fi twice, it averaged
+**139.9 mA (0.590 W)** over a four-minute run. Mean discharge by minute
+ranged from 139.2 to 140.9 mA. All four cores returned
+on wake. The display completed fresh frames, the two scans found 16 and 13
+access points, and both storage reads returned the GPT header after the
+controller clocks restarted.
+A 90-second repeat after the wake-recovery fixes averaged **139.3 mA
+(0.592 W)** after the same storage, browser and Wi-Fi checks.
+
+The battery supplied the phone during each run. A temporary measurement
+kernel put the BQ24192 USB input into high impedance, checked its readback
+and charging status, then restored the original register. The PM8941 current
+ADC measured the external 10 mΩ battery shunt. At the start of each interval
+the probe calibrated the ADC against its zero and 17.857 mV reference. The
+ADC averaged 64 conversions per reading. Battery power is the mean of the
+discharge current times the MAX17048 cell voltage from each sample.
+[Hammerhead board definition](https://android.googlesource.com/kernel/msm/+/refs/heads/android-msm-hammerhead-3.4-marshmallow-mr3/arch/arm/boot/dts/msm8974-hammerhead/msm8974-hammerhead-pm.dtsi),
+[Qualcomm current ADC driver](https://github.com/torvalds/linux/blob/master/drivers/iio/adc/qcom-spmi-iadc.c),
+[BQ24192 datasheet](https://www.ti.com/lit/ds/symlink/bq24192.pdf).
+
+Cell voltage under load differed between runs, averaging 3.843 V on
+the original desktop and 4.180 V on the optimized desktop. A final
+48-second repeat of each state on the original kernel measured 1.872 W
+at 4.045 V on the desktop and 0.839 W in standby. The table and
+repeat use boots where Wi-Fi was ready. The data also include a separate
+`baseline-radio-blocked` boot where the original kernel failed to initialize
+network randomness and disabled Wi-Fi. Two boots during the final standby
+repeat also reported unavailable randomness. The repeat used the next
+Wi-Fi-ready boot.
+
+The matched connected runs used 120 seconds of standby, 72 seconds on the
+desktop, then 90 seconds of standby. The averages omit the first 12 seconds
+of each interval.
+The USB-suspended runs logged current on the phone for 90 seconds and four
+minutes. The cable remained plugged in. The probe supplied the absent-VBUS
+signal to the standby driver and verified that both USB controller clocks
+were off. CPU 0's empty-desktop loop fell from 37,850 to 127 passes per
+second. CPU 0 spent 99.0% of the optimized interval in timed waits.
+[Settled samples and calibration readings](nexus5-power.csv).
+
 ## Not yet
 
 - The GPU at a clock other than 320 MHz.
-- The cores' power-down in standby (TrustZone's power collapse through each
-  core's SPM).
-- The Wi-Fi chip's own sleep in standby (brcmfmac's KSO, the HT clock released).
+- Full SoC suspend. An on-device trial of TrustZone standalone collapse
+  failed to return the three secondary cores to the scheduler on wake.
+  In the supported standby mode CPU 0 wakes every 20 ms to poll the power key.
 - The panel's sleep and wake commands in steps, rather than holding CPU 0's
   loop (about 150 ms entering standby, 120 ms leaving).
 - A received frame read in one CMD53 rather than its header first.

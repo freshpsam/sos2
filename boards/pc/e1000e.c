@@ -166,7 +166,8 @@ static bool mac_address(uint8_t mac[6]) {
 bool e1000e_init(const struct platform_devices *devices, struct net_device *device) {
     (void)devices;
     net = device;
-    *device = (struct net_device){online, link, poll, send, stop, {0}, 0, 0};
+    *device = (struct net_device){
+        .online = online, .link = link, .poll = poll, .send = send, .stop = stop};
     running = false;
     if (!card) return false;
     pc_log("network: 8086:10d3 (82574L)");

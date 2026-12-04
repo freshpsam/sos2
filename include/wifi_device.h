@@ -52,6 +52,8 @@ void wifi_device_poll(void);
 /* In standby, whether the radio may sleep: the station has left its network
  * or has none, and every data frame has gone. */
 bool wifi_device_quiet(void);
+/* No selected network, survey or outstanding change needs the radio. */
+bool wifi_device_unused(void);
 
 /* The device as the board's other code sees it. enabled: the radio taken,
  * failed or not; stopping: a failure's teardown still to run. */

@@ -74,6 +74,15 @@ static void branch_off(unsigned offset) {
     (void)nexus5_wait_bits(MMCC + offset, 1u << 31, true, 10000);
 }
 
+/* At handoff the bootloader has finished drawing. On hammerhead it leaves
+ * the 3D core powered even though its bus and SMMU are off. The first GPU
+ * client takes both domains back through adreno_power_on. */
+void nexus5_gpu_idle_handoff(void) {
+    if (!(rd(MMCC + GX_GDSC) >> 31) || (rd(MMCC + CX_GDSC) >> 31)) return;
+    branch_off(GFX3D_CBCR);
+    if (rd(MMCC + GFX3D_CBCR) >> 31) (void)gdsc_off(GX_GDSC);
+}
+
 /* ---- the GPU for the GPU service (include/adreno.h) ---- */
 
 /* RBBM_INT_0 errors: AHB errors, register timeouts, CP opcode and

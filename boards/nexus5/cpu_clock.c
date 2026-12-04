@@ -1,6 +1,8 @@
 #include "nexus5.h"
 #include "cpu_load.h"
 #include "platform.h"
+#include "process.h"
+#include "smp.h"
 
 /* The Krait cores' and their L2 cache's clocks, as the stock kernel's
  * acpuclock-krait.c switches them (acpuclock-8974.c's v2 tables): each core
@@ -36,8 +38,9 @@
  * to 960 MHz with the L2 at 960 MHz, as all four cores working can reach
  * when the floor is not enough; it rises again below 70 C. Going up, the
  * logic rail first, then the CPU rail, then the cores and the L2; going
- * down, the clocks first. In standby the cores are at the floor or below,
- * and CPU 0 and the L2 wait on the auxiliary source with their HFPLLs off. */
+ * down, the clocks first. With no process or in standby all started cores
+ * and L2 use the 300 MHz auxiliary source, with their HFPLLs off and the
+ * shared CPU rail at the stock table's voltage for 300 MHz. */
 enum {
     HFPLL0 = 0xf908a000, /* CPU n's at + 0x10000 n */
     HFPLL_L2 = 0xf9016000,
@@ -85,7 +88,7 @@ enum {
     TURBO_LOGIC = 198, /* 0.99 V, TURBO's nominal 0.9875 V rounded up */
     VREG_READY = 0x80,
     BOOT_VOLTAGE = 180, /* 900 mV */
-    RAIL_MIN = 155,     /* 775 mV */
+    RAIL_MIN = 150,     /* 750 mV */
     RAIL_MAX = 220,     /* 1100 mV, the stock regulator's highest */
     SLEW_UV_PER_US = 2395,
     CORNER_SUPER_TURBO = 7,
@@ -107,6 +110,7 @@ enum { COOL_C = 70, HOT_C = 80, EMERGENCY_C = 90 };
 static const struct point {
     uint8_t cpu_l, l2_l;
 } points[] = {
+    {0, 0},    /* 300 MHz on GPLL0, no HFPLL */
     {50, 50},  /* 960 MHz, L2 960 MHz: too hot */
     {78, 54},  /* the floor: 1497.6 MHz, L2 1036.8 MHz */
     {82, 82},  /* 1574.4, L2 1574.4 */
@@ -114,7 +118,7 @@ static const struct point {
     {102, 90}, /* 1958.4, L2 1728.0 */
     {118, 90}, /* 2265.6, L2 1728.0 */
 };
-enum { POINTS = sizeof(points) / sizeof(points[0]), FLOOR = 1 };
+enum { AUX, HOT, FLOOR, POINTS = sizeof(points) / sizeof(points[0]) };
 
 /* The CPU rail each point needs, in mV, by speed bin and voltage class
  * (class 7 uses class 6's, as in the stock tables); 0 where the bin's
@@ -123,33 +127,33 @@ enum { POINTS = sizeof(points) / sizeof(points[0]), FLOOR = 1 };
 static const uint16_t millivolts[3][7][POINTS] = {
     {
         /* speed bin 0: up to 1958.4 MHz */
-        {915, 1010, 1025, 1055, 1100, 0},
-        {895, 990, 1005, 1030, 1075, 0},
-        {875, 970, 980, 1005, 1050, 0},
-        {860, 950, 960, 985, 1025, 0},
-        {850, 930, 940, 960, 1000, 0},
-        {840, 910, 920, 940, 975, 0},
-        {830, 895, 905, 920, 950, 0},
+        {815, 915, 1010, 1025, 1055, 1100, 0},
+        {800, 895, 990, 1005, 1030, 1075, 0},
+        {785, 875, 970, 980, 1005, 1050, 0},
+        {775, 860, 950, 960, 985, 1025, 0},
+        {775, 850, 930, 940, 960, 1000, 0},
+        {750, 840, 910, 920, 940, 975, 0},
+        {750, 830, 895, 905, 920, 950, 0},
     },
     {
         /* speed bin 1: up to 2265.6 MHz */
-        {865, 950, 965, 995, 1040, 1100},
-        {850, 930, 945, 975, 1020, 1075},
-        {835, 910, 925, 955, 995, 1050},
-        {820, 895, 910, 935, 970, 1025},
-        {810, 880, 895, 920, 950, 1000},
-        {800, 870, 880, 900, 930, 975},
-        {790, 860, 870, 885, 915, 950},
+        {800, 865, 950, 965, 995, 1040, 1100},
+        {800, 850, 930, 945, 975, 1020, 1075},
+        {775, 835, 910, 925, 955, 995, 1050},
+        {775, 820, 895, 910, 935, 970, 1025},
+        {775, 810, 880, 895, 920, 950, 1000},
+        {750, 800, 870, 880, 900, 930, 975},
+        {750, 790, 860, 870, 885, 915, 950},
     },
     {
         /* speed bin 2: up to 2150.4 MHz, so 1958.4 here */
-        {875, 965, 980, 1010, 1055, 0},
-        {860, 945, 960, 990, 1030, 0},
-        {845, 925, 940, 970, 1005, 0},
-        {830, 910, 925, 950, 985, 0},
-        {820, 895, 910, 930, 960, 0},
-        {810, 880, 890, 910, 940, 0},
-        {800, 870, 875, 895, 920, 0},
+        {800, 875, 965, 980, 1010, 1055, 0},
+        {800, 860, 945, 960, 990, 1030, 0},
+        {775, 845, 925, 940, 970, 1005, 0},
+        {775, 830, 910, 925, 950, 985, 0},
+        {775, 820, 895, 910, 930, 960, 0},
+        {750, 810, 880, 890, 910, 940, 0},
+        {750, 800, 870, 875, 895, 920, 0},
     },
 };
 
@@ -179,7 +183,8 @@ static void select_table(void) {
     if (pvs > 6) pvs = 6;
     clock.top = FLOOR;
     if (speed > 2) {
-        clock.mv[0] = 915;
+        clock.mv[AUX] = BOOT_VOLTAGE * 5;
+        clock.mv[HOT] = 915;
         clock.mv[FLOOR] = 1010;
         return;
     }
@@ -266,8 +271,8 @@ static bool run(uint32_t cpmr, uintptr_t pll, unsigned l) {
  * auxiliary source if neither does). */
 static bool retune(uint32_t cpmr, uintptr_t pll, unsigned l, unsigned was) {
     park(cpmr, pll);
-    if (run(cpmr, pll, l)) return true;
-    (void)run(cpmr, pll, was);
+    if (!l || run(cpmr, pll, l)) return true;
+    if (was) (void)run(cpmr, pll, was);
     return false;
 }
 
@@ -300,8 +305,8 @@ static bool logic(void) {
  * point's rail. */
 static void move(unsigned target) {
     const struct point *to = at(target), *from = at(clock.point);
-    if (target == clock.point) return;
     if (target > clock.point) {
+        if (clock.point == AUX) arm_smp_wake();
         if ((target > FLOOR && !logic()) || !rail(clock.mv[target])) {
             clock.governed = false;
             if (clock.point > FLOOR) move(FLOOR);
@@ -315,12 +320,17 @@ static void move(unsigned target) {
         }
         return;
     }
-    if (!cores_and_l2(to, from)) {
-        clock.governed = false;
-        return;
+    if (target < clock.point) {
+        if (!cores_and_l2(to, from)) {
+            clock.governed = false;
+            return;
+        }
+        clock.point = target;
+        (void)rail(clock.mv[target]);
     }
-    clock.point = target;
-    (void)rail(clock.mv[target]);
+    /* A failed voltage increase can wake the workers while the clocks stay
+     * on AUX. The next idle request must put the workers back to sleep. */
+    if (target == AUX) arm_smp_sleep();
 }
 
 bool nexus5_cpu_clock_init(void) {
@@ -343,6 +353,7 @@ bool nexus5_cpu_clock_init(void) {
     /* A floor the rail cannot carry keeps the bootloader's rates. */
     if (!rail(clock.mv[FLOOR])) {
         clock.floor = boot;
+        clock.mv[FLOOR] = BOOT_VOLTAGE * 5;
         clock.governed = false;
     } else if (!cores_and_l2(&clock.floor, &boot))
         return false;
@@ -371,7 +382,7 @@ bool nexus5_cpu_clock_start(unsigned cpu) {
  * hottest point's own on the cores already. */
 static void watch(void) {
     int degrees;
-    if (!nexus5_cpu_temperature(&degrees) || degrees >= EMERGENCY_C) clock.cap = 0;
+    if (!nexus5_cpu_temperature(&degrees) || degrees >= EMERGENCY_C) clock.cap = HOT;
     else if (degrees >= HOT_C) {
         if (clock.cap > FLOOR) --clock.cap;
     } else if (degrees < COOL_C && clock.cap < clock.top)
@@ -396,8 +407,15 @@ void nexus5_cpu_clock_poll(uint64_t user_us) {
     }
     /* After a failure (move) the load moves nothing; the watch goes on. */
     bool was_working = cpu_load_working(&clock.load, now), busy;
-    if (!clock.governed || !clock.thermal || !cpu_load_window(&clock.load, now, user_us, &busy))
+    if (!cpu_load_window(&clock.load, now, user_us, &busy)) return;
+    if (!process_active() && now - clock.touched_at >= CPU_LOAD_IDLE_US) {
+        move(AUX);
         return;
+    }
+    if (!clock.governed || !clock.thermal) {
+        if (clock.point == AUX) move(clock.cap < FLOOR ? clock.cap : FLOOR);
+        return;
+    }
     bool working = cpu_load_working(&clock.load, now);
     if (!was_working || !working || now - clock.touched_at < TOUCH_US) {
         clock.working_since = now;
@@ -413,13 +431,9 @@ void nexus5_cpu_clock_poll(uint64_t user_us) {
 
 void nexus5_cpu_clock_standby(bool on) {
     if (!clock.ready) return;
-    if (on) {
-        if (clock.point > FLOOR) move(FLOOR);
-        park(CPMR0, HFPLL0);
-        park(CPMR_L2, HFPLL_L2);
-        return;
+    if (on) move(AUX);
+    else {
+        nexus5_cpu_clock_touch();
+        move(clock.cap < FLOOR ? clock.cap : FLOOR);
     }
-    /* A PLL that does not lock leaves its clock on the auxiliary source. */
-    (void)run(CPMR_L2, HFPLL_L2, at(clock.point)->l2_l);
-    (void)run(CPMR0, HFPLL0, at(clock.point)->cpu_l);
 }

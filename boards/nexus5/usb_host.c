@@ -122,6 +122,7 @@ static void start(void) {
 }
 
 void nexus5_usb_host_poll(void) {
+    if (state != HOSTING && !nexus5_usb_power_poll(state == RESTING)) return;
     if (state == RESTING) return;
     if (state == HOSTING) ehci_poll();
     uint64_t now = time_us();

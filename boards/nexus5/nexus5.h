@@ -48,6 +48,8 @@ void nexus5_display_standby(bool on);
 /* The backlight (backlight.c): off for standby, then on again at the
  * bootloader's brightness. False when the controller did not take it. */
 bool nexus5_backlight(bool on);
+/* Gate the unused 3D core left powered by the loader, before any GPU client. */
+void nexus5_gpu_idle_handoff(void);
 /* The devices the handoff described (board.c). */
 const struct platform_devices *nexus5_devices(void);
 
@@ -96,8 +98,8 @@ bool nexus5_vibrator_run(bool on);
  * points for this part (false: left as they were); start clocks a core that
  * is still off at the current point; poll, each loop turn with the
  * processes' user time, raises the cores while pages work and lowers them
- * after, within what their temperature allows; standby puts the cores at
- * the floor and parks CPU 0 and the L2 on 300 MHz, and back. */
+ * after, within what their temperature allows. An empty desktop and
+ * standby put every core and the L2 on the 300 MHz auxiliary source. */
 bool nexus5_cpu_clock_init(void);
 bool nexus5_cpu_clock_start(unsigned cpu);
 void nexus5_cpu_clock_poll(uint64_t user_us);
@@ -212,6 +214,10 @@ int nexus5_volume_key(void);
  * when they cannot start); release clocks and powers one up. */
 unsigned nexus5_smp_prepare(uint32_t boot_mpidr, uintptr_t entry);
 bool nexus5_smp_release(unsigned cpu);
+void nexus5_cpu_idle_init(unsigned online);
+void nexus5_cpu_wait_begin(void);
+void nexus5_cpu_wait_end(void);
+void nexus5_cpu_power_wake(unsigned mask);
 
 /* The battery (battery.c), for the battery icon (kernel/protection/battery.c)
  * on the service worker: the MAX17048 gauge's level and the BQ24192
@@ -247,9 +253,8 @@ const char *nexus5_wifi_power(void);
  * no more than room says the radio can take, and from any wait for an
  * ioctl's reply or for credit, regardless. ioctl and iovar return 0, a
  * negative firmware error, or -1000 when unanswered; a GET's answer replaces
- * buffer's (or value's) bytes. send takes an Ethernet frame. stop, after a
- * failure, refuses the chip from then on and wipes the buffers that carried
- * its keys. */
+ * buffer's (or value's) bytes. send takes an Ethernet frame. stop wipes the
+ * buffers that carried its keys before the chip loses power. */
 bool nexus5_bcm_firmware(void);
 const char *nexus5_bcm_start(void (*event)(const uint8_t *message, unsigned length),
                              void (*frame)(const uint8_t *ethernet, unsigned length),
@@ -264,7 +269,7 @@ void nexus5_bcm_stop(void);
 
 /* The chip's SDIO bus (sdio.c), on the Wi-Fi device's service worker. start
  * powers the chip and brings SDCC2 and the card up (4 bits, 50 MHz): NULL,
- * or why not; stop, after a failure, refuses the card from then on. byte is
+ * or why not; stop releases the card clock and both SDCC2 branches. byte is
  * CMD52; transfer is CMD53, whole blocks of the function's block size while
  * more than a block remains, then bytes; increment walks the address, else
  * it stays (a FIFO). function enables a function and waits up to wait_ms for
@@ -280,6 +285,7 @@ bool nexus5_sdio_function(unsigned function, bool on, unsigned wait_ms);
 /* The eMMC (emmc.c, the kernel's emmc_card): idle unless the service worker
  * waits inside a transfer, when the main loop must leave the card alone. */
 bool nexus5_emmc_idle(void);
+void nexus5_emmc_poll(void);
 
 /* The USB port as a fastboot device (usb.c, with the shared protocol in
  * kernel/usb/fastboot.c and the phone's commands in fastboot.c). init sets
@@ -297,6 +303,9 @@ void nexus5_fastboot_init(void);
  * device gone, then taken back and started again as a fastboot device. */
 void nexus5_usb_release(void);
 void nexus5_usb_reclaim(void);
+/* Outside host mode, suspend the gadget in standby or resume it. A false
+ * result keeps the host driver off the controller until recovery completes. */
+bool nexus5_usb_power_poll(bool standby);
 /* A computer has the fastboot link configured. */
 bool nexus5_usb_configured(void);
 

@@ -29,6 +29,8 @@ void page_host_wheel(const struct pointer_event *point, int32_t dx, int32_t dy);
 void page_host_remote_pointer(const struct pointer_event *point, int32_t wheel);
 void page_host_remote_key(const struct user_input_event *event);
 void page_host_render(void);
+/* Page pixels still to compose, including the next band of a large frame. */
+bool page_host_frame_pending(void);
 int32_t page_host_present(unsigned slot, const struct vm_space *space, user_ptr address,
                           uint32_t bytes);
 int32_t page_host_present_damage(unsigned slot, const struct vm_space *,

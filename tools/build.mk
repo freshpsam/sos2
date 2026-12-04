@@ -44,10 +44,10 @@ QEMU_FLAGS := $(COMMON_FLAGS) -mcpu=cortex-a15
 #                            keeps the time
 #   SOS2_LOADER_FRAMEBUFFER  the bootloader's framebuffer is the screen, which the
 #                            CPU draws
-#   SOS2_CPU_SLEEP           idle secondary CPUs power down in standby
+#   SOS2_CPU_SLEEP           idle secondary CPUs support board-specific sleep
 REDMI2_FAMILY := -DSOS2_DEVICE=1 -DSOS2_PHONE=1 -DSOS2_CPU_SLEEP=1
 GTA7LITE_FAMILY := -DSOS2_DEVICE=1 -DSOS2_LOADER_FRAMEBUFFER=1 -DSOS2_CPU_SLEEP=1
-NEXUS5_FAMILY := -DSOS2_DEVICE=1 -DSOS2_PHONE=1 -DSOS2_LOADER_FRAMEBUFFER=1
+NEXUS5_FAMILY := -DSOS2_DEVICE=1 -DSOS2_PHONE=1 -DSOS2_LOADER_FRAMEBUFFER=1 -DSOS2_CPU_SLEEP=1
 REDMI2_PROTECTED_CFLAGS := $(COMMON_FLAGS) -mcpu=cortex-a53 -DSOS2_BOARD_REDMI2=1 -DSOS2_GPU_ADRENO=1 -DSOS2_GPU_ADRENO_LPAE=1 $(REDMI2_FAMILY) -Iboards/redmi2 -Iboards/qcom -Ithird_party/jitterentropy
 include tools/wifi.mk
 REDMI2_PROTECTED_CFLAGS += $(WIFI_CRYPTO_FLAGS)

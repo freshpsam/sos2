@@ -39,6 +39,10 @@ _Static_assert(offsetof(struct cpu_record, exception_sp) == ARCH_CPU_EXCEPTION_S
 #define EXCEPTION_SP(cpu) ((uintptr_t)(arm_exception_stacks[cpu] + ARCH_EXCEPTION_STACK_BYTES))
 #endif
 static unsigned online_mask = 1;
+#ifdef SOS2_CPU_SLEEP
+static uint32_t sleep_request;
+static unsigned sleepers;
+#endif
 
 /* The ARMv7 barrier form serves every board: the ARM32 QEMU kernel targets the
  * Cortex-A15, which has no ARMv8 LDA/STL instructions, and AArch64 has it too. */
@@ -70,9 +74,20 @@ const struct cpu_record *cpu_result(unsigned cpu) {
     return cpu < CPU_MAX && load(&cpu_records[cpu].state) == CPU_DONE ? &cpu_records[cpu] : 0;
 }
 
+/* A just-collected slice or a warm boot can finish during standby. */
+static void publish_resting_state(struct cpu_record *cpu) {
+#ifdef SOS2_CPU_SLEEP
+    if (load(&sleep_request) && (sleepers & (1u << cpu->index))) {
+        publish(&cpu->state, CPU_ASLEEP);
+        return;
+    }
+#endif
+    publish(&cpu->state, CPU_IDLE);
+}
+
 void cpu_release(unsigned cpu) {
     if (!cpu_result(cpu)) panic("CPU result released before completion");
-    publish(&cpu_records[cpu].state, CPU_IDLE);
+    publish_resting_state(&cpu_records[cpu]);
 }
 /* Each CPU's last user space and the mapping epoch it ran at. */
 static const struct vm_space *last_space[CPU_MAX];
@@ -164,9 +179,10 @@ void arm_trap_dispatch(struct cpu_trap *trap) {
     cpu->trap = *trap;
 }
 #ifdef SOS2_CPU_SLEEP
-/* Standby power-down of idle secondary CPUs. A CPU the firmware keeps on
+/* Standby for idle secondary CPUs. Krait clock-gates in WFI with its
+ * context and local timer retained. Elsewhere, a CPU the firmware keeps on
  * waits instead; either way it is ASLEEP meanwhile, STARTING while it
- * restarts and IDLE once awake. On the phone the wake re-sends SGI 0 to CPUs
+ * restarts and IDLE once awake. On the Redmi 2 the wake re-sends SGI 0 to CPUs
  * still ASLEEP: one may have cleared the first just before powering down.
  * On the tablet a CPU leaves through PSCI's CPU_OFF and CPU 0 cuts its
  * power once PSCI reports it off, then restarts it with CPU_ON at the wake.
@@ -174,24 +190,34 @@ void arm_trap_dispatch(struct cpu_trap *trap) {
  * worker remains. */
 enum { SLEEP_ATTEMPTS = 8, WAKE_US = 200000, WAKE_RETRY_US = 10000 };
 
-static uint32_t sleep_request;
-static unsigned sleepers;
-
 static void cpu_sleep(struct cpu_record *cpu) {
-    publish(&cpu->state, CPU_ASLEEP);
     timer_stop(false);
+#ifdef SOS2_BOARD_NEXUS5
+    nexus5_cpu_wait_begin();
+    /* WFI stops Krait's clock. The SGI wakes it immediately, with a banked
+     * timer as a fallback if the interrupt was already pending at entry. */
+    while (load(&sleep_request)) cpu_sleep_us(50000);
+    nexus5_cpu_wait_end();
+#else
 #ifdef SOS2_BOARD_REDMI2
     for (unsigned i = 0; i < SLEEP_ATTEMPTS && load(&sleep_request); ++i)
         redmi2_cpu_power_off(cpu->index);
 #else
-    gta7lite_cpu_off(); /* returns only when the firmware refuses */
+    if (load(&sleep_request)) gta7lite_cpu_off(); /* returns only when the firmware refuses */
 #endif
     while (load(&sleep_request)) __asm__ volatile("wfe" ::: "memory");
+#endif
     publish(&cpu->state, CPU_IDLE);
 }
 
 void arm_smp_sleep(void) {
-    if (sleepers) publish(&sleep_request, 1);
+    if (!sleepers || load(&sleep_request)) return;
+    publish(&sleep_request, 1);
+    /* CPU 0 assigns both work and sleep. A worker accepts its assigned state
+     * and cannot overwrite a dispatch with a late decision to sleep. A busy
+     * worker gets its sleep request in cpu_release after its slice ends. */
+    for (unsigned i = 1; i < CPU_MAX; ++i)
+        if ((sleepers & (1u << i)) && cpu_idle(i)) publish(&cpu_records[i].state, CPU_ASLEEP);
 }
 
 static unsigned in_state(uint32_t a, uint32_t b) {
@@ -214,11 +240,16 @@ void arm_smp_standby_poll(void) {
 
 void arm_smp_wake(void) {
     if (!load(&sleep_request)) return;
+#ifdef SOS2_BOARD_NEXUS5
+    /* Deliver the SGI before releasing the wait. A worker then clears it
+     * before publishing IDLE. A worker still entering WFI has its timer. */
+    nexus5_cpu_power_wake(in_state(CPU_ASLEEP, CPU_ASLEEP));
+#endif
     publish(&sleep_request, 0);
     uint64_t start = time_us();
 #ifdef SOS2_BOARD_REDMI2
     uint64_t sent = 0;
-#else
+#elif defined(SOS2_BOARD_GTA7LITE)
     unsigned restarted = 0;
 #endif
     for (unsigned waiting = in_state(CPU_ASLEEP, CPU_STARTING); waiting;
@@ -228,15 +259,16 @@ void arm_smp_wake(void) {
             online_mask &= ~waiting;
             return;
         }
-        unsigned asleep = in_state(CPU_ASLEEP, CPU_ASLEEP);
 #ifdef SOS2_BOARD_REDMI2
+        unsigned asleep = in_state(CPU_ASLEEP, CPU_ASLEEP);
         if (asleep && (!sent || now - sent >= WAKE_RETRY_US)) {
             redmi2_cpu_power_wake(asleep);
             sent = now;
         }
-#else
+#elif defined(SOS2_BOARD_GTA7LITE)
         /* A CPU the firmware refused to turn off wakes from its wait by
          * itself; one still on its way off is restarted once it is off. */
+        unsigned asleep = in_state(CPU_ASLEEP, CPU_ASLEEP);
         for (unsigned i = 1; i < CPU_MAX; ++i)
             if ((asleep & ~restarted & (1u << i)) &&
                 gta7lite_cpu_on(cpu_records[i].mpidr, (uintptr_t)arm_secondary_entry))
@@ -269,13 +301,12 @@ _Noreturn void arm_cpu_secondary(struct cpu_record *cpu) {
     /* TLBs, caches and branch history start empty after power-up. */
     last_space[cpu->index] = 0;
     user_runtime_init();
-    publish(&cpu->state, CPU_IDLE);
+    publish_resting_state(cpu);
     for (;;) {
         uint32_t state = load(&cpu->state);
         if (state == CPU_BUSY) execute(cpu);
 #ifdef SOS2_CPU_SLEEP
-        else if (state == CPU_IDLE && load(&sleep_request) && (sleepers & (1u << cpu->index)))
-            cpu_sleep(cpu);
+        else if (state == CPU_ASLEEP) cpu_sleep(cpu);
 #endif
         else __asm__ volatile("wfe" ::: "memory");
     }
@@ -340,5 +371,8 @@ void smp_init(const struct platform_devices *devices) {
 #endif
 #ifdef SOS2_BOARD_GTA7LITE
     if (devices->psci_method == CPU_BOOT_SMC) sleepers = online_mask & ~1u;
+#endif
+#ifdef SOS2_BOARD_NEXUS5
+    if (native) sleepers = online_mask & ~1u;
 #endif
 }

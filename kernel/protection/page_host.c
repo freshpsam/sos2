@@ -1833,6 +1833,8 @@ static void web_pass_step(void) {
     }
 }
 
+bool page_host_frame_pending(void) { return web_damage.right || web_pass.next < web_pass.bottom; }
+
 void page_host_render(void) {
     if (boot_url_retry_at && loop_time_us() >= boot_url_retry_at) {
         boot_url_retry_at = 0;
@@ -1851,7 +1853,7 @@ void page_host_render(void) {
     status_tick();
     screen_keyboard_tick(&keyboard, loop_time_us(), soft_emit, 0);
     if (!display || (!dirty && !address_damage && !keyboard_damage && !widget_count &&
-                     !web_damage.right && web_pass.next >= web_pass.bottom))
+                     !page_host_frame_pending()))
         return;
     /* A phone scanout is uncached. Comparing a whole frame to highlight one
      * key can exceed the touch report deadline and turn its release into a

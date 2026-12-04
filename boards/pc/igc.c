@@ -298,7 +298,8 @@ static bool mac_address(uint8_t mac[6]) {
 bool igc_init(const struct platform_devices *devices, struct net_device *device) {
     (void)devices;
     net = device;
-    *device = (struct net_device){online, link, poll, send, stop, {0}, 0, 0};
+    *device = (struct net_device){
+        .online = online, .link = link, .poll = poll, .send = send, .stop = stop};
     running = false;
     if (!card) return false;
     i225 = i225_family(card);

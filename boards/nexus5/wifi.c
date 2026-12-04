@@ -29,10 +29,9 @@
  * a quiet network count as the network heard while the firmware holds the
  * link. Frames and news reach the station in the order they came. The
  * firmware has no management frame protection, so the station never
- * negotiates it (no_pmf). In standby, once the station has left its network
- * or has none, the firmware takes its radio down, as for an interface
- * brought down, and nothing polls the chip until standby ends. A failure
- * turns the chip's supply off. */
+ * negotiates it (no_pmf). When no network or survey needs the radio, or
+ * once the station has disconnected for standby, the chip and SDIO clocks
+ * turn off. The next survey or connection reloads the firmware. */
 
 enum {
     REG_ON = 26,
@@ -52,7 +51,6 @@ enum {
     /* Broadcom ioctls (brcmfmac fwil.h). */
     GET_VERSION = 1,
     UP = 2,
-    DOWN = 3,
     SET_INFRA = 20,
     SET_SSID = 26,
     SET_KEY = 45,
@@ -360,7 +358,7 @@ static bool install(const struct wifi_station *s, const struct wifi_key *k) {
 }
 
 static int configure(enum wifi_action action, const struct wifi_station *s, uint64_t now) {
-    if (!radio_ready) return -1;
+    if (!radio_ready || radio_down) return -1;
     switch (action) {
         case WIFI_SCAN_INIT:
         case WIFI_SCAN_FINISH:
@@ -460,30 +458,19 @@ static const char *start(const unsigned char address[6]) {
     return 0;
 }
 
-/* After a failure: the chip's supply off; the bus and the driver refuse it
- * from then on. */
-static void stop(void) {
-    radio_ready = false;
+static void power_off(void) {
     nexus5_bcm_stop();
     nexus5_sdio_stop();
     mmio_write32(nexus5_gpio(REG_ON) + 4, 0);
     barrier();
+    (void)nexus5_pmic_write(SLEEP_CLOCK + ENABLE, 0);
+    radio_down = true;
 }
 
-/* Down while the station is quiet in standby (wifi_device_quiet), up again
- * after: false while it is down. */
-static bool radio_awake(void) {
-    bool quiet = wifi_device_quiet();
-    if (quiet != radio_down) {
-        uint8_t v[4];
-        put32(v, 0);
-        if (nexus5_bcm_ioctl(quiet ? DOWN : UP, true, v, 4, 0)) {
-            wifi_device_fail(quiet ? "Wi-Fi radio did not go down" : "Wi-Fi radio did not come up");
-            return false;
-        }
-        radio_down = quiet;
-    }
-    return !radio_down;
+/* The shared device stops scheduling the radio after a failure. */
+static void stop(void) {
+    power_off();
+    radio_ready = false;
 }
 
 /* A queue entry to the station: a frame, or the firmware's news. */
@@ -501,7 +488,17 @@ static void deliver(unsigned slot) {
 }
 
 static uint64_t service(void) {
-    if (!radio_ready) {
+    /* Probe once so the settings screen can report a missing chip. Keep
+     * its discovered identity while the chip is off between requests. */
+    if (radio_ready && (wifi_device_unused() || wifi_device_quiet())) {
+        if (!radio_down) power_off();
+        return 250000;
+    }
+    if (!radio_ready || radio_down) {
+        memset(&link, 0, sizeof(link));
+        link.group = -1;
+        memset(&scan, 0, sizeof(scan));
+        queue_head = queue_count = 0;
         const char *error = nexus5_sdio_start();
         if (!error) error = nexus5_bcm_start(event, frame, room);
         if (!error) error = configure_firmware();
@@ -511,11 +508,8 @@ static uint64_t service(void) {
         }
         radio_ready = true;
         radio_down = false;
-        queue_head = queue_count = 0;
-        link.group = -1;
         return 2000;
     }
-    if (!radio_awake()) return 250000;
     if (!wifi_device_seed() || !wifi_device_begin(time_us())) return 20000;
     if (!nexus5_bcm_poll()) {
         wifi_device_fail("Wi-Fi chip stopped answering");

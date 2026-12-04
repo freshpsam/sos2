@@ -360,6 +360,11 @@ bool network_startup_pending(void) {
     return device.online && device.online() && (!started || random_count < RANDOM_WORDS);
 }
 
+uint64_t network_poll_deadline(uint64_t now) {
+    if (device.next_poll) return device.next_poll();
+    return device.online() ? now + 2000 : UINT64_MAX;
+}
+
 void network_poll(void) {
     poll_us = loop_time_us();
     poll_ms = (u32_t)(poll_us / 1000);

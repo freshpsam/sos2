@@ -45,6 +45,7 @@ enum {
     CMD_RESET = 2,
     CMD_ITC_8 = 8u << 16, /* interrupt threshold, as LK sets it */
     PORTSC_ULPI = 0x80000000u,
+    PORTSC_PHCD = 1u << 23, /* PHY suspend, acknowledged when its clock stops */
     MODE_DEVICE = 2,
     STS_URI = 1u << 6, /* bus reset */
     STS_PCI = 1u << 2, /* port change: the speed is known */
@@ -106,6 +107,8 @@ _Static_assert(sizeof(struct dma) <= 0x4000 && CHUNK <= 0x10000 - 0x4000, "USB D
 #define chunk ((uint8_t *)CHUNK_AREA)
 
 static bool started, connected, configured, high_speed, receiving, released;
+static bool phy_asleep;
+static uint64_t check_vbus_at, reclaim_at;
 
 static uint32_t reg(unsigned offset) { return mmio_read32(USB + offset); }
 
@@ -260,8 +263,23 @@ const char *nexus5_usb_init(void) {
     return 0;
 }
 
+/* The PHY and both GCC branches can stop while the port has neither a
+ * host nor VBUS. The charger senses cable insertion independently. */
+static bool wake_phy(void) {
+    if (!phy_asleep) return true;
+    nexus5_store(GCC_USB_HS_AHB_CBCR, mmio_read32(GCC_USB_HS_AHB_CBCR) | 1);
+    nexus5_store(GCC_USB_HS_SYSTEM_CBCR, mmio_read32(GCC_USB_HS_SYSTEM_CBCR) | 1);
+    if (!nexus5_wait_bits(GCC_USB_HS_AHB_CBCR, CLOCK_OFF, false, 1000) ||
+        !nexus5_wait_bits(GCC_USB_HS_SYSTEM_CBCR, CLOCK_OFF, false, 1000)) return false;
+    set(PORTSC, reg(PORTSC) & ~(uint32_t)PORTSC_PHCD);
+    if (!nexus5_wait_bits(USB + PORTSC, PORTSC_PHCD, false, 10000)) return false;
+    phy_asleep = false;
+    return true;
+}
+
 bool nexus5_usb_rescue(void) {
-    if (released) released = started = false; /* a panic takes the port back from a host */
+    if (released) nexus5_usb_reclaim(); /* a panic takes the port back from a host */
+    if (released) return false;
     if (!started && nexus5_usb_init()) return false;
     nexus5_usb_connect();
     return true;
@@ -278,8 +296,43 @@ bool nexus5_usb_configured(void) { return configured; }
 
 void nexus5_usb_reclaim(void) {
     if (!released) return;
-    released = started = false;
-    if (!nexus5_usb_init()) nexus5_usb_connect();
+    if (wake_phy()) {
+        started = false;
+        if (!nexus5_usb_init()) {
+            released = false;
+            reclaim_at = 0;
+            nexus5_usb_connect();
+            return;
+        }
+    }
+    reclaim_at = time_us() + 250000;
+}
+
+bool nexus5_usb_power_poll(bool standby) {
+    if (!released && (!standby || !started)) return true;
+    uint64_t now = loop_time_us();
+    bool powered = true;
+    if (standby) {
+        if (now < check_vbus_at) return !released;
+        check_vbus_at = now + 250000;
+        if (!nexus5_usb_input(&powered)) return !released;
+    }
+    if (powered) {
+        if (released && now >= reclaim_at) nexus5_usb_reclaim();
+    } else if (!released) {
+        uint32_t core = mmio_read32(GCC_USB_HS_SYSTEM_CBCR), bus = mmio_read32(GCC_USB_HS_AHB_CBCR);
+        if (!(core & bus & 1)) return true;
+        nexus5_usb_release();
+        phy_asleep = true; /* restore the PHY even if its suspend acknowledgement is late */
+        set(PORTSC, reg(PORTSC) | PORTSC_PHCD);
+        if (nexus5_wait_bits(USB + PORTSC, PORTSC_PHCD, true, 10000)) {
+            nexus5_store(GCC_USB_HS_SYSTEM_CBCR, core & ~1u);
+            nexus5_store(GCC_USB_HS_AHB_CBCR, bus & ~1u);
+        } else {
+            nexus5_usb_reclaim();
+        }
+    }
+    return !released;
 }
 
 void nexus5_usb_connect(void) {

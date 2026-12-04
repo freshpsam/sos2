@@ -4,8 +4,8 @@
  * qcom,msm-qgic2 route is selected by machine.c, not inferred from QEMU addresses.
  * Match the Linux qgic2 binding rather than requiring ARM's optional peripheral
  * identity layout. In both cases a bounded live timer-route probe must pass
- * before any user IRQ is unmasked. Only standby sleeps (cpu_sleep_us),
- * powering CPU 0 down on the phone.
+ * before any user IRQ is unmasked. CPU 0 can also use the timer to idle
+ * between polls with IRQs masked.
  * https://documentation-service.arm.com/static/5f8ff21df86e16515cdbfafe
  * https://github.com/torvalds/linux/blob/master/drivers/irqchip/irq-gic.c
  */
@@ -510,7 +510,7 @@ void timer_stop(bool acknowledge) {
     stop();
 }
 
-/* Standby on CPU 0, with IRQs masked: sleep until about `microseconds` (at most
+/* Timed idle with IRQs masked: sleep until about `microseconds` (at most
  * 1 s) have passed; an early wake only means an earlier poll. QEMU halts the
  * CPU in WFI until the virtual timer's interrupt is pending; it is never taken.
  * On the phone CPU 0 powers down until a memory-mapped timer wakes it
@@ -524,16 +524,29 @@ void cpu_sleep_us(uint32_t microseconds) {
     if (microseconds > 1000000) microseconds = 1000000;
     uint64_t deadline = arch_counter_synchronized() + ticks(microseconds);
 #ifdef SOS2_BOARD_REDMI2
-    if (redmi2_cpu0_sleep(microseconds)) return;
-    uint32_t saved_kctl = arch_timer_kernel_control();
-    uint32_t stream = (saved_kctl & ~0xfcu) | (15u << 4) | (1u << 2);
-    arch_timer_set_kernel_control(stream);
+    /* Short desktop waits keep the core powered. Use coarse counter events
+     * until close to the deadline, then bit 9 (53 us at 19.2 MHz). */
+    bool short_wait = microseconds <= 8000;
+    if (!short_wait && redmi2_cpu0_sleep(microseconds)) return;
+    uint32_t saved_kctl = arch_timer_kernel_control(), control = saved_kctl;
     /* The power key's line rising ends the wait, as it ends a power-down;
      * one already up is left to the caller's polls. */
-    bool watch = !redmi2_cpu0_source_raised();
-    while ((int64_t)(arch_counter_synchronized() - deadline) < 0 &&
-           !(watch && redmi2_cpu0_source_raised()))
+    bool watch = !short_wait && !redmi2_cpu0_source_raised();
+    for (;;) {
+        uint64_t now = arch_counter_synchronized();
+        if ((int64_t)(now - deadline) >= 0 || (watch && redmi2_cpu0_source_raised())) break;
+        /* Bit n rises once per 2^(n+1) ticks. Only choose a coarser bit
+         * when at least one full period still fits in the desktop wait. */
+        unsigned bit = 15;
+        if (short_wait && deadline - now < (1u << 16))
+            bit = deadline - now >= (1u << 13) ? 12 : 9;
+        uint32_t stream = (saved_kctl & ~0xfcu) | (bit << 4) | (1u << 2);
+        if (stream != control) {
+            arch_timer_set_kernel_control(stream);
+            control = stream;
+        }
         __asm__ volatile("wfe" ::: "memory");
+    }
     arch_timer_set_kernel_control(saved_kctl);
 #else
     arch_timer_set_control(0);

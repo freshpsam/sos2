@@ -9,6 +9,7 @@
 #include "wifi_setup.h"
 #include "wifi_device.h"
 #include "process.h"
+#include "smp.h"
 #include "usb_host.h"
 
 /* The Nexus 5's part of the kernel's start and main loop (kernel/main.c):
@@ -17,7 +18,7 @@
  * CPUs' faster clocks before it and their rise while pages work, touch, and
  * a USB keyboard or mouse in an OTG adapter (usb_host.c).
  * Its standby: touch asleep, the backlight off and the panel asleep, Wi-Fi's
- * radio down once quiet, CPU 0 and the L2 at 300 MHz. */
+ * radio off once quiet, all CPU clocks and the L2 at 300 MHz. */
 extern char __image_start[], __image_end[];
 
 static const char *usb; /* why the USB link is unavailable, or NULL */
@@ -51,6 +52,7 @@ void board_handoff(struct platform_devices *d, uintptr_t dtb_address, struct fra
 
 void board_before_pages(const struct platform_devices *d) {
     (void)d;
+    nexus5_gpu_idle_handoff();
     /* The USB link, connected once polls run often (before process_init):
      * fastboot from the computer. */
     usb = nexus5_usb_init();
@@ -72,12 +74,15 @@ bool board_processes_ready(const struct platform_devices *d, const struct frameb
     /* The main loop polls the panel and the link from here on; allocations
      * then must not (boot_progress.h). */
     boot_progress_set_handler(0);
+    nexus5_cpu_idle_init(smp_online());
+    nexus5_cpu_clock_touch();
     return false;
 }
 
 void board_poll(void) {
     nexus5_usb_poll();
     nexus5_usb_host_poll();
+    nexus5_emmc_poll();
 }
 
 enum board_power board_power_poll(void) {

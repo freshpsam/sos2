@@ -146,7 +146,8 @@ static void stop(void) {
 bool ne2k_init(const struct platform_devices *devices, struct net_device *device) {
     (void)devices;
     net = device;
-    *device = (struct net_device){online, link, poll, send, stop, {0}, 0, 0};
+    *device = (struct net_device){
+        .online = online, .link = link, .poll = poll, .send = send, .stop = stop};
     running = backlog = false;
     const struct pci_function *card = 0;
     for (unsigned i = 0; !card; ++i) {

@@ -4,6 +4,7 @@
 #include "vm.h"
 void network_init(const struct platform_devices *);
 void network_poll(void);
+uint64_t network_poll_deadline(uint64_t now);
 /* count words of the stack's randomness for the kernel's own network
  * services, or false, taking none, while it does not hold them and a reserve
  * for the stack besides: a word asked of an empty pool stops the network

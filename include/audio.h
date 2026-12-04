@@ -54,6 +54,8 @@ void audio_service(void);
  * frames, silence where one runs short, which counts them played. */
 uint32_t audio_ready(void);
 void audio_mix(struct audio_frame *out, uint32_t count);
+/* Advance unpaused streams on a silent output without constructing samples. */
+void audio_discard(uint64_t frames);
 
 /* The volume a device's driver applies to the mix, which the volume keys
  * step: from 0, silent, to AUDIO_VOLUME_STEPS, full scale, 3 dB a step. */

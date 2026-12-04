@@ -240,6 +240,11 @@ bool wifi_device_quiet(void) {
                                  !station.configuring));
 }
 
+bool wifi_device_unused(void) {
+    return !restart_requested && !survey_requested &&
+           (!station_started || (station.survey && station.state == WIFI_IDLE && !survey_resume));
+}
+
 static bool start_radio(const unsigned char mac[6]) {
     if (state.enabled || state.failed || !wifi_mac_valid(mac)) return false;
     memcpy(profile.mac, mac, 6);
@@ -267,6 +272,7 @@ static unsigned connect_profile(const struct wifi_profile *next) {
     if (!++request_id) ++request_id;
     restart_requested = true;
     survey_requested = survey_resume = false;
+    next_service = 0;
     receive_head = receive_count = 0;
     return request_id;
 }
@@ -274,6 +280,7 @@ static unsigned connect_profile(const struct wifi_profile *next) {
 static void scan_networks(void) {
     if (state.enabled && !state.failed) {
         survey_requested = restart_requested = true;
+        next_service = 0;
         receive_head = receive_count = 0;
     }
 }
@@ -307,6 +314,8 @@ static void snapshot(struct wifi_radio_view *out) {
 }
 
 static bool running(void) { return state.enabled && !state.failed; }
+
+static uint64_t next_poll(void) { return running() ? next_service : UINT64_MAX; }
 
 static bool service_pending(void) {
     return state.stopping || (running() && loop_time_us() >= next_service) ||
@@ -369,7 +378,8 @@ void wifi_device_init(const struct wifi_radio *r, struct net_device *out) {
     random_head = 0;
     random_wanted = false;
     *out = (struct net_device){
-        .online = online, .link = link, .poll = poll, .send = send_frame, .stop = stop};
+        .online = online, .link = link, .poll = poll, .send = send_frame, .stop = stop,
+        .next_poll = next_poll};
     const struct runtime_file *config = runtime_file_find("/system/wifi-profile");
     struct wifi_profile bootstrap;
     bool imported =
@@ -386,7 +396,7 @@ const struct wifi_device_view *wifi_device_view(void) { return &state; }
 
 void wifi_device_standby(bool on) {
     standby_wanted = on;
-    if (!on) next_service = 0; /* the radio back at once */
+    next_service = 0;
 }
 
 size_t wifi_device_random(void *out, size_t size) {

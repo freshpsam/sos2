@@ -98,5 +98,9 @@ void kernel_main(const void *dtb) {
         while (haptics_poll()) display_poll();
         arch_yield();
         process_step();
+        /* Check polled input at least twice a frame. The scheduler also
+         * observes earlier thread deadlines and the network's next poll. */
+        uint32_t idle = page_host_frame_pending() ? 0 : process_idle_us(8000);
+        if (idle) cpu_sleep_us(idle);
     }
 }
