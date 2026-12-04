@@ -20,9 +20,9 @@ page on SOS2's own kernel, with no Linux.
   and a touch keyboard.
 - **FILER** opens the [file explorer and text editor](docs/filer.md), which
   sees the whole file system.
-- **REMOTE** lets a VNC viewer on the same network show and work the
-  desktop: the button then shows the password, and the Wi-Fi screen the
-  address ([details](docs/architecture.md#remote-desktop)).
+- VNC starts automatically. To connect from the same network, use the
+  address on the **WI-FI** screen and the password on the desktop's top
+  bar. Tap the password to turn VNC off. [Remote desktop](docs/architecture.md#remote-desktop).
 - Screens are landscape and 480 pixels tall. Hold the phones and the tablet
   sideways, top to the left.
 - Each page or app is an isolated process. Its top bar has **Close**,

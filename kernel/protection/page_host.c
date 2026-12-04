@@ -334,9 +334,9 @@ enum {
  * whether or not it has Home and Back keys too (the Redmi 2's below its
  * display, a keyboard's), BACK on the right as on Samsung's navigation bar.
  * REMOTE is the remote desktop's switch (remote_desktop.h): while on, its
- * label is the password. A page's title follows the places, on the desktop
- * its status lines; the clock and the battery are at the right end
- * (STATUS_WIDTH). */
+ * label shows the password once ready. A page's title follows the places,
+ * on the desktop its status lines. The clock and the battery are at the
+ * right end (STATUS_WIDTH). */
 enum {
     HEADER_Y = (WEB_TOP - CONTROL_HEIGHT) / 2,
     CLOSE_X = DESKTOP_MARGIN,
@@ -1415,9 +1415,7 @@ static void browser_action(unsigned action) {
         return;
     }
     if (action == ACTION_REMOTE) {
-        browser_message = remote_desktop_set(!remote_desktop_on())
-                              ? 0
-                              : "REMOTE NEEDS SECURE RANDOMNESS / TRY AGAIN SHORTLY";
+        browser_message = remote_desktop_set(!remote_desktop_on()) ? 0 : "REMOTE UNAVAILABLE";
         dirty = true;
         return;
     }
@@ -1702,8 +1700,9 @@ static void page_header_render(struct framebuffer *screen, unsigned x, unsigned 
                  HEADER_Y + (CONTROL_HEIGHT - 16) / 2, "SOS2", 2, 0xf1f5f6);
         if (!desktop_wifi_visible()) {
             header_button(screen, WIFI_X, "WI-FI");
-            header_button(screen, REMOTE_X,
-                          remote_desktop_on() ? remote_desktop_password() : "REMOTE");
+            const char *remote = remote_desktop_password();
+            if (!remote[0]) remote = remote_desktop_on() ? "VNC WAIT" : "REMOTE";
+            header_button(screen, REMOTE_X, remote);
             desktop_status_render(screen);
             return;
         }

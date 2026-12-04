@@ -286,19 +286,19 @@ Each opens with what it changes.
 
 ## Remote desktop
 
-**REMOTE** on the desktop's top bar turns on a VNC server
-(`kernel/net/remote_desktop.c`: RFB 3.8 on TCP port 5900), so that a VNC
-viewer on another computer of the same network shows the desktop and works
-it. While it is on, the button's label is the password; the device's
-address is in the Wi-Fi screen's status, on an Ethernet too. A status line
-beside the button names the viewer in use. The same button turns the server
-off.
+SOS2 starts its VNC server automatically at boot (`kernel/net/remote_desktop.c`,
+RFB 3.8 on TCP port 5900). Connect a viewer on the same network using the
+address on the Wi-Fi screen and the password on the desktop's top bar.
+The Wi-Fi screen also shows the address on Ethernet. The button shows
+**VNC WAIT** until secure randomness is ready. Tap it to turn the server
+off for this boot. Tap **REMOTE** to turn it back on. A status line beside
+the button names the connected viewer.
 
 - The viewer's mouse button is a finger and its wheel scrolls. Its keys are
   a keyboard's: it sends characters, which become the US layout's keys that
   pages are told.
-- The password is new each time the button turns the server on, eight
-  capitals and digits. The server is off after every restart.
+- The default boot password has eight random capital letters and digits.
+  Turning the server back on generates a fresh password.
 - One viewer at a time: a new one that knows the password takes the place
   of the last. Only addresses on the device's own subnet connect, and after
   a wrong password nothing connects for 2 s.
@@ -316,13 +316,14 @@ off.
   their Wi-Fi leaves the network in standby. In v86 no viewer of your
   network reaches it: its network card ends at a proxy that the browser tab
   connects to.
-- In QEMU, `make run RUN_ARGS='--remote PASSWORD'` starts with the server
-  on (the boot argument `sos2.remote=`) and forwards this computer's port
-  5900 to it; `--remote-port` picks another port. `make x86-run` takes the
-  same; x64's stick (`make x64-run`) only `--remote-port`, for its desktop's
-  REMOTE button. With virgl, a viewer needs CPU frames: pages
-  opened while one is connected present them, and a page already open gives
-  up its GPU until it is opened again.
+- In QEMU, `RUN_ARGS='--remote-port 5900'` forwards port 5900 on localhost
+  to the guest for `make run`, `make x64-run` and `make x86-run`. For an
+  unattended session, `make run` and `make x86-run` also accept
+  `RUN_ARGS='--remote PASSWORD'`. This supplies the boot password
+  (`sos2.remote=PASSWORD`) and forwards port 5900 by default.
+  With virgl, a viewer needs CPU frames. Pages opened while a viewer is
+  connected present them. A page already open gives up its GPU until it is
+  opened again.
 
 ## Video
 

@@ -73,7 +73,7 @@ enum {
  * shadow holds (the viewer asked for the region whole). */
 enum { CLEAN, DIRTY, FORCED };
 
-enum phase { FREE, VERSION, SECURITY, RESPONSE, CLIENT_INIT, MESSAGE, ENCODINGS };
+enum phase { FREE, VERSION, SECURITY, CHALLENGE, RESPONSE, CLIENT_INIT, MESSAGE, ENCODINGS };
 
 struct client {
     struct tcp_pcb *pcb;
@@ -105,7 +105,7 @@ struct copy {
 static struct {
     const struct framebuffer *desktop;
     unsigned width, columns, tiles;
-    bool on;
+    bool on; /* requested, even while waiting for a password */
     char password[REMOTE_PASSWORD_MAX + 1];
     struct tcp_pcb *listener;
     uint64_t now, refused_until;
@@ -649,17 +649,6 @@ static bool take(struct client *c, uint8_t *out, unsigned length) {
     return true;
 }
 
-static void challenge(struct client *c) {
-    uint32_t words[4];
-    if (!network_random_words(words, 4)) {
-        c->failed = true;
-        return;
-    }
-    memcpy(c->challenge, words, sizeof(c->challenge));
-    reply(c, c->challenge, sizeof(c->challenge));
-    c->phase = RESPONSE;
-}
-
 /* VNC's check: the challenge's two blocks under DES with the password as the
  * key, each of its bytes' bits in reverse. */
 static bool response_right(const struct client *c, const uint8_t *response) {
@@ -701,7 +690,7 @@ static bool message(struct client *c) {
             c->minor = (b[8] - '0') * 100u + (b[9] - '0') * 10u + (b[10] - '0');
             if (c->minor < 7) { /* 3.3: the server names the one security type */
                 reply(c, (const uint8_t[]){0, 0, 0, 2}, 4);
-                challenge(c);
+                c->phase = CHALLENGE;
             } else {
                 reply(c, (const uint8_t[]){1, 2}, 2);
                 c->phase = SECURITY;
@@ -710,8 +699,18 @@ static bool message(struct client *c) {
         case SECURITY:
             if (!take(c, b, 1)) return false;
             if (b[0] != 2) c->failed = true;
-            else challenge(c);
+            else c->phase = CHALLENGE;
             return true;
+        case CHALLENGE: {
+            /* At boot the password can be ready before the next random
+             * words. Wait within this connection's handshake deadline. */
+            uint32_t words[4];
+            if (!network_random_words(words, 4)) return false;
+            memcpy(c->challenge, words, sizeof(c->challenge));
+            reply(c, c->challenge, sizeof(c->challenge));
+            c->phase = RESPONSE;
+            return true;
+        }
         case RESPONSE:
             if (!take(c, b, 16)) return false;
             if (response_right(c, b)) {
@@ -816,7 +815,7 @@ static err_t accepted(void *argument, struct tcp_pcb *pcb, err_t error) {
     for (unsigned i = 0; i < CLIENTS && !c; ++i)
         if (state.clients[i].phase == FREE) c = &state.clients[i];
     const struct netif *interface = netif_default;
-    if (!state.on || !c || !interface || state.now < state.refused_until ||
+    if (!state.password[0] || !c || !interface || state.now < state.refused_until ||
         !ip4_addr_net_eq(ip_2_ip4(&pcb->remote_ip), netif_ip4_addr(interface),
                          netif_ip4_netmask(interface)))
         return ERR_MEM;
@@ -854,11 +853,27 @@ static void listen(void) {
     tcp_accept(state.listener, accepted);
 }
 
+static bool generate_password(void) {
+    /* Eight characters from 27 letters and digits that read distinctly
+     * on the desktop. Each 16-bit draw selects one character. */
+    static const char characters[] = "ACDEFHJKLMNPRTUVWXY23456789";
+    uint32_t words[REMOTE_PASSWORD_MAX / 2];
+    if (!network_random_words(words, REMOTE_PASSWORD_MAX / 2)) return false;
+    for (unsigned i = 0; i < REMOTE_PASSWORD_MAX; ++i)
+        state.password[i] =
+            characters[(words[i / 2] >> (16 * (i & 1)) & 0xffff) * (sizeof(characters) - 1) >> 16];
+    state.password[REMOTE_PASSWORD_MAX] = 0;
+    return true;
+}
+
 void remote_desktop_poll(uint64_t now, bool addressed) {
     if (!state.desktop) return;
     state.now = now;
-    if (state.on && !state.listener) listen();
-    if (!state.on && state.listener) {
+    /* Enable requests wait for randomness. A quick off/on can leave the old
+     * listener here until this poll, but disabling cleared its password. */
+    if (state.on && !state.password[0] && generate_password()) page_host_redraw();
+    if (state.password[0] && !state.listener) listen();
+    if (!state.password[0] && state.listener) {
         (void)tcp_close(state.listener);
         state.listener = 0;
     }
@@ -866,10 +881,10 @@ void remote_desktop_poll(uint64_t now, bool addressed) {
         struct client *c = &state.clients[i];
         if (c->phase == FREE) continue;
         bool waited = c != state.viewer && now >= c->deadline;
-        for (unsigned n = 0;
-             n < STEP_MESSAGES && state.on && addressed && !waited && !c->failed && message(c);
+        for (unsigned n = 0; n < STEP_MESSAGES && state.password[0] && addressed && !waited &&
+                             !c->failed && message(c);
              ++n) { }
-        if (!state.on || !addressed || waited || c->failed) drop(c);
+        if (!state.password[0] || !addressed || waited || c->failed) drop(c);
     }
     if (state.viewer) {
         flush();
@@ -911,19 +926,6 @@ bool remote_desktop_viewing(void) { return state.viewer != 0; }
 
 bool remote_desktop_set(bool on) {
     if (!state.desktop) return !on;
-    if (on && !state.on) {
-        /* Eight of the 27 capitals and digits none of which reads as another
-         * in the desktop's type (no 0 O Q, 1 I, 2 Z, 5 S, 6 G, 8 B):
-         * 38 bits, each character from 16 random ones. */
-        static const char characters[] = "ACDEFHJKLMNPRTUVWXY23456789";
-        uint32_t words[REMOTE_PASSWORD_MAX / 2];
-        if (!network_random_words(words, REMOTE_PASSWORD_MAX / 2)) return false;
-        for (unsigned i = 0; i < REMOTE_PASSWORD_MAX; ++i)
-            state.password[i] =
-                characters[(words[i / 2] >> (16 * (i & 1)) & 0xffff) * (sizeof(characters) - 1) >>
-                           16];
-        state.password[REMOTE_PASSWORD_MAX] = 0;
-    }
     if (!on) {
         memset(state.password, 0, sizeof(state.password));
         /* The poll owns the close. Re-enabling before it runs must still
@@ -935,12 +937,12 @@ bool remote_desktop_set(bool on) {
 }
 
 void remote_desktop_boot(const char *bootargs) {
-    char password[REMOTE_PASSWORD_MAX + 1];
-    if (!state.desktop || !boot_argument_copy(bootargs, "sos2.remote=", password, sizeof(password)))
-        return;
-    if (!password[0]) panic("invalid sos2.remote boot argument");
-    memcpy(state.password, password, sizeof(password));
+    if (!state.desktop) return;
+    if (boot_argument_copy(bootargs, "sos2.remote=", state.password, sizeof(state.password)) &&
+        !state.password[0])
+        panic("invalid sos2.remote boot argument");
     state.on = true;
+    page_host_redraw();
 }
 
 void remote_desktop_init(const struct framebuffer *desktop) {

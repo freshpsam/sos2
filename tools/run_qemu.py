@@ -142,8 +142,8 @@ def bios_command(kernel, initrd, display="gtk", cpus=1, accel=None, disk=None, r
     mouse; an NE2000; one CPU, as v86 has, unless more are asked for; 2 GiB,
     all the kernel maps; and disk, a data disk (make x86's sos2-x86-data.img
     or a copy), as the primary IDE channel's first disk, where v86 puts its
-    hard disk image. remote: the remote desktop on from the start with this
-    password, added to that copy's command line (tools/package_v86.py wrote
+    hard disk image. remote: an optional boot password for the remote
+    desktop, added to that copy's command line (tools/package_v86.py wrote
     it into the bzImage, as v86 gives none), and reached at remote_port (5900
     unless given)."""
     accel = accel or ("kvm" if kvm_usable() else "tcg")
@@ -175,8 +175,8 @@ def command(display="gtk", bundle=None, disk=None, ram_only=False, cpus=4, graph
             jsc=None, audio=None, accel=None, screen=None, boot=(), remote=None, remote_port=None):
     """QEMU's command line; graphics: the machine's own display (virtio-gpu on
     microvm, ramfb elsewhere) unless given; boot: more sos2.* boot arguments,
-    such as sos2.open= (tools/wpt.py); remote: the remote desktop on from the
-    start with this password, reached at remote_port (5900 unless given)."""
+    such as sos2.open= (tools/wpt.py); remote supplies a boot password for
+    the remote desktop and forwards remote_port (5900 unless given)."""
     variable, binary, cpu, limit, memory = MACHINES[arch]
     x64 = arch == "x64"
     graphics = graphics or ("virtio-gpu" if x64 else "ramfb")
@@ -292,9 +292,8 @@ def main():
                              "or sdl; wav:FILE records it; none has no sound device, so pages play silently "
                              "as on the phone and the tablet (default: pa or pipewire when one runs, else none)")
     parser.add_argument("--remote", metavar="PASSWORD",
-                        help="start with the remote desktop on and this password of 1-8 characters, in place of "
-                             "the Wi-Fi screen's REMOTE button and the password it makes up: a VNC viewer on this "
-                             "computer then connects to localhost (--remote-port)")
+                        help="use this VNC password of 1-8 characters at boot and forward the server to "
+                             "localhost (--remote-port). By default SOS2 generates a password on the desktop")
     parser.add_argument("--remote-port", type=int, metavar="PORT",
                         help="this computer's port that reaches SOS2's remote desktop, for this computer alone "
                              "(default: 5900 with --remote, else none)")

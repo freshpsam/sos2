@@ -7,11 +7,10 @@
 #include "user_abi.h"
 
 /* The desktop seen and used from another computer on the same network: a VNC
- * server (RFB 3.8, RFC 6143) on TCP port 5900, for any VNC viewer. Off until
- * REMOTE on the desktop's top bar turns it on, with a new password each
- * time, which is the button's label while on; off again at every start. One
- * viewer at a time: a new one that knows the password takes the place of the
- * last.
+ * server (RFB 3.8, RFC 6143) on TCP port 5900. It starts automatically
+ * with a fresh password on the desktop's top bar. The button turns it off
+ * or back on with another password. A new viewer that knows the password
+ * takes the place of the last.
  *
  * VNC's password check is DES, and nothing after it is encrypted: for a
  * network whose computers are trusted. Only addresses on the device's own
@@ -21,19 +20,19 @@ enum { REMOTE_DESKTOP_PORT = 5900, REMOTE_PASSWORD_MAX = 8, REMOTE_STATUS_MAX = 
 /* desktop: the desktop's composition, XRGB8888 and never turned, which the
  * viewer is shown; the viewer's pointer names its pixels. */
 void remote_desktop_init(const struct framebuffer *desktop);
-/* sos2.remote=PASSWORD among the boot arguments: on from the start with
- * that password of 1 to 8 characters, for unattended runs
- * (RUN_ARGS='--remote PASSWORD'); another length stops the boot. */
+/* Enable at boot. sos2.remote=PASSWORD supplies a password of 1 to 8
+ * characters for unattended runs. Otherwise the network poll generates it. */
 void remote_desktop_boot(const char *bootargs);
-/* On, with a new random password, or off, which drops the viewer. False
- * when it cannot be turned on: no randomness yet for the password. */
+/* Enable or disable the server. The network poll generates a fresh password
+ * when enabled and drops the viewer when disabled. Enabling needs a desktop. */
 bool remote_desktop_set(bool on);
+/* Enabled, including while the password is pending. */
 bool remote_desktop_on(void);
 /* A viewer is connected: pages then present CPU frames, which the
  * composition holds (QEMU's virgl shows GPU frames past it; a page open
  * there gives up its GPU, for as long as it stays open). */
 bool remote_desktop_viewing(void);
-/* The password while on, else "". */
+/* The password, or "" while waiting for randomness or turned off. */
 const char *remote_desktop_password(void);
 /* The desktop's status line while a viewer is connected, with its address;
  * false without one. The address a viewer connects to is in the Wi-Fi
