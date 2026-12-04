@@ -1,0 +1,124 @@
+PYTHON ?= python3
+.DEFAULT_GOAL := all
+.DELETE_ON_ERROR:
+
+# make help lists the targets and variables (tools/project.py).
+
+# Device targets build for their device's architecture, so they set ARCH.
+GOAL_ARCH_redmi2 := arm32
+GOAL_ARCH_nexus5 := arm32
+GOAL_ARCH_gta7lite := arm64
+GOAL_ARCH_x64 := x64
+GOAL_ARCH_x86 := x86
+DEVICE_ARCH := $(sort $(foreach goal,$(MAKECMDGOALS),$(GOAL_ARCH_$(goal))))
+ifneq ($(word 2,$(DEVICE_ARCH)),)
+$(error these targets build for $(DEVICE_ARCH): run them separately)
+endif
+ifneq ($(DEVICE_ARCH),)
+ifeq ($(origin ARCH),command line)
+ifneq ($(ARCH),$(DEVICE_ARCH))
+$(error $(MAKECMDGOALS) builds for $(DEVICE_ARCH): leave out ARCH=$(ARCH))
+endif
+endif
+ARCH := $(DEVICE_ARCH)
+endif
+
+ARCH ?= arm32
+ifeq ($(filter $(ARCH),arm32 arm64 x64 x86),)
+$(error ARCH must be arm32, arm64, x64 or x86)
+endif
+ENGINE ?= build/native-webkit-$(ARCH)/native-web.bundle
+STORAGE ?= ram
+JOBS ?= 8
+RUN_ARGS ?=
+WPT_ARCH ?= x64
+
+# Device firmware. Without the Adreno firmware from make fetch, the phones
+# draw WebGL, and the Nexus 5 its pages, on the CPU.
+REDMI2_WIFI_FIRMWARE ?= third_party/redmi2-firmware
+REDMI2_ADRENO_FIRMWARE ?= $(if $(wildcard build/redmi2-adreno/a300_pm4.fw),build/redmi2-adreno)
+NEXUS5_WIFI_FIRMWARE ?= third_party/nexus5-firmware
+NEXUS5_ADRENO_FIRMWARE ?= $(if $(wildcard build/nexus5-adreno/a330_pm4.fw),build/nexus5-adreno)
+GTA7LITE_STOCK ?= third_party/gta7lite-firmware
+GTA7LITE_TOUCH_FIRMWARE ?= $(if $(GTA7LITE_STOCK),$(GTA7LITE_STOCK)/touch-firmware)
+GTA7LITE_WIFI_FIRMWARE ?= $(if $(GTA7LITE_STOCK),$(GTA7LITE_STOCK)/wifi-firmware)
+
+include tools/build.mk
+
+# The tools read these from the environment. Variables given on the command
+# line, such as REDMI2_WIFI_PROFILE or PUBLISH, reach them anyway.
+export SOS2_ARCH := $(ARCH)
+export ARM32_PREFIX ARM64_PREFIX X64_PREFIX X86_PREFIX
+export REDMI2_WIFI_FIRMWARE REDMI2_ADRENO_FIRMWARE NEXUS5_WIFI_FIRMWARE NEXUS5_ADRENO_FIRMWARE
+export GTA7LITE_STOCK GTA7LITE_TOUCH_FIRMWARE GTA7LITE_WIFI_FIRMWARE
+
+# QEMU starts the x64 kernel's ELF itself; the ARM ones are images. x86 has
+# no QEMU machine of its own: its kernel is v86's (make x86).
+KERNEL = $(if $(filter x86,$(1)),build/pc-x86/kernel.elf,build/resources-$(1)/kernel.$(if $(filter x64,$(1)),elf,img))
+PROJECT = $(PYTHON) tools/project.py
+
+.PHONY: all help fetch engine run redmi2 nexus5 gta7lite x64 x86 x64-run x86-run publish wpt-fetch wpt clean
+
+all: $(call KERNEL,$(ARCH)) build/host/mkfs build/host/fs-image
+
+help:
+	@$(PROJECT) help
+
+# Only fetch downloads; builds never do.
+fetch:
+	$(PYTHON) tools/build_native_runtime.py fetch
+	$(PYTHON) tools/build_native_render.py fetch
+	$(PYTHON) tools/build_native_webkit.py fetch
+	$(PYTHON) tools/build_native_mesa.py fetch
+	$(PYTHON) tools/adreno_firmware.py fetch build/redmi2-adreno
+	$(PYTHON) tools/adreno_firmware.py fetch --gpu a330 build/nexus5-adreno
+
+engine:
+	$(PYTHON) tools/build_native_runtime.py newlib -j $(JOBS)
+	$(PYTHON) tools/build_native_runtime.py sdk
+	$(PYTHON) tools/build_native_runtime.py unwind
+	$(PYTHON) tools/build_native_runtime.py libstdcxx -j $(JOBS)
+	$(PYTHON) tools/build_native_runtime.py icu -j $(JOBS)
+	$(PYTHON) tools/build_native_render.py build -j $(JOBS)
+	$(PYTHON) tools/build_native_webkit.py build -j $(JOBS)
+
+run: all
+	$(PROJECT) run --engine "$(ENGINE)" --storage "$(STORAGE)" -- $(RUN_ARGS)
+
+redmi2: build/redmi2-protected-arm32/kernel.img build/redmi2/boot.dtb
+	$(PROJECT) redmi2 --engine "$(ENGINE)" --storage "$(STORAGE)"
+
+nexus5: build/nexus5-arm32/kernel.img build/nexus5/boot.dtb
+	$(PROJECT) nexus5 --engine "$(ENGINE)"
+
+gta7lite: build/gta7lite-arm64/kernel.img
+	$(PROJECT) gta7lite --engine "$(ENGINE)"
+
+# A PC's USB stick, which SOS2's UEFI loader starts.
+x64: build/pc-x64/kernel.elf build/pc-x64/BOOTX64.EFI
+	$(PROJECT) $@ --engine "$(ENGINE)" --storage "$(STORAGE)"
+
+# The 32-bit system for the v86 emulator: a bzImage, an initrd and an empty
+# data disk.
+x86: build/pc-x86/kernel.elf build/pc-x86/linux-boot.bin
+	$(PROJECT) $@ --engine "$(ENGINE)"
+
+x64-run:
+	$(PROJECT) $@ -- $(RUN_ARGS)
+
+x86-run:
+	$(PROJECT) $@ --storage "$(STORAGE)" -- $(RUN_ARGS)
+
+publish:
+	$(PROJECT) publish
+
+wpt-fetch:
+	$(PYTHON) tools/wpt.py fetch
+
+wpt:
+	$(MAKE) ARCH=$(WPT_ARCH) $(call KERNEL,$(WPT_ARCH))
+	$(PYTHON) tools/wpt.py run --arch $(WPT_ARCH) $(if $(WPT_PATHS),--paths $(WPT_PATHS)) \
+		$(if $(WPT_JOBS),--jobs $(WPT_JOBS)) $(if $(filter 1,$(WPT_UPDATE)),--update)
+
+clean:
+	$(PROJECT) clean

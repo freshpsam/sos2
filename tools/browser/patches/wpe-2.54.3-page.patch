@@ -1,0 +1,269 @@
+The page in SOS2's browser (programs/browser).
+
+- The empty clients it builds on let it override what it implements:
+  painting, scrolling, compositing, keyboard access, loading, frames and
+  policy decisions.
+- The HTML parser yields for a frame before scripts that may run long, so
+  that what a page opens with shows while they run.
+- With the visual viewport off, the layout viewport still follows
+  scrolling.
+- Workers start without IndexedDB, which SOS2 does not provide.
+
+--- a/Source/WebCore/dom/Document.cpp
++++ b/Source/WebCore/dom/Document.cpp
+@@ -5090,6 +5090,10 @@ void Document::setTrustedTypesEnforcement(JSC::TrustedTypesEnforcement enforceme
+ 
+ IDBClient::IDBConnectionProxy* Document::idbConnectionProxy()
+ {
++    // Creating a worker must not contact an unavailable IndexedDB provider
++    // when the API is disabled in the document and inherited worker settings.
++    if (!settings().indexedDBAPIEnabled())
++        return nullptr;
+     if (RefPtr connectionProxy = m_idbConnectionProxy; connectionProxy && !connectionProxy->isValid())
+         m_idbConnectionProxy = nullptr;
+     if (!m_idbConnectionProxy) {
+--- a/Source/WebCore/html/HTMLFormControlElement.cpp
++++ b/Source/WebCore/html/HTMLFormControlElement.cpp
+@@ -228,7 +228,7 @@ bool HTMLFormControlElement::isKeyboardFocusable(const FocusEventData& focusEven
+ 
+ bool HTMLFormControlElement::isMouseFocusable() const
+ {
+-#if (PLATFORM(GTK) || PLATFORM(WPE))
++#if (PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(SOS2))
+     return HTMLElement::isMouseFocusable();
+ #else
+     // FIXME: We can remove needsFormControlToBeMouseFocusable if there are no more quirks
+--- a/Source/WebCore/html/parser/HTMLParserScheduler.cpp
++++ b/Source/WebCore/html/parser/HTMLParserScheduler.cpp
+@@ -37,6 +37,9 @@
+ #include "ScriptElement.h"
+ #include <wtf/TZoneMallocInlines.h>
+ #include "FrameDestructionObserverInlines.h"
++#if OS(SOS2)
++#include "Page.h"
++#endif
+ 
+ namespace WebCore {
+ 
+@@ -110,6 +113,19 @@ void HTMLParserScheduler::continueNextChunkTimerFired()
+     if (m_documentHasActiveParserYieldTokens)
+         return;
+ 
++#if OS(SOS2)
++    if (m_frameWaitStart) {
++        constexpr auto frameWaitLimit = 100_ms;
++        RefPtr page = m_parser->document()->page();
++        if (page && page->lastRenderingUpdateTimestamp() < m_frameWaitStart && MonotonicTime::now() - m_frameWaitStart < frameWaitLimit) {
++            page->scheduleRenderingUpdate(RenderingUpdateStep::LayerFlush);
++            m_continueNextChunkTimer.startOneShot(1_ms);
++            return;
++        }
++        m_frameWaitStart = { };
++    }
++#endif
++
+     // FIXME: The timer class should handle timer priorities instead of this code.
+     // If a layout is scheduled, wait again to let the layout timer run first.
+     if (m_parser->document()->isLayoutPending()) {
+@@ -129,6 +145,31 @@ static bool NODELETE parsingProgressedSinceLastYield(PumpSession& session)
+     return false;
+ }
+ 
++#if OS(SOS2)
++// The browser draws frames between turns of the event loop, and parsing goes
++// on at the next one, so a script that holds the parser hid what came before
++// it until it ended: YouTube's skeleton, 8 s on a Nexus 5. A layout, which
++// isVisuallyNonEmpty() needs, had not run either. Before such a script the
++// parser waits for a frame, a few times a load.
++bool HTMLParserScheduler::shouldWaitForFrame(Document& document, const ScriptElement* script, PumpSession& session)
++{
++    constexpr unsigned frameWaitsPerDocument = 3;
++    constexpr unsigned longInlineScript = 1024;
++    if (m_frameWaits >= frameWaitsPerDocument || !script || script->hasAsyncAttribute() || script->hasDeferAttribute())
++        return false;
++    if (!script->hasSourceAttribute() && script->scriptContent().length() < longInlineScript)
++        return false;
++    RefPtr page = document.page();
++    if (!page || !page->isVisible() || !document.frame()->isMainFrame())
++        return false;
++    if (!parsingProgressedSinceLastYield(session))
++        return false;
++    ++m_frameWaits;
++    m_frameWaitStart = MonotonicTime::now();
++    return true;
++}
++#endif
++
+ bool HTMLParserScheduler::shouldYieldBeforeExecutingScript(const ScriptElement* scriptElement, PumpSession& session)
+ {
+     // If we've never painted before and a layout is pending, yield prior to running
+@@ -149,6 +190,11 @@ bool HTMLParserScheduler::shouldYieldBeforeExecutingScript(const ScriptElement*
+     if (m_documentHasActiveParserYieldTokens) [[unlikely]]
+         return true;
+ 
++#if OS(SOS2)
++    if (shouldWaitForFrame(*document, scriptElement, session))
++        return true;
++#endif
++
+     // Yield if we have never painted and there is meaningful content
+     if (document->view() && !document->view()->hasEverPainted() && document->view()->isVisuallyNonEmpty())
+         return parsingProgressedSinceLastYield(session);
+--- a/Source/WebCore/html/parser/HTMLParserScheduler.h
++++ b/Source/WebCore/html/parser/HTMLParserScheduler.h
+@@ -135,6 +135,11 @@ private:
+     bool m_suspended;
+ #endif
+     bool m_documentHasActiveParserYieldTokens { false };
++#if OS(SOS2)
++    bool shouldWaitForFrame(Document&, const ScriptElement*, PumpSession&);
++    unsigned m_frameWaits { 0 };
++    MonotonicTime m_frameWaitStart; // Null: not waiting.
++#endif
+ };
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/loader/EmptyClients.h
++++ b/Source/WebCore/loader/EmptyClients.h
+@@ -103,7 +103,7 @@ class EmptyChromeClient : public ChromeClient {
+     RefPtr<PopupMenu> createPopupMenu(PopupMenuClient&) const final;
+     RefPtr<SearchPopupMenu> createSearchPopupMenu(PopupMenuClient&) const final;
+ 
+-    KeyboardUIMode keyboardUIMode() final { return KeyboardAccessDefault; }
++    KeyboardUIMode keyboardUIMode() override { return KeyboardAccessDefault; }
+ 
+     bool hasAccessoryMousePointingDevice() const final { return false; }
+     bool hoverSupportedByPrimaryPointingDevice() const final { return false; };
+@@ -111,10 +111,10 @@ class EmptyChromeClient : public ChromeClient {
+     std::optional<PointerCharacteristics> pointerCharacteristicsOfPrimaryPointingDevice() const final { return std::nullopt; };
+     OptionSet<PointerCharacteristics> pointerCharacteristicsOfAllAvailablePointingDevices() const final { return { }; }
+ 
+-    void invalidateRootView(const IntRect&) final { }
++    void invalidateRootView(const IntRect&) override { }
+     void invalidateContentsAndRootView(const IntRect&) override { }
+-    void invalidateContentsForSlowScroll(const IntRect&) final { }
+-    void scroll(const IntSize&, const IntRect&, const IntRect&) final { }
++    void invalidateContentsForSlowScroll(const IntRect&) override { }
++    void scroll(const IntSize&, const IntRect&, const IntRect&) override { }
+ 
+     IntPoint screenToRootView(const IntPoint& p) const final { return p; }
+     IntPoint rootViewToScreen(const IntPoint& p) const final { return p; }
+@@ -164,10 +164,10 @@ class EmptyChromeClient : public ChromeClient {
+     void scrollContainingScrollViewsToRevealRect(const IntRect&) const final { }
+     void scrollMainFrameToRevealRect(const IntRect&) const final { }
+ 
+-    void attachRootGraphicsLayer(LocalFrame&, GraphicsLayer*) final { }
++    void attachRootGraphicsLayer(LocalFrame&, GraphicsLayer*) override { }
+     void attachViewOverlayGraphicsLayer(GraphicsLayer*) final { }
+     void setNeedsOneShotDrawingSynchronization() final { }
+-    void triggerRenderingUpdate() final { }
++    void triggerRenderingUpdate() override { }
+ 
+ #if PLATFORM(WIN)
+     void AXStartFrameLoad() final { }
+--- a/Source/WebCore/loader/EmptyFrameLoaderClient.h
++++ b/Source/WebCore/loader/EmptyFrameLoaderClient.h
+@@ -40,7 +40,7 @@ private:
+     Ref<DocumentLoader> createDocumentLoader(ResourceRequest&&, SubstituteData&&, ResourceRequest&&) override;
+     Ref<DocumentLoader> createDocumentLoader(ResourceRequest&&, SubstituteData&&) override;
+ 
+-    bool NODELETE hasWebView() const final;
++    bool NODELETE hasWebView() const override;
+ 
+     void NODELETE makeRepresentation(DocumentLoader*) final;
+ 
+@@ -90,19 +90,19 @@ private:
+     void NODELETE dispatchDidStartProvisionalLoad() final;
+     void NODELETE dispatchDidReceiveTitle(const StringWithDirection&) final;
+     void NODELETE dispatchDidCommitLoad(std::optional<HasInsecureContent>, std::optional<UsedLegacyTLS>, std::optional<WasPrivateRelayed>) final;
+-    void NODELETE dispatchDidFailProvisionalLoad(const ResourceError&, WillContinueLoading, WillInternallyHandleFailure) final;
+-    void NODELETE dispatchDidFailLoad(const ResourceError&) final;
++    void NODELETE dispatchDidFailProvisionalLoad(const ResourceError&, WillContinueLoading, WillInternallyHandleFailure) override;
++    void NODELETE dispatchDidFailLoad(const ResourceError&) override;
+     void NODELETE dispatchDidFinishDocumentLoad() final;
+-    void NODELETE dispatchDidFinishLoad() final;
++    void NODELETE dispatchDidFinishLoad() override;
+     void NODELETE dispatchDidReachLayoutMilestone(OptionSet<LayoutMilestone>) final;
+     void NODELETE dispatchDidReachVisuallyNonEmptyState() final;
+ 
+     LocalFrame* NODELETE dispatchCreatePage(const NavigationAction&, NewFrameOpenerPolicy, const String&) final;
+     void NODELETE dispatchShow() final;
+ 
+-    void NODELETE dispatchDecidePolicyForResponse(const ResourceResponse&, const ResourceRequest&, const String&, FramePolicyFunction&&) final;
+-    void NODELETE dispatchDecidePolicyForNewWindowAction(const NavigationAction&, const ResourceRequest&, FormState*, const String&, std::optional<HitTestResult>&&, FramePolicyFunction&&) final;
+-    void NODELETE dispatchDecidePolicyForNavigationAction(const NavigationAction&, const ResourceRequest&, const ResourceResponse& redirectResponse, FormState*, const String&, std::optional<NavigationIdentifier>, std::optional<HitTestResult>&&, bool, NavigationUpgradeToHTTPSBehavior, SandboxFlags, PolicyDecisionMode, FramePolicyFunction&&) final;
++    void NODELETE dispatchDecidePolicyForResponse(const ResourceResponse&, const ResourceRequest&, const String&, FramePolicyFunction&&) override;
++    void NODELETE dispatchDecidePolicyForNewWindowAction(const NavigationAction&, const ResourceRequest&, FormState*, const String&, std::optional<HitTestResult>&&, FramePolicyFunction&&) override;
++    void NODELETE dispatchDecidePolicyForNavigationAction(const NavigationAction&, const ResourceRequest&, const ResourceResponse& redirectResponse, FormState*, const String&, std::optional<NavigationIdentifier>, std::optional<HitTestResult>&&, bool, NavigationUpgradeToHTTPSBehavior, SandboxFlags, PolicyDecisionMode, FramePolicyFunction&&) override;
+     void NODELETE updateSandboxFlags(SandboxFlags) final;
+     void NODELETE updateOpener(std::optional<FrameIdentifier>) final;
+     void setPrinting(bool, FloatSize, FloatSize, float, AdjustViewSize) final;
+@@ -126,16 +126,16 @@ private:
+     void NODELETE willReplaceMultipartContent() final;
+     void NODELETE didReplaceMultipartContent() final;
+ 
+-    void NODELETE committedLoad(DocumentLoader*, const SharedBuffer&) final;
+-    void NODELETE finishedLoading(DocumentLoader*) final;
++    void NODELETE committedLoad(DocumentLoader*, const SharedBuffer&) override;
++    void NODELETE finishedLoading(DocumentLoader*) override;
+ 
+     void NODELETE loadStorageAccessQuirksIfNeeded() final;
+ 
+     bool NODELETE shouldFallBack(const ResourceError&) const final;
+ 
+-    bool NODELETE canHandleRequest(const ResourceRequest&) const final;
+-    bool NODELETE canShowMIMEType(const String&) const final;
+-    bool NODELETE canShowMIMETypeAsHTML(const String&) const final;
++    bool NODELETE canHandleRequest(const ResourceRequest&) const override;
++    bool NODELETE canShowMIMEType(const String&) const override;
++    bool NODELETE canShowMIMETypeAsHTML(const String&) const override;
+     bool NODELETE representationExistsForURLScheme(StringView) const final;
+     String NODELETE generatedMIMETypeForURLScheme(StringView) const final;
+ 
+@@ -155,7 +155,7 @@ private:
+ #if PLATFORM(IOS_FAMILY)
+     void didRestoreFrameHierarchyForCachedFrame() final;
+ #endif
+-    void NODELETE transitionToCommittedForNewPage(InitializingIframe) final;
++    void NODELETE transitionToCommittedForNewPage(InitializingIframe) override;
+ 
+     void NODELETE didRestoreFromBackForwardCache() final;
+ 
+@@ -169,7 +169,7 @@ private:
+ 
+     void NODELETE saveViewStateToItem(HistoryItem&) final;
+     bool NODELETE canCachePage() const final;
+-    RefPtr<LocalFrame> createFrame(const AtomString&, HTMLFrameOwnerElement&) final;
++    RefPtr<LocalFrame> createFrame(const AtomString&, HTMLFrameOwnerElement&) override;
+     RefPtr<Widget> createPlugin(HTMLPlugInElement&, const URL&, const Vector<AtomString>&, const Vector<AtomString>&, const String&, bool) final;
+ 
+     ObjectContentType NODELETE objectContentType(const URL&, const String&) final;
+--- a/Source/WebCore/page/LocalFrameView.cpp
++++ b/Source/WebCore/page/LocalFrameView.cpp
+@@ -2042,6 +2042,15 @@ LayoutRect LocalFrameView::layoutViewportRect() const
+     if (m_layoutViewportOverrideRect)
+         return m_layoutViewportOverrideRect.value();
+ 
++#if OS(SOS2)
++    // SOS2 turns the visual viewport off, which leaves m_layoutViewportOrigin
++    // at the document's origin. The layout viewport still moves with the page:
++    // fixed elements lay out against the scrolled rectangle
++    // (viewportConstrainedVisibleContentRect()), and intersection observers,
++    // content-visibility and scroll anchoring measure against this one.
++    if (!m_frame->settings().visualViewportEnabled())
++        return LayoutRect(scrollPositionForFixedPosition(), baseLayoutViewportSize());
++#endif
+     // Size of initial containing block, anchored at scroll position, in document coordinates (unchanged by scale factor).
+     return LayoutRect(m_layoutViewportOrigin, baseLayoutViewportSize());
+ }
+--- a/Source/WebCore/workers/WorkerGlobalScope.cpp
++++ b/Source/WebCore/workers/WorkerGlobalScope.cpp
+@@ -240,6 +240,8 @@ RefPtr<RTCDataChannelRemoteHandlerConnection> WorkerGlobalScope::createRTCDataCh
+ 
+ IDBClient::IDBConnectionProxy* WorkerGlobalScope::idbConnectionProxy()
+ {
++    if (!settingsValues().indexedDBAPIEnabled)
++        return nullptr;
+     if (RefPtr connectionProxy = m_connectionProxy; connectionProxy && connectionProxy->isValid())
+         return m_connectionProxy.get();
+ 

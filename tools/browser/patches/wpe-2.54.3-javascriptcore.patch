@@ -1,0 +1,388 @@
+JavaScriptCore's memory on SOS2, which commits every mapping.
+
+- MarkedBlocks come from 1 MiB chunks, each one aligned mapping (one ARM32
+  section), instead of mimalloc's padded aligned allocations; a block is
+  mapped alone when no chunk fits.
+- With blocks mapped exactly, a butterfly without an indexing header must
+  never have its header read: GCC hoists the load above the indexing-type
+  check, past the end of a block that ends the mapping.
+- The 64-bit structure heap is block-aligned (SOS2's user space is one 4 GiB
+  granule) and served from JavaScriptCore's own bitmap: mimalloc's 8 KiB
+  slices cannot align 16 KiB blocks in an exclusive arena.
+- The baseline JIT profiles for-of values where the DFG reads them
+  (op_iterator_next's getValue checkpoint), as the LLInt does: without it
+  the DFG has no type for them and cannot enter such loops.
+
+--- a/Source/JavaScriptCore/heap/AlignedMemoryAllocator.cpp
++++ b/Source/JavaScriptCore/heap/AlignedMemoryAllocator.cpp
+@@ -28,8 +28,16 @@
+ 
+ #include "BlockDirectory.h"
+ #include "HeapInlines.h"
++#include "SOS2BlockPool.h"
+ #include "Subspace.h"
+ 
++#if OS(SOS2)
++#include "MarkedBlock.h"
++#include <bit>
++#include <sys/mman.h>
++#include <wtf/Lock.h>
++#endif
++
+ namespace JSC { 
+ 
+ AlignedMemoryAllocator::AlignedMemoryAllocator() = default;
+@@ -55,6 +63,94 @@ void AlignedMemoryAllocator::registerSubspace(Subspace* subspace)
+     m_subspaces.append(std::mem_fn(&Subspace::setNextSubspaceInAlignedMemoryAllocator), subspace);
+ }
+ 
++#if OS(SOS2)
++
++// Blocks are cut from 1 MiB chunks, each an aligned mapping of its own, which
++// the ARM32 kernel maps as one section. Mapped a block at a time, the heap
++// took a TLB entry a page and a system call a block: 5,600 as YouTube opened.
++// A chunk whose blocks are all free is unmapped if another such is at hand:
++// SOS2 frees memory only when it is unmapped, and unmapping pauses the
++// process's other threads. Without room for a chunk, a block is mapped alone.
++static constexpr size_t sos2ChunkSize = 1024 * 1024;
++static constexpr unsigned sos2ChunkBlocks = sos2ChunkSize / MarkedBlock::blockSize;
++static_assert(sos2ChunkBlocks && sos2ChunkBlocks <= 64);
++static constexpr uint64_t sos2AllFree = ~0ULL >> (64 - sos2ChunkBlocks);
++static constexpr unsigned sos2MaximumChunks = 1024; // past any process's quota
++struct SOS2Chunk {
++    char* base;
++    uint64_t free;
++};
++static Lock sos2BlockLock;
++static SOS2Chunk sos2Chunks[sos2MaximumChunks];
++static unsigned sos2ChunkCount;
++
++static void* sos2Map(size_t size)
++{
++    void* memory = mmap(nullptr, size, PROT_READ | PROT_WRITE,
++        MAP_PRIVATE | MAP_ANON | MAP_ALIGNED(std::countr_zero(size)), -1, 0);
++    return memory == MAP_FAILED ? nullptr : memory;
++}
++
++void* tryAllocateSOS2Block()
++{
++    {
++        Locker locker { sos2BlockLock };
++        for (unsigned i = 0; i < sos2ChunkCount; ++i) {
++            auto& chunk = sos2Chunks[i];
++            if (!chunk.free)
++                continue;
++            unsigned block = std::countr_zero(chunk.free);
++            chunk.free &= chunk.free - 1;
++            return chunk.base + block * MarkedBlock::blockSize;
++        }
++    }
++    // Not under the lock: the thread waits while the kernel maps and zeroes.
++    if (void* memory = sos2Map(sos2ChunkSize)) {
++        {
++            Locker locker { sos2BlockLock };
++            if (sos2ChunkCount < sos2MaximumChunks) {
++                sos2Chunks[sos2ChunkCount++] = { static_cast<char*>(memory), sos2AllFree & ~1ULL };
++                return memory;
++            }
++        }
++        munmap(memory, sos2ChunkSize);
++    }
++    return sos2Map(MarkedBlock::blockSize);
++}
++
++void freeSOS2Block(void* block)
++{
++    char* base = reinterpret_cast<char*>(reinterpret_cast<uintptr_t>(block) & ~(sos2ChunkSize - 1));
++    void* unused = nullptr;
++    bool cut = false;
++    {
++        Locker locker { sos2BlockLock };
++        for (unsigned i = 0; i < sos2ChunkCount; ++i) {
++            auto& chunk = sos2Chunks[i];
++            if (chunk.base != base)
++                continue;
++            cut = true;
++            chunk.free |= 1ULL << ((static_cast<char*>(block) - base) / MarkedBlock::blockSize);
++            if (chunk.free != sos2AllFree)
++                break;
++            for (unsigned j = 0; j < sos2ChunkCount; ++j) {
++                if (j != i && sos2Chunks[j].free == sos2AllFree) {
++                    unused = base;
++                    sos2Chunks[i] = sos2Chunks[--sos2ChunkCount];
++                    break;
++                }
++            }
++            break;
++        }
++    }
++    if (unused)
++        munmap(unused, sos2ChunkSize);
++    else if (!cut)
++        munmap(block, MarkedBlock::blockSize);
++}
++
++#endif // OS(SOS2)
++
+ } // namespace JSC
+ 
+ 
+--- a/Source/JavaScriptCore/heap/FastMallocAlignedMemoryAllocator.cpp
++++ b/Source/JavaScriptCore/heap/FastMallocAlignedMemoryAllocator.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ #include "FastMallocAlignedMemoryAllocator.h"
+ 
++#include "SOS2BlockPool.h"
+ #include <wtf/FastMalloc.h>
+ 
+ namespace JSC {
+@@ -43,6 +44,10 @@ void* FastMallocAlignedMemoryAllocator::tryAllocateAlignedMemory(size_t alignmen
+ {
+ #if ENABLE(MALLOC_HEAP_BREAKDOWN)
+     return m_heap.memalign(alignment, size, true);
++#elif OS(SOS2)
++    UNUSED_PARAM(alignment);
++    UNUSED_PARAM(size);
++    return tryAllocateSOS2Block();
+ #else
+     return tryFastCompactAlignedMalloc(alignment, size);
+ #endif
+@@ -53,6 +58,8 @@ void FastMallocAlignedMemoryAllocator::freeAlignedMemory(void* basePtr)
+ {
+ #if ENABLE(MALLOC_HEAP_BREAKDOWN)
+     return m_heap.free(basePtr);
++#elif OS(SOS2)
++    freeSOS2Block(basePtr);
+ #else
+     fastFree(basePtr);
+ #endif
+--- a/Source/JavaScriptCore/heap/GigacageAlignedMemoryAllocator.cpp
++++ b/Source/JavaScriptCore/heap/GigacageAlignedMemoryAllocator.cpp
+@@ -26,6 +26,8 @@
+ #include "config.h"
+ #include "GigacageAlignedMemoryAllocator.h"
+ 
++#include "SOS2BlockPool.h"
++
+ #if ENABLE(MALLOC_HEAP_BREAKDOWN)
+ #include <wtf/text/MakeString.h>
+ #endif
+@@ -46,6 +48,10 @@ void* GigacageAlignedMemoryAllocator::tryAllocateAlignedMemory(size_t alignment,
+ {
+ #if ENABLE(MALLOC_HEAP_BREAKDOWN)
+     return m_heap.memalign(alignment, size, true);
++#elif OS(SOS2)
++    UNUSED_PARAM(alignment);
++    UNUSED_PARAM(size);
++    return tryAllocateSOS2Block();
+ #else
+     return Gigacage::tryAlignedMalloc(m_kind, alignment, size);
+ #endif
+@@ -55,6 +61,8 @@ void GigacageAlignedMemoryAllocator::freeAlignedMemory(void* basePtr)
+ {
+ #if ENABLE(MALLOC_HEAP_BREAKDOWN)
+     return m_heap.free(basePtr);
++#elif OS(SOS2)
++    freeSOS2Block(basePtr);
+ #else
+     Gigacage::free(m_kind, basePtr);
+ #endif
+--- /dev/null
++++ b/Source/JavaScriptCore/heap/SOS2BlockPool.h
+@@ -0,0 +1,16 @@
++#pragma once
++
++#if OS(SOS2)
++
++namespace JSC {
++
++// MarkedBlocks on SOS2 (AlignedMemoryAllocator.cpp). SOS2 commits every
++// mapping, and mimalloc serves a block aligned beyond 4 KiB from an OS
++// allocation with a page header and alignment slack: 32 KiB per 16 KiB block.
++// These map each block exactly instead.
++void* tryAllocateSOS2Block();
++void freeSOS2Block(void*);
++
++} // namespace JSC
++
++#endif // OS(SOS2)
+--- a/Source/JavaScriptCore/heap/StructureAlignedMemoryAllocator.cpp
++++ b/Source/JavaScriptCore/heap/StructureAlignedMemoryAllocator.cpp
+@@ -29,6 +29,7 @@
+ #include "JSCConfig.h"
+ #include "MarkedBlock.h"
+ #include "Options.h"
++#include "SOS2BlockPool.h"
+ #include "StructureID.h"
+ #include <bmalloc/bmalloc.h>
+ #include <wtf/BitVector.h>
+@@ -46,7 +47,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+ #include <bmalloc/bmalloc_heap_inlines.h>
+ #include <bmalloc/bmalloc_heap_ref.h>
+ #include <bmalloc/pas_primitive_heap_ref.h>
+-#elif USE(MIMALLOC)
++#elif USE(MIMALLOC) && !OS(SOS2)
+ #include <bmalloc/mimalloc.h>
+ #endif
+ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+@@ -87,7 +88,7 @@ void* StructureAlignedMemoryAllocator::tryReallocateMemory(void*, size_t)
+ static const bmalloc_type structureHeapType { BMALLOC_TYPE_INITIALIZER(MarkedBlock::blockSize, MarkedBlock::blockSize, "Structure Heap") };
+ static pas_primitive_heap_ref structureHeap { BMALLOC_AUXILIARY_HEAP_REF_INITIALIZER(&structureHeapType, pas_bmalloc_heap_ref_kind_compact) };
+ 
+-#elif USE(MIMALLOC)
++#elif USE(MIMALLOC) && !OS(SOS2)
+ 
+ static mi_arena_id_t structureArena { };
+ static mi_heap_t* structureHeap { };
+@@ -109,20 +110,37 @@ public:
+             // across 4GB granules. Otherwise, the top 32 bits of the address may not be constant for all
+             // addresses in the range. The top 32 bits being constant is an invariant that we rely on in
+             // order to encode StructureIDs.
++#if OS(SOS2)
++            // SOS2's user space is one 4GB granule (asserted below), so block
++            // alignment is enough. Aligning to the heap's size maps it twice
++            // over (no MAP_ALIGNED), and SOS2 commits all of it.
++            g_jscConfig.startOfStructureHeap = reinterpret_cast<uintptr_t>(OSAllocator::tryReserveUncommittedAligned(mappedHeapSize, MarkedBlock::blockSize, OSAllocator::StructureAllocatorPages));
++#else
+             g_jscConfig.startOfStructureHeap = reinterpret_cast<uintptr_t>(OSAllocator::tryReserveUncommittedAligned(mappedHeapSize, mappedHeapSize, OSAllocator::StructureAllocatorPages));
++#endif
+             if (g_jscConfig.startOfStructureHeap)
+                 break;
+             mappedHeapSize /= 2;
+         }
+         RELEASE_ASSERT(g_jscConfig.startOfStructureHeap, g_jscConfig.startOfStructureHeap, preferredStructureHeapSize, mappedHeapSize);
+         RELEASE_ASSERT(hasOneBitSet(mappedHeapSize), mappedHeapSize);
++#if OS(SOS2)
++        RELEASE_ASSERT(!((g_jscConfig.startOfStructureHeap ^ (g_jscConfig.startOfStructureHeap + mappedHeapSize - 1)) >> 32));
++#else
+         uintptr_t alignmentMask = mappedHeapSize - 1;
+         RELEASE_ASSERT(!(g_jscConfig.startOfStructureHeap & alignmentMask), g_jscConfig.startOfStructureHeap, mappedHeapSize, alignmentMask);
++#endif
+         g_jscConfig.sizeOfStructureHeap = mappedHeapSize;
+         g_jscConfig.structureIDBase = g_jscConfig.startOfStructureHeap & ~StructureID::structureIDMask;
+ 
+         // Don't use the first page because zero is used as the empty StructureID and the first allocation will conflict.
++#if OS(SOS2)
++        // Blocks come from this reservation's bitmap: mimalloc's 8 KiB slices
++        // cannot align 16 KiB blocks in an exclusive arena.
++        m_useSystemHeap = true;
++#else
+         m_useSystemHeap = !bmalloc::api::isEnabled();
++#endif
+ #if USE(LIBPAS)
+         if (!m_useSystemHeap) [[likely]] {
+ #if PLATFORM(PLAYSTATION)
+@@ -134,7 +152,7 @@ public:
+             return;
+         }
+         m_usedBlocks.set(0);
+-#elif USE(MIMALLOC)
++#elif USE(MIMALLOC) && !OS(SOS2)
+         void* memory = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(g_jscConfig.startOfStructureHeap) + MarkedBlock::blockSize);
+         size_t size = g_jscConfig.sizeOfStructureHeap - MarkedBlock::blockSize;
+         RELEASE_ASSERT(mi_manage_os_memory_ex(memory, size, false, false, false, -1, true, &structureArena));
+@@ -156,7 +174,7 @@ public:
+             OSAllocator::commit(result, MarkedBlock::blockSize, true, false);
+ #endif
+             return result;
+-#elif USE(MIMALLOC)
++#elif USE(MIMALLOC) && !OS(SOS2)
+             return mi_heap_malloc_aligned(structureHeap, MarkedBlock::blockSize, MarkedBlock::blockSize);
+ #endif
+         }
+@@ -186,7 +204,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+ #if USE(LIBPAS)
+             bmalloc_deallocate_inline(blockPtr);
+             return;
+-#elif USE(MIMALLOC)
++#elif USE(MIMALLOC) && !OS(SOS2)
+             mi_free(blockPtr);
+             return;
+ #endif
+@@ -313,12 +331,20 @@ void* StructureAlignedMemoryAllocator::tryAllocateAlignedMemory(size_t alignment
+ {
+     ASSERT_UNUSED(alignment, alignment == MarkedBlock::blockSize);
+     ASSERT_UNUSED(size, size == MarkedBlock::blockSize);
++#if OS(SOS2)
++    return tryAllocateSOS2Block();
++#else
+     return tryFastCompactAlignedMalloc(MarkedBlock::blockSize, MarkedBlock::blockSize);
++#endif
+ }
+ 
+ void StructureAlignedMemoryAllocator::freeAlignedMemory(void* block)
+ {
++#if OS(SOS2)
++    freeSOS2Block(block);
++#else
+     fastFree(block);
++#endif
+ }
+ 
+ #endif // CPU(ADDRESS64)
+--- a/Source/JavaScriptCore/jit/JITCall.cpp
++++ b/Source/JavaScriptCore/jit/JITCall.cpp
+@@ -489,7 +489,10 @@ void JIT::emit_op_iterator_next(const JSInstruction* instruction)
+     emitPutVirtualRegister(bytecode.m_done, returnValueGPR);
+     emitPutVirtualRegister(bytecode.m_value, returnValueGPR2);
+     doneCases.append(branchIfEmpty(JSValueRegs { returnValueGPR2 }));
+-    emitValueProfilingSite(bytecode, JSValueRegs { returnValueGPR2 });
++    // Profile the value where the DFG reads it, as LLInt's slow path does. At the
++    // first checkpoint it lands in the next() result's profile, and a loop first
++    // run in this tier leaves the DFG without a type for it: no OSR entry.
++    emitValueProfilingSite(bytecode, BytecodeIndex(m_bytecodeIndex.offset(), OpIteratorNext::getValue), JSValueRegs { returnValueGPR2 });
+ #else
+     auto* tryFastFunction = ([&] () {
+         switch (instruction->width()) {
+--- a/Source/JavaScriptCore/runtime/ButterflyInlines.h
++++ b/Source/JavaScriptCore/runtime/ButterflyInlines.h
+@@ -148,6 +148,14 @@ inline Butterfly* Butterfly::create(VM& vm, JSObject* intendedOwner, Structure*
+ 
+ inline void* Butterfly::base(Structure* structure)
+ {
++#if OS(SOS2)
++    // Without array storage there is no pre-capacity. Only an indexed butterfly
++    // has its header word in its allocation: elsewhere the word lies past it,
++    // possibly past the end of the MarkedBlock, which SOS2 maps on its own, and
++    // GCC loads it early. Never form the access then.
++    if (!hasAnyArrayStorage(structure->indexingType()))
++        return base(0, structure->outOfLineCapacity());
++#endif
+     return base(preCapacity(structure), structure->outOfLineCapacity());
+ }
+ 
+@@ -158,8 +166,18 @@ inline Butterfly* Butterfly::createOrGrowPropertyStorage(
+     if (!oldButterfly)
+         return create(vm, intendedOwner, 0, newPropertyCapacity, false, IndexingHeader(), 0);
+ 
++#if OS(SOS2)
++    // As in base(Structure*): read the header only where it exists.
++    size_t preCapacity = 0;
++    size_t indexingPayloadSizeInBytes = 0;
++    if (hasIndexedProperties(structure->indexingType())) {
++        preCapacity = oldButterfly->preCapacity(structure);
++        indexingPayloadSizeInBytes = oldButterfly->indexingPayloadSizeInBytes(structure);
++    }
++#else
+     size_t preCapacity = oldButterfly->preCapacity(structure);
+     size_t indexingPayloadSizeInBytes = oldButterfly->indexingPayloadSizeInBytes(structure);
++#endif
+     bool hasIndexingHeader = structure->hasIndexingHeader(intendedOwner);
+     Butterfly* result = createUninitialized(vm, intendedOwner, preCapacity, newPropertyCapacity, hasIndexingHeader, indexingPayloadSizeInBytes);
+     // Use memcpy since this butterfly is not tied to any object yet.
+--- a/Source/JavaScriptCore/runtime/Structure.cpp
++++ b/Source/JavaScriptCore/runtime/Structure.cpp
+@@ -1079,7 +1079,12 @@ Structure* Structure::flattenDictionaryStructure(VM& vm, JSObject* object)
+             (inlineCapacity() - inlineSize()) * sizeof(EncodedJSValue));
+ 
+         if (Butterfly* butterfly = object->butterfly()) {
++#if OS(SOS2)
++            // As in Butterfly::base(Structure*) (ButterflyInlines.h).
++            size_t preCapacity = hasAnyArrayStorage(indexingType()) ? butterfly->preCapacity(this) : 0;
++#else
+             size_t preCapacity = butterfly->preCapacity(this);
++#endif
+             void* base = butterfly->base(preCapacity, beforeOutOfLineCapacity);
+             void* startOfPropertyStorageSlots = reinterpret_cast<EncodedJSValue*>(base) + preCapacity;
+             gcSafeZeroMemory(static_cast<JSValue*>(startOfPropertyStorageSlots), (beforeOutOfLineCapacity - outOfLineSize()) * sizeof(EncodedJSValue));

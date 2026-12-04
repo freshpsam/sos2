@@ -1,0 +1,242 @@
+#include "config.h"
+// Shared workers in the page's own process. WebKit runs them in a worker
+// process that its network process starts and connects
+// (NetworkProcess/SharedWorker/WebSharedWorkerServer.cpp); here the same steps
+// run without the processes. The first SharedWorker object for a script,
+// origin and name fetches the script through its own document; the worker then
+// runs on a thread of its own, with a page of its own that shows nothing, and
+// each object's port reaches it in a connect event. A worker ends when its last
+// object goes or when it closes itself.
+#include "web_workers.h"
+#include "web_storage.h"
+#include <WebCore/CacheStorageProvider.h>
+#include <WebCore/ClientOrigin.h>
+#include <WebCore/EmptyClients.h>
+#include <WebCore/Page.h>
+#include <WebCore/PageConfiguration.h>
+#include <WebCore/PageIdentifier.h>
+#include <WebCore/ResourceError.h>
+#include <WebCore/ScriptExecutionContextIdentifier.h>
+#include <WebCore/Settings.h>
+#include <WebCore/SharedWorkerContextManager.h>
+#include <WebCore/SharedWorkerKey.h>
+#include <WebCore/SharedWorkerObjectConnection.h>
+#include <WebCore/SharedWorkerProvider.h>
+#include <WebCore/SharedWorkerThread.h>
+#include <WebCore/SharedWorkerThreadProxy.h>
+#include <WebCore/WorkerFetchResult.h>
+#include <WebCore/WorkerInitializationData.h>
+#include <WebCore/WorkerOptions.h>
+#include <pal/SessionID.h>
+#include <wtf/HashMap.h>
+#include <wtf/HashSet.h>
+#include <wtf/NeverDestroyed.h>
+
+namespace SOS2 {
+void configureWorkerNavigation(WebCore::PageConfiguration &);
+void configureNetwork(WebCore::PageConfiguration &);
+
+using namespace WebCore;
+
+namespace {
+
+struct Worker {
+    WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(Worker);
+
+    explicit Worker(const WorkerOptions &options) : options(options) { }
+
+    SharedWorkerIdentifier identifier{SharedWorkerIdentifier::generate()};
+    WorkerOptions options;
+    // The objects connected, each with the port its connect event carries.
+    Vector<std::pair<SharedWorkerObjectIdentifier, TransferredMessagePort>> objects;
+    // Those in the back/forward cache: while all are, the worker is suspended.
+    HashSet<SharedWorkerObjectIdentifier> suspended;
+    // Its script fetched and its thread started.
+    bool running = false;
+};
+
+// The workers' side: WebCore's SharedWorkerContextManager runs them.
+class Context final : public SharedWorkerContextManager::Connection, public RefCounted<Context> {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(Context);
+
+public:
+    void ref() const final { RefCounted::ref(); }
+
+    void deref() const final { RefCounted::deref(); }
+
+    using Connection::postConnectEvent;
+    using Connection::resumeSharedWorker;
+    using Connection::suspendSharedWorker;
+    using Connection::terminateSharedWorker;
+
+private:
+    void establishConnection(CompletionHandler<void()> &&done) final { done(); }
+
+    void postErrorToWorkerObject(SharedWorkerIdentifier, const String &message, int line,
+                                 int column, const String &sourceURL, bool isErrorEvent) final;
+    void sharedWorkerTerminated(SharedWorkerIdentifier) final;
+};
+
+Context &context() {
+    static Context &context = adoptRef(*new Context).leakRef();
+    return context;
+}
+
+// The objects' side: what WebKit's WebSharedWorkerServer keeps.
+class Workers final : public SharedWorkerObjectConnection {
+public:
+    static Workers &singleton() {
+        static Workers &workers = adoptRef(*new Workers).leakRef();
+        return workers;
+    }
+
+    void requestSharedWorker(const SharedWorkerKey &key, SharedWorkerObjectIdentifier object,
+                             TransferredMessagePort &&port, const WorkerOptions &options) final {
+        auto &worker =
+            *workers.ensure(key, [&] { return makeUnique<Worker>(options); }).iterator->value;
+        // The worker of this script and name runs as another type of script
+        // or with other credentials.
+        if (worker.options.type != options.type ||
+            worker.options.credentials != options.credentials) {
+            notifyWorkerObjectOfLoadCompletion(object,
+                                               ResourceError{ResourceError::Type::AccessControl});
+            return;
+        }
+        worker.objects.append({object, port});
+        if (worker.objects.size() > 1) {
+            if (worker.running) {
+                notifyWorkerObjectOfLoadCompletion(object, {});
+                context().postConnectEvent(worker.identifier, WTF::move(port),
+                                           key.origin.clientOrigin, [](bool) { });
+            }
+            return;
+        }
+        fetchScriptInClient(URL{key.url}, object, WorkerOptions{options},
+                            [this, key, identifier = worker.identifier](
+                                WorkerFetchResult &&result, WorkerInitializationData &&data) {
+                                fetched(key, identifier, WTF::move(result), WTF::move(data));
+                            });
+    }
+
+    void sharedWorkerObjectIsGoingAway(const SharedWorkerKey &key,
+                                       SharedWorkerObjectIdentifier object) final {
+        auto entry = workers.find(key);
+        if (entry == workers.end()) return;
+        auto &worker = *entry->value;
+        worker.objects.removeFirstMatching([&](auto &item) { return item.first == object; });
+        worker.suspended.remove(object);
+        if (!worker.objects.isEmpty()) return;
+        auto identifier = worker.identifier;
+        bool running = worker.running;
+        workers.remove(entry);
+        if (running) context().terminateSharedWorker(identifier);
+    }
+
+    void suspendForBackForwardCache(const SharedWorkerKey &key,
+                                    SharedWorkerObjectIdentifier object) final {
+        auto entry = workers.find(key);
+        if (entry == workers.end()) return;
+        auto &worker = *entry->value;
+        if (!worker.objects.containsIf([&](auto &item) { return item.first == object; })) return;
+        worker.suspended.add(object);
+        if (worker.running && worker.suspended.size() == worker.objects.size())
+            context().suspendSharedWorker(worker.identifier);
+    }
+
+    void resumeForBackForwardCache(const SharedWorkerKey &key,
+                                   SharedWorkerObjectIdentifier object) final {
+        auto entry = workers.find(key);
+        if (entry == workers.end()) return;
+        auto &worker = *entry->value;
+        bool wasSuspended = worker.suspended.size() == worker.objects.size();
+        if (!worker.suspended.remove(object)) return;
+        if (worker.running && wasSuspended) context().resumeSharedWorker(worker.identifier);
+    }
+
+    void postError(SharedWorkerIdentifier identifier, const String &message, int line, int column,
+                   const String &sourceURL, bool isErrorEvent) {
+        for (auto &entry : workers) {
+            if (entry.value->identifier != identifier) continue;
+            auto objects = entry.value->objects;
+            for (auto &[object, port] : objects)
+                postErrorToWorkerObject(object, message, line, column, sourceURL, isErrorEvent);
+            return;
+        }
+    }
+
+    // It closed itself, or its last object went.
+    void terminated(SharedWorkerIdentifier identifier) {
+        workers.removeIf([&](auto &entry) { return entry.value->identifier == identifier; });
+    }
+
+private:
+    void fetched(const SharedWorkerKey &key, SharedWorkerIdentifier identifier,
+                 WorkerFetchResult &&result, WorkerInitializationData &&data) {
+        auto entry = workers.find(key);
+        if (entry == workers.end() || entry->value->identifier != identifier) return;
+        auto &worker = *entry->value;
+        auto objects = worker.objects;
+        for (auto &[object, port] : objects)
+            notifyWorkerObjectOfLoadCompletion(object, result.error);
+        if (!result.error.isNull()) {
+            workers.remove(entry);
+            return;
+        }
+        launch(key, worker, WTF::move(result), WTF::move(data));
+    }
+
+    // As WebKit's WebSharedWorkerContextManagerConnection::launchSharedWorker.
+    void launch(const SharedWorkerKey &key, Worker &worker, WorkerFetchResult &&result,
+                WorkerInitializationData &&data) {
+        auto configuration = pageConfigurationWithEmptyClients(PageIdentifier::generate(),
+                                                               PAL::SessionID::defaultSessionID());
+        configureWorkerNavigation(configuration);
+        configureNetwork(configuration);
+        configureStorage(configuration);
+        Ref page = Page::create(WTF::move(configuration));
+        applySettings(page->settings());
+        if (!data.clientIdentifier)
+            data.clientIdentifier = ScriptExecutionContextIdentifier::generate();
+        page->setupForRemoteWorker(result.responseURL, key.origin.topOrigin, result.referrerPolicy,
+                                   data.advancedPrivacyProtections);
+        static NeverDestroyed<Ref<CacheStorageProvider>> cacheStorage(
+            CacheStorageProvider::create());
+        SharedWorkerContextManager::singleton().registerSharedWorkerThread(
+            SharedWorkerThreadProxy::create(WTF::move(page), worker.identifier, key.origin,
+                                            WTF::move(result), WorkerOptions{worker.options},
+                                            WTF::move(data), cacheStorage->get()));
+        worker.running = true;
+        for (auto &[object, port] : worker.objects)
+            context().postConnectEvent(worker.identifier, TransferredMessagePort{port},
+                                       key.origin.clientOrigin, [](bool) { });
+        if (worker.suspended.size() == worker.objects.size())
+            context().suspendSharedWorker(worker.identifier);
+    }
+
+    HashMap<SharedWorkerKey, std::unique_ptr<Worker>> workers;
+};
+
+void Context::postErrorToWorkerObject(SharedWorkerIdentifier identifier, const String &message,
+                                      int line, int column, const String &sourceURL,
+                                      bool isErrorEvent) {
+    Workers::singleton().postError(identifier, message, line, column, sourceURL, isErrorEvent);
+}
+
+void Context::sharedWorkerTerminated(SharedWorkerIdentifier identifier) {
+    Workers::singleton().terminated(identifier);
+}
+
+class Provider final : public SharedWorkerProvider {
+    SharedWorkerObjectConnection *sharedWorkerConnection() final { return &Workers::singleton(); }
+};
+
+} // namespace
+
+void installSharedWorkers() {
+    static NeverDestroyed<Provider> provider;
+    SharedWorkerProvider::setSharedProvider(provider.get());
+    SharedWorkerContextManager::singleton().setConnection(
+        RefPtr<SharedWorkerContextManager::Connection>{&context()});
+}
+
+} // namespace SOS2

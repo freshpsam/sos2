@@ -1,0 +1,1013 @@
+SOS2 as a WebKit port (PORT=SOS2; tools/browser/native-port adds the port's
+own files).
+
+- Build: the SOS2 port and target in CMake, position-dependent code (the
+  engine is a static program at a fixed address: no GOT), Skia and ANGLE
+  for a bare-metal target.
+- WTF: OS(SOS2), a Unix without signals, semaphores or thread priorities;
+  thread suspension and register reads through the SDK (for the GC's
+  conservative scan); monotonic waits; the clock, the core count, random
+  numbers, the memory footprint and the guard pages of reservations.
+- bmalloc: zeroing through MADV_DONTNEED (SOS2's mmap never replaces a
+  mapping), libpas's assertion macro and its pair helpers on 32-bit x86 as
+  on ARM32 (GCC has no 128-bit integer there; libpas runs on 64-bit
+  systems only).
+- JavaScriptCore: cache maintenance for the 64-bit JITs, LLInt's global
+  addresses as static code, x64's AVX only where SOS2 saves its state, and
+  JIT headers that compile without WebAssembly's.
+- x64's engine is static and linked far above 4 GiB, where a call to an
+  undefined weak TLS init function cannot reach address 0: the one
+  thread_local WebCore reads across files is constinit.
+- WebCore: the media engine's registration (platform/graphics/sos2), no
+  accelerated filters, and declarations a port without accessibility,
+  WebCrypto keys, a pasteboard or shared memory needs.
+
+--- a/Source/JavaScriptCore/assembler/ARM64Assembler.h
++++ b/Source/JavaScriptCore/assembler/ARM64Assembler.h
+@@ -38,6 +38,10 @@
+ #include <limits.h>
+ #include <wtf/Assertions.h>
+ #include <wtf/Vector.h>
++
++#if OS(SOS2)
++#include <sos2/services.h>
++#endif
+ #include <stdint.h>
+ 
+ #if OS(FUCHSIA)
+@@ -4036,6 +4040,8 @@ public:
+         linuxPageFlush(current, end);
+ #elif OS(WINDOWS)
+         FlushInstructionCache(GetCurrentProcess(), code, size);
++#elif OS(SOS2)
++        sos2_icache_sync(code, size);
+ #else
+ #error "The cacheFlush support is missing on this platform."
+ #endif
+--- a/Source/JavaScriptCore/assembler/ARMv7Assembler.h
++++ b/Source/JavaScriptCore/assembler/ARMv7Assembler.h
+@@ -2886,6 +2886,12 @@ public:
+             linuxPageFlush(current, current + page);
+ 
+         linuxPageFlush(current, end);
++#elif OS(SOS2)
++        // SOS2 has no JIT, so no code is generated, and user code cannot
++        // maintain caches: the kernel cleans code that it makes executable.
++        UNUSED_PARAM(code);
++        UNUSED_PARAM(size);
++        RELEASE_ASSERT_NOT_REACHED();
+ #else
+ #error "The cacheFlush support is missing on this platform."
+ #endif
+--- a/Source/JavaScriptCore/assembler/MacroAssemblerX86_64.cpp
++++ b/Source/JavaScriptCore/assembler/MacroAssemblerX86_64.cpp
+@@ -510,7 +510,16 @@ void MacroAssemblerX86_64::collectCPUFeatures()
+ #if OS(DARWIN)
+             s_avxCheckState = CPUIDCheckState::Set;
+ #else
+-            s_avxCheckState = (cpuid[2] & (1 << 28)) ? CPUIDCheckState::Set : CPUIDCheckState::Clear;
++            // AVX also needs the system to save its registers: OSXSAVE, then
++            // XCR0's SSE and AVX state. SOS2 saves SSE's alone (FXSAVE), so
++            // its VEX instructions would fault there.
++            bool avx = (cpuid[2] & (1 << 28)) && (cpuid[2] & (1 << 27));
++            if (avx) {
++                uint32_t xcr0, xcr0High;
++                __asm__ ("xgetbv" : "=a"(xcr0), "=d"(xcr0High) : "c"(0));
++                avx = (xcr0 & 6) == 6;
++            }
++            s_avxCheckState = avx ? CPUIDCheckState::Set : CPUIDCheckState::Clear;
+ #endif
+         }
+ #if OS(DARWIN)
+@@ -525,9 +534,11 @@ void MacroAssemblerX86_64::collectCPUFeatures()
+         }
+ #else
+         {
++            // BMI1 and AVX2 are EBX's bits 3 and 5 (ECX's are PKU and
++            // WAITPKG), and AVX2 needs AVX's saved state too.
+             CPUID cpuid = getCPUID(0x7);
+-            s_bmi1CheckState = (cpuid[2] & (1 << 3)) ? CPUIDCheckState::Set : CPUIDCheckState::Clear;
+-            s_avx2CheckState = (cpuid[2] & (1 << 5)) ? CPUIDCheckState::Set : CPUIDCheckState::Clear;
++            s_bmi1CheckState = (cpuid[1] & (1 << 3)) ? CPUIDCheckState::Set : CPUIDCheckState::Clear;
++            s_avx2CheckState = (cpuid[1] & (1 << 5)) && s_avxCheckState == CPUIDCheckState::Set ? CPUIDCheckState::Set : CPUIDCheckState::Clear;
+         }
+ #endif
+         {
+--- a/Source/JavaScriptCore/bytecode/InlineCacheCompiler.h
++++ b/Source/JavaScriptCore/bytecode/InlineCacheCompiler.h
+@@ -275,8 +275,9 @@ public:
+     static void NODELETE emitDataICEpilogue(CCallHelpers&);
+     static void emitDataICPrepareForCall(CCallHelpers&);
+     static void emitDataICRestoreAfterCall(CCallHelpers&);
+-    static CCallHelpers::Jump emitDataICCheckStructure(CCallHelpers&, GPRReg baseGPR, GPRReg scratchGPR);
+-    static CCallHelpers::JumpList emitDataICCheckUid(CCallHelpers&, bool isSymbol, JSValueRegs, GPRReg scratchGPR);
++    // MacroAssembler's Jump types are CCallHelpers', complete without WebAssembly's headers.
++    static MacroAssembler::Jump emitDataICCheckStructure(CCallHelpers&, GPRReg baseGPR, GPRReg scratchGPR);
++    static MacroAssembler::JumpList emitDataICCheckUid(CCallHelpers&, bool isSymbol, JSValueRegs, GPRReg scratchGPR);
+     static void emitDataICJumpNextHandler(CCallHelpers&);
+ 
+     bool NODELETE useHandlerIC() const;
+--- a/Source/JavaScriptCore/offlineasm/arm.rb
++++ b/Source/JavaScriptCore/offlineasm/arm.rb
+@@ -986,6 +986,11 @@ class Instruction
+             $asm.puts "add #{dest.armOperand}, pc, #{dest.armOperand}"
+             $asm.puts "ldr #{dest.armOperand}, [#{dest.armOperand}, #{temp.armOperand}]"
+ 
++            # SOS2 runs static executables at their link addresses.
++            $asm.putStr("#elif OS(SOS2)")
++            $asm.puts "movw #{dest.armOperand}, :lower16:#{labelRef.asmLabel}"
++            $asm.puts "movt #{dest.armOperand}, :upper16:#{labelRef.asmLabel}"
++
+             # Throw a compiler error everywhere else.
+             $asm.putStr("#else")
+             $asm.putStr("#error Missing globaladdr implementation")
+--- a/Source/JavaScriptCore/offlineasm/arm64.rb
++++ b/Source/JavaScriptCore/offlineasm/arm64.rb
+@@ -1468,8 +1468,9 @@ class Instruction
+             $asm.puts "ldr #{operands[1].arm64Operand(:quad)}, [#{operands[1].arm64Operand(:quad)}, :got_lo12:#{operands[0].asmLabel}]"
+             $asm.putStr("#endif")
+ 
+-            # On Windows, use COFF-style addressing.
+-            $asm.putStr("#elif OS(WINDOWS)")
++            # On Windows, use COFF-style addressing; SOS2 runs static
++            # executables at their link addresses, so the same suits it.
++            $asm.putStr("#elif OS(WINDOWS) || OS(SOS2)")
+ 
+             $asm.puts "adrp #{operands[1].arm64Operand(:quad)}, #{operands[0].asmLabel}"
+             $asm.puts "add #{operands[1].arm64Operand(:quad)}, #{operands[1].arm64Operand(:quad)}, :lo12:#{operands[0].asmLabel}"
+--- a/Source/JavaScriptCore/runtime/JSCBytecodeCacheVersion.cpp
++++ b/Source/JavaScriptCore/runtime/JSCBytecodeCacheVersion.cpp
+@@ -31,7 +31,7 @@
+ #include <wtf/NeverDestroyed.h>
+ #include <wtf/text/SuperFastHash.h>
+ 
+-#if OS(UNIX)
++#if OS(UNIX) && !OS(SOS2)
+ #include <dlfcn.h>
+ #if OS(DARWIN)
+ #include <mach-o/dyld.h>
+@@ -68,7 +68,7 @@ uint32_t computeJSCBytecodeCacheVersion()
+         }
+         cacheVersion.construct(0);
+         dataLogLnIf(JSCBytecodeCacheVersionInternal::verbose, "Failed to get UUID for JavaScriptCore framework");
+-#elif OS(UNIX) && !PLATFORM(PLAYSTATION) && !OS(HAIKU) && !OS(QNX)
++#elif OS(UNIX) && !PLATFORM(PLAYSTATION) && !OS(HAIKU) && !OS(QNX) && !OS(SOS2)
+         auto result = ([&] -> std::optional<uint32_t> {
+             Dl_info info { };
+             if (!dladdr(jsFunctionAddr, &info))
+--- a/Source/JavaScriptCore/runtime/ScriptExecutable.cpp
++++ b/Source/JavaScriptCore/runtime/ScriptExecutable.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ 
+ #include "CodeBlock.h"
++#include "CompilationResult.h"
+ #include "Debugger.h"
+ #include "EvalCodeBlock.h"
+ #include "FunctionCodeBlock.h"
+--- a/Source/ThirdParty/ANGLE/include/EGL/eglplatform.h
++++ b/Source/ThirdParty/ANGLE/include/EGL/eglplatform.h
+@@ -139,7 +139,7 @@ typedef void              *EGLNativeDisplayType;
+ typedef khronos_uintptr_t  EGLNativePixmapType;
+ typedef khronos_uintptr_t  EGLNativeWindowType;
+ 
+-#elif defined(__Fuchsia__)
++#elif defined(__Fuchsia__) || defined(__sos2__)
+ 
+ typedef void              *EGLNativeDisplayType;
+ typedef khronos_uintptr_t  EGLNativePixmapType;
+--- a/Source/ThirdParty/skia/CMakeLists.txt
++++ b/Source/ThirdParty/skia/CMakeLists.txt
+@@ -1,9 +1,14 @@
+ set_property(DIRECTORY . PROPERTY FOLDER "skia")
++if (SOS2_NATIVE_TARGET)
++    add_compile_definitions(SKCMS_PORTABLE SK_FREETYPE_MINIMUM_RUNTIME_VERSION_IS_BUILD_VERSION)
++endif ()
+ 
+ # Skia dependencies not used directly in WebKit.
+ if (NOT WIN32 AND NOT PLAYSTATION)
+     find_package(Freetype 2.9.0 REQUIRED)
+-    find_package(Fontconfig 2.13.0 REQUIRED)
++    if (NOT SOS2_NATIVE_TARGET)
++        find_package(Fontconfig 2.13.0 REQUIRED)
++    endif ()
+ endif ()
+ 
+ if (USE_SKIA_ENCODERS)
+@@ -833,7 +838,14 @@ else ()
+     )
+     target_link_libraries(Skia PRIVATE Freetype::Freetype)
+ 
+-    if (ANDROID)
++    if (SOS2_NATIVE_TARGET)
++        target_sources(Skia PRIVATE
++            src/ports/SkFontMgr_custom.cpp
++            src/ports/SkFontMgr_custom_directory.cpp
++            src/ports/SkLog_stdio.cpp
++            src/utils/SkOSPath.cpp
++        )
++    elseif (ANDROID)
+         target_sources(Skia PRIVATE
+             src/ports/SkFontMgr_android.cpp
+             src/ports/SkFontMgr_android_parser.cpp
+@@ -852,7 +864,9 @@ else ()
+     endif ()
+ endif ()
+ 
+-if (USE_LIBEPOXY)
++if (SOS2_NATIVE_TARGET)
++    target_sources(Skia PRIVATE src/gpu/ganesh/gl/GrGLMakeNativeInterface_none.cpp)
++elseif (USE_LIBEPOXY)
+     target_sources(Skia PRIVATE src/gpu/ganesh/gl/epoxy/GrGLMakeEpoxyEGLInterface.cpp)
+     target_link_libraries(Skia PRIVATE Epoxy::Epoxy)
+ else ()
+--- a/Source/ThirdParty/skia/include/private/SkFeatures.h
++++ b/Source/ThirdParty/skia/include/private/SkFeatures.h
+@@ -23,6 +23,10 @@
+         // WASM toolchains expose a Unix-like compilation environment, but it is
+         // not Unix (e.g. posix signals are not supported).
+         #define SK_BUILD_FOR_WASM
++    #elif defined(__sos2__)
++        // Select the portable POSIX interfaces supplied by SOS2's SDK.
++        #define SK_BUILD_FOR_SOS2
++        #define SK_BUILD_FOR_UNIX
+     #elif defined(linux) || defined(__linux) || defined(__FreeBSD__) || \
+           defined(__OpenBSD__) || defined(__sun) || defined(__NetBSD__) || \
+           defined(__DragonFly__) || defined(__Fuchsia__) || \
+--- a/Source/WTF/wtf/CurrentTime.cpp
++++ b/Source/WTF/wtf/CurrentTime.cpp
+@@ -303,7 +303,7 @@ MonotonicTime MonotonicTime::now()
+     return fromMachAbsoluteTime(mach_absolute_time());
+ #elif OS(FUCHSIA)
+     return fromRawSeconds(zx_clock_get_monotonic() / static_cast<double>(ZX_SEC(1)));
+-#elif OS(LINUX) || OS(FREEBSD) || OS(OPENBSD) || OS(NETBSD)
++#elif OS(LINUX) || OS(FREEBSD) || OS(OPENBSD) || OS(NETBSD) || OS(SOS2)
+     struct timespec ts { };
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+--- a/Source/WTF/wtf/FastMalloc.cpp
++++ b/Source/WTF/wtf/FastMalloc.cpp
+@@ -24,6 +24,9 @@
+  */
+ 
+ #include "config.h"
++#if OS(SOS2)
++#include <sos2/services.h>
++#endif
+ #include <wtf/FastMalloc.h>
+ 
+ #include <bmalloc/bmalloc.h>
+@@ -615,6 +618,10 @@ FastMallocStatistics fastMallocStatistics()
+     area_info info;
+     while (get_next_area_info(B_CURRENT_TEAM, &cookie, &info) == B_OK)
+         statistics.committedVMBytes += info.ram_size;
++#elif OS(SOS2)
++    user_memory_info memory;
++    if (!sos2_memory_info(&memory))
++        statistics.committedVMBytes = memory.peak_pages * memory.page_size;
+ #elif HAVE(RESOURCE_H)
+     struct rusage resourceUsage;
+     getrusage(RUSAGE_SELF, &resourceUsage);
+--- a/Source/WTF/wtf/InlineASM.h
++++ b/Source/WTF/wtf/InlineASM.h
+@@ -70,7 +70,8 @@
+     || OS(HPUX)                \
+     || OS(NETBSD)              \
+     || OS(OPENBSD)             \
+-    || OS(QNX)
++    || OS(QNX)                 \
++    || OS(SOS2)
+     // ELF platform
+ #define HIDE_SYMBOL(name) ".hidden " #name
+ #else
+@@ -90,6 +91,7 @@
+     || OS(HURD)                \
+     || OS(NETBSD)              \
+     || OS(QNX)                 \
++    || OS(SOS2)                \
+     || OS(WINDOWS)
+     // GNU as-compatible syntax.
+ #define LOCAL_LABEL_STRING(name) ".L" #name
+--- a/Source/WTF/wtf/NumberOfCores.cpp
++++ b/Source/WTF/wtf/NumberOfCores.cpp
+@@ -33,7 +33,7 @@
+ 
+ #if OS(DARWIN)
+ #include <sys/sysctl.h>
+-#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
++#elif OS(SOS2) || OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
+ #include <unistd.h>
+ #elif OS(QNX)
+ #include <sys/syspage.h>
+@@ -75,7 +75,7 @@ int numberOfProcessorCores()
+     int sysctlResult = sysctl(name.data(), name.size(), &result, &length, 0, 0);
+ 
+     s_numberOfCores = sysctlResult < 0 ? defaultIfUnavailable : result;
+-#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
++#elif OS(SOS2) || OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
+     long sysconfResult = sysconf(_SC_NPROCESSORS_ONLN);
+ 
+     s_numberOfCores = sysconfResult < 0 ? defaultIfUnavailable : static_cast<int>(sysconfResult);
+--- a/Source/WTF/wtf/PlatformHave.h
++++ b/Source/WTF/wtf/PlatformHave.h
+@@ -197,7 +197,7 @@
+ #define HAVE_RESOURCE_H 1
+ #endif
+ 
+-#if OS(UNIX) && !OS(FUCHSIA)
++#if OS(UNIX) && !OS(FUCHSIA) && !OS(SOS2)
+ #define HAVE_PTHREAD_SETSCHEDPARAM 1
+ #endif
+ 
+--- a/Source/WTF/wtf/PlatformLegacy.h
++++ b/Source/WTF/wtf/PlatformLegacy.h
+@@ -46,7 +46,9 @@
+ /* PLATFORM(IOS_SIMULATOR) */
+ /* PLATFORM(IOS_FAMILY_SIMULATOR) */
+ /* PLATFORM(WIN) */
+-#if defined(BUILDING_GTK__)
++#if defined(BUILDING_SOS2__)
++#define WTF_PLATFORM_SOS2 1
++#elif defined(BUILDING_GTK__)
+ #define WTF_PLATFORM_GTK 1
+ #elif defined(BUILDING_HAIKU__)
+ #define WTF_PLATFORM_HAIKU 1
+--- a/Source/WTF/wtf/PlatformOS.h
++++ b/Source/WTF/wtf/PlatformOS.h
+@@ -132,8 +132,13 @@
+ #endif
+ 
+ 
+-/* OS(UNIX) - Any Unix-like system */
+-#if    OS(AIX)              \
++#if defined(__sos2__)
++#define WTF_OS_SOS2 1
++#endif
++
++/* OS(UNIX) - Platforms providing the selected POSIX source interfaces. */
++#if    OS(SOS2)             \
++    || OS(AIX)             \
+     || OS(DARWIN)           \
+     || OS(FREEBSD)          \
+     || OS(FUCHSIA)          \
+--- a/Source/WTF/wtf/PlatformRegisters.h
++++ b/Source/WTF/wtf/PlatformRegisters.h
+@@ -29,7 +29,9 @@
+ #include <wtf/Platform.h>
+ #include <wtf/StdLibExtras.h>
+ 
+-#if OS(DARWIN)
++#if OS(SOS2)
++#include <user_abi.h>
++#elif OS(DARWIN)
+ #include <mach/exception_types.h>
+ #include <mach/thread_act.h>
+ #include <signal.h>
+@@ -72,6 +74,13 @@ inline PlatformRegisters& registersFromUContext(ucontext_t* ucontext)
+ 
+ using PlatformRegisters = CONTEXT;
+ 
++#elif OS(SOS2)
++
++struct PlatformRegisters {
++    user_thread_context native;
++    void* stackPointer;
++};
++
+ #elif HAVE(MACHINE_CONTEXT)
+ 
+ struct PlatformRegisters {
+--- a/Source/WTF/wtf/RandomDevice.cpp
++++ b/Source/WTF/wtf/RandomDevice.cpp
+@@ -66,6 +66,10 @@ NEVER_INLINE NO_RETURN_DUE_TO_CRASH static void crashUnableToReadFromURandom()
+ #if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS)
+ RandomDevice::RandomDevice()
+ {
++#if OS(SOS2)
++    // Native entropy is a kernel service, not a special filesystem pathname.
++    m_fd = -1;
++#else
+     int ret = 0;
+     do {
+         ret = open("/dev/urandom", O_RDONLY, 0);
+@@ -73,13 +77,16 @@ RandomDevice::RandomDevice()
+     m_fd = ret;
+     if (m_fd < 0)
+         crashUnableToOpenURandom(); // We need /dev/urandom for this API to work...
++#endif
+ }
+ #endif
+ 
+ #if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS)
+ RandomDevice::~RandomDevice()
+ {
++#if !OS(SOS2)
+     close(m_fd);
++#endif
+ }
+ #endif
+ 
+@@ -91,6 +98,12 @@ void RandomDevice::cryptographicallyRandomValues(std::span<uint8_t> buffer)
+     RELEASE_ASSERT(!CCRandomGenerateBytes(buffer.data(), buffer.size()));
+ #elif OS(FUCHSIA)
+     zx_cprng_draw(buffer.data(), buffer.size());
++#elif OS(SOS2)
++    while (!buffer.empty()) {
++        auto chunk = buffer.first(std::min<size_t>(buffer.size(), 256));
++        RELEASE_ASSERT(!getentropy(chunk.data(), chunk.size()));
++        buffer = buffer.subspan(chunk.size());
++    }
+ #elif OS(UNIX)
+     ssize_t amountRead = 0;
+     while (static_cast<size_t>(amountRead) < buffer.size()) {
+--- a/Source/WTF/wtf/Threading.h
++++ b/Source/WTF/wtf/Threading.h
+@@ -57,7 +57,7 @@
+ #include <wtf/WordLock.h>
+ #include <wtf/text/AtomStringTable.h>
+ 
+-#if USE(PTHREADS) && !OS(DARWIN)
++#if USE(PTHREADS) && !OS(DARWIN) && !OS(SOS2)
+ #include <signal.h>
+ #endif
+ 
+@@ -326,7 +326,7 @@ protected:
+     void establishPlatformSpecificHandle(PlatformThreadHandle, ThreadIdentifier);
+ #endif
+ 
+-#if USE(PTHREADS) && !OS(DARWIN)
++#if USE(PTHREADS) && !OS(DARWIN) && !OS(SOS2)
+     static void signalHandlerSuspendResume(int, siginfo_t*, void* ucontext);
+ #endif
+ 
+--- a/Source/WTF/wtf/generic/MemoryFootprintGeneric.cpp
++++ b/Source/WTF/wtf/generic/MemoryFootprintGeneric.cpp
+@@ -24,6 +24,9 @@
+  */
+ 
+ #include "config.h"
++#if OS(SOS2)
++#include <sos2/services.h>
++#endif
+ #include <bmalloc/bmalloc.h>
+ #include <wtf/AvailableMemory.h>
+ #include <wtf/MemoryFootprint.h>
+@@ -33,8 +36,13 @@ namespace WTF {
+ 
+ size_t memoryFootprint()
+ {
++#if OS(SOS2)
++    user_memory_info memory;
++    return sos2_memory_info(&memory) ? 0 : memory.current_pages * memory.page_size;
++#else
+     auto memoryUse = memoryStatus();
+     return memoryUse.memoryFootprint;
++#endif
+ }
+ 
+ } // namespace WTF
+--- a/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
++++ b/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
+@@ -120,12 +120,19 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+ #endif
+ 
+     if (numGuardPagesToAddOnEachEnd) {
++#if OS(SOS2)
++        // Native mappings are owned allocations; protect their guard pages
++        // instead of asking mmap to replace an existing allocation.
++        RELEASE_ASSERT(!mprotect(result.mutableSpan().first(guardSize).data(), guardSize, PROT_NONE));
++        RELEASE_ASSERT(!mprotect(result.mutableSpan().last(guardSize).data(), guardSize, PROT_NONE));
++#else
+         // We use mmap to remap the guardpages rather than using mprotect as
+         // mprotect results in multiple references to the code region. This
+         // breaks the madvise based mechanism we use to return physical memory
+         // to the OS.
+         mmap(result.mutableSpan().first(guardSize).data(), guardSize, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, fd, 0);
+         mmap(result.mutableSpan().last(guardSize).data(), guardSize, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, fd, 0);
++#endif
+     }
+     // Since we're only interested in the starting address, we don't have to specify the actual end of the
+     // subspan to exclude the trailing guard pages.
+--- a/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
++++ b/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
+@@ -75,7 +75,9 @@
+ 
+ #if !OS(DARWIN) && OS(UNIX)
+ 
++#if !OS(SOS2)
+ #include <semaphore.h>
++#endif
+ #include <sys/mman.h>
+ #include <unistd.h>
+ #include <pthread.h>
+@@ -99,7 +101,7 @@ namespace WTF {
+ 
+ Thread::~Thread() = default;
+ 
+-#if !OS(DARWIN)
++#if !OS(DARWIN) && !OS(SOS2)
+ class Semaphore final {
+     WTF_MAKE_NONCOPYABLE(Semaphore);
+     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(Semaphore);
+@@ -206,7 +208,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+     }
+     g_wtfConfig.isThreadSuspendResumeSignalConfigured = true;
+ 
+-#if !OS(DARWIN)
++#if !OS(DARWIN) && !OS(SOS2)
+     globalSemaphoreForSuspendResume.construct(0);
+ 
+     // Signal handlers are process global configuration.
+@@ -247,7 +249,7 @@ ThreadIdentifier Thread::currentID()
+ 
+ void Thread::initializeCurrentThreadEvenIfNonWTFCreated()
+ {
+-#if !OS(DARWIN)
++#if !OS(DARWIN) && !OS(SOS2)
+     RELEASE_ASSERT(g_wtfConfig.isThreadSuspendResumeSignalConfigured);
+     sigset_t mask;
+     sigemptyset(&mask);
+@@ -565,17 +567,30 @@ Thread& Thread::initializeCurrentTLS()
+ 
+ bool Thread::signal(int signalNumber)
+ {
++#if OS(SOS2)
++    UNUSED_PARAM(signalNumber);
++    return false;
++#else
+     Locker locker { m_mutex };
+     if (hasExited())
+         return false;
+     int errNo = pthread_kill(m_handle, signalNumber);
+     return !errNo; // A 0 errNo means success.
++#endif
+ }
+ 
+ auto Thread::suspend(const ThreadSuspendLocker&) -> Expected<void, PlatformSuspendError>
+ {
+     RELEASE_ASSERT_WITH_MESSAGE(this != &Thread::currentSingleton(), "We do not support suspending the current thread itself.");
+-#if OS(DARWIN)
++#if OS(SOS2)
++    if (!m_suspendCount) {
++        int error = sos2_thread_suspend(m_handle);
++        if (error)
++            return makeUnexpected(error);
++    }
++    ++m_suspendCount;
++    return { };
++#elif OS(DARWIN)
+     kern_return_t result = thread_suspend(m_platformThread);
+     if (result != KERN_SUCCESS)
+         return makeUnexpected(result);
+@@ -604,7 +619,11 @@ auto Thread::suspend(const ThreadSuspendLocker&) -> Expected<void, PlatformSuspe
+ 
+ void Thread::resume(const ThreadSuspendLocker&)
+ {
+-#if OS(DARWIN)
++#if OS(SOS2)
++    RELEASE_ASSERT(m_suspendCount);
++    if (!--m_suspendCount)
++        RELEASE_ASSERT(!sos2_thread_resume(m_handle));
++#elif OS(DARWIN)
+     thread_resume(m_platformThread);
+ #else
+     if (m_suspendCount == 1) {
+@@ -661,7 +680,12 @@ static ThreadStateMetadata NODELETE threadStateMetadata()
+ 
+ size_t Thread::getRegisters(const ThreadSuspendLocker&, PlatformRegisters& registers)
+ {
+-#if OS(DARWIN)
++#if OS(SOS2)
++    RELEASE_ASSERT(m_suspendCount);
++    RELEASE_ASSERT(!sos2_thread_context(m_handle, &registers.native));
++    registers.stackPointer = reinterpret_cast<void*>(registers.native.sp);
++    return sizeof(registers);
++#elif OS(DARWIN)
+     auto metadata = threadStateMetadata();
+     kern_return_t result = thread_get_state(m_platformThread, metadata.flavor, (thread_state_t)&registers, &metadata.userCount);
+     if (result != KERN_SUCCESS) {
+@@ -792,7 +816,14 @@ bool ThreadCondition::timedWait(Mutex& mutex, WallTime absoluteTime)
+         return true;
+     }
+ 
++#if OS(SOS2)
++    // ParkingLot converts its deadlines to approximate wall time for this API.
++    // Keep the actual wait on SOS2's available monotonic clock, including when
++    // no calibrated RTC exists. Do not turn a missing RTC into a busy loop.
++    double rawSeconds = (MonotonicTime::now() + (absoluteTime - WallTime::now())).secondsSinceEpoch().value();
++#else
+     double rawSeconds = absoluteTime.secondsSinceEpoch().value();
++#endif
+ 
+     time_t timeSeconds = static_cast<time_t>(rawSeconds);
+     long timeNanoseconds = static_cast<long>((rawSeconds - timeSeconds) * 1E9);
+@@ -801,7 +832,11 @@ bool ThreadCondition::timedWait(Mutex& mutex, WallTime absoluteTime)
+     targetTime.tv_sec = timeSeconds;
+     targetTime.tv_nsec = timeNanoseconds;
+ 
++#if OS(SOS2)
++    return pthread_cond_clockwait(&m_condition, &mutex.impl(), CLOCK_MONOTONIC, &targetTime) == 0;
++#else
+     return pthread_cond_timedwait(&m_condition, &mutex.impl(), &targetTime) == 0;
++#endif
+ }
+ 
+ void ThreadCondition::signal()
+--- a/Source/WTF/wtf/simdutf/simdutf_impl.cpp.h
++++ b/Source/WTF/wtf/simdutf/simdutf_impl.cpp.h
+@@ -67188,7 +67188,9 @@ simdutf_warn_unused size_t implementation::binary_length_from_base64(
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
+-#ifdef __has_include
++#if defined(__cplusplus)
++  // These are language types even when the platform has no C uchar.h header.
++#elif defined(__has_include)
+   #if __has_include(<uchar.h>)
+     #include <uchar.h>
+   #else // __has_include(<uchar.h>)
+--- a/Source/WTF/wtf/threads/Signals.cpp
++++ b/Source/WTF/wtf/threads/Signals.cpp
+@@ -469,6 +469,7 @@ void addSignalHandler(Signal signal, SignalHandler&& handler)
+     g_wtfConfig.signalHandlers.add(signal, WTF::move(handler));
+ }
+ 
++#if !OS(SOS2)
+ static void jscSignalHandler(int sig, siginfo_t* info, void* ucontext)
+ {
+     Signal signal = fromSystemSignal(sig);
+@@ -539,6 +540,8 @@ static void jscSignalHandler(int sig, siginfo_t* info, void* ucontext)
+     }
+ }
+ 
++#endif
++
+ void SignalHandlers::initialize()
+ {
+     SignalHandlers& handlers = g_wtfConfig.signalHandlers;
+@@ -568,6 +571,12 @@ void SignalHandlers::finalize()
+         initMachExceptionHandlerThread();
+ #endif
+ 
++#if OS(SOS2)
++    // Native suspension serves GC. No Unix signal delivery is implemented;
++    // reject an engine configuration that attempts to depend on it.
++    for (unsigned i = 0; i < numberOfSignals; ++i)
++        RELEASE_ASSERT(!handlers.numberOfHandlers[i]);
++#else
+     if (!handlers.useMach) {
+         for (unsigned i = 0; i < numberOfSignals; ++i) {
+             if (!handlers.numberOfHandlers[i])
+@@ -590,6 +599,7 @@ void SignalHandlers::finalize()
+             RELEASE_ASSERT(!result);
+         }
+     }
++#endif
+ }
+ 
+ } // namespace WTF
+--- a/Source/WebCore/CMakeLists.txt
++++ b/Source/WebCore/CMakeLists.txt
+@@ -2263,7 +2263,7 @@ if (USE_ANGLE_EGL)
+     )
+ elseif (USE_LIBEPOXY)
+     list(APPEND WebCore_LIBRARIES Epoxy::Epoxy)
+-else ()
++elseif (NOT SOS2_NATIVE_TARGET)
+     list(APPEND WebCore_LIBRARIES OpenGL::GLES)
+ 
+     list(APPEND WebCore_SYSTEM_INCLUDE_DIRECTORIES
+@@ -3346,3 +3346,7 @@ if (${WebCore_LIBRARY_TYPE} MATCHES "SHARED")
+     endif ()
+     install(TARGETS WebCore DESTINATION "${LIB_INSTALL_DIR}")
+ endif ()
++
++if (SOS2_NATIVE_TARGET)
++    include("${SOS2_ROOT}/programs/browser/web_target.cmake")
++endif ()
+--- a/Source/WebCore/accessibility/AXCoreObject.h
++++ b/Source/WebCore/accessibility/AXCoreObject.h
+@@ -81,7 +81,7 @@ class AccessibilityObjectAtspi;
+ 
+ typedef WebCore::AccessibilityObjectAtspi AccessibilityObjectWrapper;
+ 
+-#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU)
++#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU) || OS(SOS2)
+ class AccessibilityObjectWrapper : public RefCounted<AccessibilityObjectWrapper> { };
+ #else
+ class AccessibilityObjectWrapper;
+@@ -1505,7 +1505,7 @@ private:
+     RetainPtr<WebAccessibilityObjectWrapper> m_wrapper;
+ #elif PLATFORM(WIN)
+     COMPtr<AccessibilityObjectWrapper> m_wrapper;
+-#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU)
++#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU) || OS(SOS2)
+     RefPtr<AccessibilityObjectWrapper> m_wrapper;
+ #elif USE(ATSPI)
+     RefPtr<AccessibilityObjectAtspi> m_wrapper;
+--- a/Source/WebCore/crypto/keys/CryptoKeyEC.h
++++ b/Source/WebCore/crypto/keys/CryptoKeyEC.h
+@@ -57,6 +57,10 @@ using PlatformECKeyContainer = WebCore::EvpPKeyPtr;
+ namespace WebCore {
+ 
+ struct JsonWebKey;
++#if OS(SOS2)
++// No native asymmetric-key backend is registered in the initial port.
++using PlatformECKeyContainer = std::nullptr_t;
++#endif
+ template<typename> class ExceptionOr;
+ 
+ class CryptoKeyEC final : public CryptoKey {
+--- a/Source/WebCore/crypto/keys/CryptoKeyRSA.h
++++ b/Source/WebCore/crypto/keys/CryptoKeyRSA.h
+@@ -28,6 +28,12 @@
+ #include "CryptoKey.h"
+ #include <wtf/Function.h>
+ 
++#if OS(SOS2)
++struct SOS2UnavailableRSAKey { };
++using PlatformRSAKey = SOS2UnavailableRSAKey*;
++using PlatformRSAKeyContainer = std::unique_ptr<SOS2UnavailableRSAKey>;
++#endif
++
+ #if OS(DARWIN) && !PLATFORM(GTK)
+ #include "CommonCryptoUtilities.h"
+ 
+--- a/Source/WebCore/dom/ScriptDisallowedScope.h
++++ b/Source/WebCore/dom/ScriptDisallowedScope.h
+@@ -171,7 +171,9 @@ public:
+     };
+ 
+ private:
+-    WEBCORE_EXPORT static thread_local unsigned s_count;
++    // constinit: no thread-local init call, which x64's static engine,
++    // linked far above 4 GiB, cannot reach as an undefined weak symbol.
++    WEBCORE_EXPORT static constinit thread_local unsigned s_count;
+ };
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/loader/DocumentLoader.cpp
++++ b/Source/WebCore/loader/DocumentLoader.cpp
+@@ -53,6 +53,7 @@
+ #include "DocumentWriter.h"
+ #include "ElementChildIteratorInlines.h"
+ #include "Event.h"
++#include "EventLoop.h"
+ #include "EventNames.h"
+ #include "ExtensionStyleSheets.h"
+ #include "FormSubmission.h"
+--- a/Source/WebCore/page/Page.cpp
++++ b/Source/WebCore/page/Page.cpp
+@@ -4909,7 +4909,7 @@ OptionSet<FilterRenderingMode> Page::preferredFilterRenderingModes(const Graphic
+         modes.add(FilterRenderingMode::Accelerated);
+ #endif
+ 
+-#if USE(SKIA) && !PLATFORM(WIN) && (!PLATFORM(WPE) || ENABLE(WPE_PLATFORM))
++#if USE(SKIA) && !OS(SOS2) && !PLATFORM(WIN) && (!PLATFORM(WPE) || ENABLE(WPE_PLATFORM))
+     if (settings().hardwareAccelerationEnabled())
+         modes.add(FilterRenderingMode::Accelerated);
+ #endif
+--- a/Source/WebCore/platform/Pasteboard.h
++++ b/Source/WebCore/platform/Pasteboard.h
+@@ -107,7 +107,7 @@ struct PasteboardWebContent {
+     bool canSmartCopyOrDelete;
+     String text;
+     String markup;
+-#elif USE(LIBWPE)
++#elif USE(LIBWPE) || PLATFORM(SOS2)
+     String text;
+     String markup;
+ #endif
+--- a/Source/WebCore/platform/SharedMemory.h
++++ b/Source/WebCore/platform/SharedMemory.h
+@@ -62,7 +62,9 @@ WEBCORE_EXPORT bool isMemoryAttributionDisabled();
+ class SharedMemoryHandle {
+ public:
+     using Type =
+-#if USE(UNIX_DOMAIN_SOCKETS)
++#if OS(SOS2)
++        uintptr_t; // Reserved representation; this port does not export or map handles.
++#elif USE(UNIX_DOMAIN_SOCKETS)
+         UnixFileDescriptor;
+ #elif OS(DARWIN)
+         MachSendRight;
+--- a/Source/WebCore/platform/graphics/MediaPlayer.cpp
++++ b/Source/WebCore/platform/graphics/MediaPlayer.cpp
+@@ -84,6 +84,10 @@
+ #include "MediaPlayerPrivateMediaFoundation.h"
+ #endif
+ 
++#if OS(SOS2)
++#include "MediaPlayerPrivateSOS2.h"
++#endif
++
+ #if PLATFORM(COCOA)
+ 
+ #if USE(AVFOUNDATION)
+@@ -352,6 +356,10 @@ static void buildMediaEnginesVector() WTF_REQUIRES_LOCK(mediaEngineVectorLock)
+     MediaPlayerPrivateMediaFoundation::registerMediaEngine(addMediaEngine);
+ #endif
+ 
++#if OS(SOS2)
++    MediaPlayerPrivateSOS2::registerMediaEngine(addMediaEngine);
++#endif
++
+ #if USE(EXTERNAL_HOLEPUNCH)
+     MediaPlayerPrivateHolePunch::registerMediaEngine(addMediaEngine);
+ #endif
+--- a/Source/WebCore/platform/graphics/MediaPlayer.h
++++ b/Source/WebCore/platform/graphics/MediaPlayer.h
+@@ -162,7 +162,8 @@ enum class MediaPlatformType {
+     Mock,
+     AVFObjC,
+     GStreamer,
+-    Remote
++    Remote,
++    SOS2
+ };
+ 
+ enum class MediaPlayerType {
+@@ -178,7 +179,8 @@ enum class MediaPlayerType {
+     GStreamerMSE,
+     HolePunch,
+     WirelessPlayback,
+-    Remote
++    Remote,
++    SOS2
+ };
+ 
+ using TrackID = uint64_t;
+--- a/Source/WebCore/platform/graphics/MediaPlayerEnums.h
++++ b/Source/WebCore/platform/graphics/MediaPlayerEnums.h
+@@ -95,6 +95,7 @@ enum class MediaPlayerMediaEngineIdentifier : uint8_t {
+     MockMSE,
+     CocoaWebM,
+     WirelessPlayback,
++    SOS2,
+ };
+ 
+ enum class MediaPlayerWirelessPlaybackTargetType : uint8_t {
+--- a/Source/WebCore/platform/network/DNSResolveQueue.cpp
++++ b/Source/WebCore/platform/network/DNSResolveQueue.cpp
+@@ -27,7 +27,9 @@
+ #include "config.h"
+ #include "DNSResolveQueue.h"
+ 
+-#if USE(GLIB)
++#if OS(SOS2)
++#include "DNSResolveQueueSOS2.h"
++#elif USE(GLIB)
+ #include "DNSResolveQueueGLib.h"
+ #elif USE(CURL)
+ #include "DNSResolveQueueCurl.h"
+--- a/Source/bmalloc/bmalloc/VMAllocate.h
++++ b/Source/bmalloc/bmalloc/VMAllocate.h
+@@ -303,7 +303,9 @@ inline void vmZeroAndPurge(void* p, size_t vmSize, VMTag usage)
+         return;
+ #endif // BENABLE(MTE) && BOS(DARWIN)
+ 
+-#if BOS(LINUX)
++#if BOS(LINUX) || defined(__sos2__)
++    // SOS2's mmap never replaces a mapping (MAP_FIXED); its MADV_DONTNEED
++    // zeroes the pages in place.
+     BUNUSED(flags);
+     BUNUSED(tag);
+     int result = madvise(p, vmSize, MADV_DONTNEED);
+--- a/Source/bmalloc/libpas/src/libpas/pas_utils.h
++++ b/Source/bmalloc/libpas/src/libpas/pas_utils.h
+@@ -463,6 +463,12 @@ static PAS_ALWAYS_INLINE void pas_assertion_failed_noreturn_silencer(
+ 
+ #else /* not (PAS_OS(DARWIN) || PAS_OS(LINUX)) && PAS_VA_OPT_SUPPORTED */
+ 
++#define PAS_ASSERT_IF(cond, exp, ...) \
++    do { \
++        if ((cond) && PAS_UNLIKELY(!(exp))) \
++            pas_assertion_failed_noreturn_silencer(__FILE__, __LINE__, __PRETTY_FUNCTION__, #exp); \
++    } while (0)
++
+ #define PAS_ASSERT(exp, ...) \
+     do { \
+         if (!PAS_ENABLE_ASSERT) \
+@@ -920,7 +926,7 @@ static PAS_ALWAYS_INLINE uintptr_t pas_opaque(uintptr_t value)
+     return value;
+ }
+ 
+-#if PAS_COMPILER(CLANG) || PAS_ARM32
++#if PAS_COMPILER(CLANG) || PAS_ARM32 || PAS_X86
+ 
+ struct pas_pair;
+ typedef struct pas_pair pas_pair;
+@@ -1011,7 +1017,7 @@ PAS_IGNORE_WARNINGS_BEGIN("atomic-alignment")
+ #endif
+     return __c11_atomic_compare_exchange_weak((_Atomic pas_pair*)raw_ptr, &old_value, new_value, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+ PAS_IGNORE_WARNINGS_END
+-#elif PAS_ARM32
++#elif PAS_ARM32 || PAS_X86
+     PAS_ASSERT_IF(true, !"Should not be reached");
+     PAS_UNUSED_PARAM(raw_ptr);
+     PAS_UNUSED_PARAM(old_value);
+@@ -1061,7 +1067,7 @@ PAS_IGNORE_WARNINGS_BEGIN("atomic-alignment")
+     __c11_atomic_compare_exchange_strong((_Atomic pas_pair*)raw_ptr, &old_value, new_value, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+ PAS_IGNORE_WARNINGS_END
+     return old_value;
+-#elif PAS_ARM32
++#elif PAS_ARM32 || PAS_X86
+     PAS_ASSERT_IF(true, !"Should not be reached");
+     PAS_UNUSED_PARAM(raw_ptr);
+     PAS_UNUSED_PARAM(new_value);
+@@ -1089,7 +1095,7 @@ static inline pas_pair pas_atomic_load_pair_relaxed(void* raw_ptr)
+ PAS_IGNORE_WARNINGS_BEGIN("atomic-alignment")
+     return __c11_atomic_load((_Atomic pas_pair*)raw_ptr, __ATOMIC_RELAXED);
+ PAS_IGNORE_WARNINGS_END
+-#elif PAS_ARM32
++#elif PAS_ARM32 || PAS_X86
+     PAS_ASSERT_IF(true, !"Should not be reached");
+     PAS_UNUSED_PARAM(raw_ptr);
+     return *(pas_pair*)raw_ptr;
+@@ -1118,7 +1124,7 @@ static inline void pas_atomic_store_pair(void* raw_ptr, pas_pair value)
+ PAS_IGNORE_WARNINGS_BEGIN("atomic-alignment")
+     __c11_atomic_store((_Atomic pas_pair*)raw_ptr, value, __ATOMIC_SEQ_CST);
+ PAS_IGNORE_WARNINGS_END
+-#elif PAS_ARM32
++#elif PAS_ARM32 || PAS_X86
+     PAS_ASSERT_IF(true, !"Should not be reached");
+     PAS_UNUSED_PARAM(raw_ptr);
+     PAS_UNUSED_PARAM(value);
+@@ -1134,7 +1140,7 @@ static inline void pas_atomic_store_pair_relaxed(void* raw_ptr, pas_pair value)
+ PAS_IGNORE_WARNINGS_BEGIN("atomic-alignment")
+     __c11_atomic_store((_Atomic pas_pair*)raw_ptr, value, __ATOMIC_RELAXED);
+ PAS_IGNORE_WARNINGS_END
+-#elif PAS_ARM32
++#elif PAS_ARM32 || PAS_X86
+     PAS_ASSERT_IF(true, !"Should not be reached");
+     PAS_UNUSED_PARAM(raw_ptr);
+     PAS_UNUSED_PARAM(value);
+--- a/Source/cmake/OptionsJSCOnly.cmake
++++ b/Source/cmake/OptionsJSCOnly.cmake
+@@ -1,4 +1,11 @@
+-find_package(Threads REQUIRED)
++if (SOS2_NATIVE_TARGET)
++    # The SDK links its tested native thread runtime into every executable.
++    # FindThreads' cancellation probe is not part of this platform contract.
++    add_library(Threads::Threads INTERFACE IMPORTED)
++    set(Threads_FOUND TRUE)
++else ()
++    find_package(Threads REQUIRED)
++endif ()
+ 
+ if (MSVC)
+     include(OptionsMSVC)
+@@ -43,13 +50,13 @@ set(ENABLE_WEBINSPECTORUI OFF)
+ set(ENABLE_WEBGL OFF)
+ set(ENABLE_WEBGPU OFF)
+ 
+-if (WIN32)
++if (WIN32 OR SOS2_NATIVE_TARGET)
+     set(ENABLE_API_TESTS OFF)
+ else ()
+     set(ENABLE_API_TESTS ON)
+ endif ()
+ 
+-if (WTF_CPU_ARM OR WTF_CPU_MIPS)
++if (ENABLE_JIT AND (WTF_CPU_ARM OR WTF_CPU_MIPS))
+     SET_AND_EXPOSE_TO_BUILD(USE_CAPSTONE TRUE)
+ endif ()
+ 
+--- a/Source/cmake/WebKitCommon.cmake
++++ b/Source/cmake/WebKitCommon.cmake
+@@ -76,6 +76,7 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
+         GTK
+         IOS
+         JSCOnly
++        SOS2
+         Mac
+         PlayStation
+         WPE
+@@ -197,7 +198,11 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
+     # -----------------------------------------------------------------------------
+     # Determine the operating system
+     # -----------------------------------------------------------------------------
+-    if (UNIX)
++    if (SOS2_NATIVE_TARGET)
++        set(WTF_OS_SOS2 1)
++        set(WTF_OS_UNIX 1)
++        set(UNIX TRUE)
++    elseif (UNIX)
+         if (APPLE)
+             set(WTF_OS_MACOS 1)
+         elseif (CMAKE_SYSTEM_NAME MATCHES "Linux")
+@@ -228,7 +233,13 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
+     set(WebKit_LIBRARY_TYPE SHARED)
+     set(WebCoreTestSupport_LIBRARY_TYPE STATIC)
+ 
+-    set(CMAKE_POSITION_INDEPENDENT_CODE True)
++    if (PORT STREQUAL "SOS2")
++        # A static program at a fixed address (sdk/runtime's linker scripts): no GOT,
++        # which costs ARM32 a register and a load at each use of a global.
++        set(CMAKE_POSITION_INDEPENDENT_CODE False)
++    else ()
++        set(CMAKE_POSITION_INDEPENDENT_CODE True)
++    endif ()
+ 
+     # -----------------------------------------------------------------------------
+     # Install JavaScript shell

@@ -1,0 +1,115 @@
+# SOS2 (𝚂mall Oper𝚊ting Syste𝚖 v2)
+
+SOS2 is a web-first operating system. Its apps are web pages, plus native
+apps such as a calculator and the [Rabbit](docs/rabbit.md) interpreter.
+WebKit (WPE WebKit 2.54.3, built as the `SOS2` port) runs one process per
+page on SOS2's own kernel, with no Linux.
+
+| System | Runs on | JavaScript |
+|---|---|---|
+| ARM32 | QEMU, Xiaomi [Redmi 2](docs/redmi2.md) (MSM8916, WT88047), [Nexus 5](docs/nexus5.md) (hammerhead) | interpreter |
+| AArch64 | QEMU, [Galaxy Tab A7 Lite](docs/gta7lite.md) (SM-T220) | JIT |
+| [x64](docs/x64.md) | QEMU's microvm; a PC from a USB stick (so far QEMU's) | JIT |
+| [x86](docs/x86.md), 32-bit | the [v86](docs/x86.md#on-copysh) emulator in a browser; QEMU's BIOS PC | interpreter |
+
+## Using it
+
+- The desktop is the browser shell: **WI-FI** and **REMOTE** on its top bar
+  with the status beside them, an address field, the open pages as cards,
+  the system programs **FILER** and **UPDATER** above a dock with the apps,
+  and a touch keyboard.
+- **FILER** opens the [file explorer and text editor](docs/filer.md), which
+  sees the whole file system.
+- **REMOTE** lets a VNC viewer on the same network show and work the
+  desktop: the button then shows the password, and the Wi-Fi screen the
+  address ([details](docs/architecture.md#remote-desktop)).
+- Screens are landscape and 480 pixels tall. Hold the phones and the tablet
+  sideways, top to the left.
+- Each page or app is an isolated process. Its top bar has **Close**,
+  **Home**, **Back**, the title, the UTC time and the battery. Home shows the
+  desktop; Back never goes back to it. In QEMU they are Alt+Home and
+  Alt+Left. The power button toggles standby.
+- Pages get HTML, CSS, JavaScript, images, Latin text and emoji over
+  verified HTTPS, with cookies and web storage. They draw on the CPU, or on
+  the GPU: [virgl](docs/gpu.md) in QEMU, the Nexus 5's Adreno. WebGL 1 and 2
+  draw on the CPU or the phones' GPUs ([WebGL](docs/gpu.md#webgl)).
+- The Redmi 2 lasts about two weeks in standby. [Installed](docs/redmi2.md#installing),
+  it updates itself and installs [apps](docs/redmi2.md#apps) from
+  [GitHub Pages](https://freshpsam.github.io/sos2/).
+
+## Building
+
+| For | Needs |
+|---|---|
+| Everything | Linux, Python 3.12+, GNU Make, `dtc`, host C and C++ compilers |
+| ARM32 (default) | `arm-none-eabi-` GCC/G++ with C++23 (GCC 14.2), `qemu-system-arm` 10.2+ |
+| `ARCH=arm64` | `aarch64-linux-gnu-` GCC/G++ (`gcc-aarch64-linux-gnu`, `g++-aarch64-linux-gnu`), `qemu-system-aarch64` |
+| `ARCH=x64` | the host's GCC/G++, NASM, `qemu-system-x86_64`; `/dev/kvm` for KVM |
+| `ARCH=x86` | as x64, plus `gcc-multilib` and `qemu-system-i386` |
+| `make x64-run` | OVMF |
+| `make engine` | CMake, Ninja, Meson, Ruby, Perl with JSON::PP, gperf, Bison, flex, Python's Mako, pkg-config, patch |
+
+All compilers are the distro's. AArch64, x64 and x86 use its GCC and binutils
+through small bare-metal shims (`tools/system_tools.py` names any missing
+package).
+
+```sh
+make           # the QEMU kernel and filesystem tools
+make fetch     # download the engine's pinned sources and the Adreno firmware
+make engine    # build the runtime, WebKit, the updater, Filer, the apps and the bundle
+make run       # start the desktop in QEMU, its data in RAM
+make redmi2    # the Redmi 2's boot.img, installed system and apps
+make nexus5    # the Nexus 5's boot.img, installed system and apps
+make gta7lite  # the Galaxy Tab A7 Lite's boot.img and installed system
+make x64       # a PC's USB stick, installed system and apps
+make x86       # the 32-bit system for the v86 emulator: bzImage, initrd, data disk, apps
+make x64-run   # start the x64 stick on QEMU's PC (x86-run: make x86's, on its BIOS PC)
+make publish   # push the built releases and apps to the gh-pages branch
+make help      # every target and option
+make clean     # delete build/, downloads and QEMU disks included
+```
+
+Only `make fetch` downloads, and no target touches a phone or tablet.
+`ARCH=arm64` or `x64` picks QEMU's system; device targets set it
+themselves (`make ARCH=x86 engine` builds x86's engine). `STORAGE=persistent` keeps data (on a QEMU disk image, or a PC's
+stick), and `RUN_ARGS` passes options such as `--cpus 1` to
+`tools/run_qemu.py`.
+
+## Source map
+
+| Path | Contents |
+|---|---|
+| `kernel`, `include` | the kernel and the desktop; `kernel/main.c` starts it and runs the main loop |
+| `arch` | each architecture's part |
+| `kernel/qemu_board.c`, `boards/*/kernel_board.c` | QEMU's and each board's part (`include/kernel_board.h`) |
+| `kernel/boot_handoff.c`, `kernel/usb` | the devices' bootloader handoff checks; USB fastboot, keyboards and mice, the phones' EHCI host |
+| `boards/redmi2`, `nexus5`, `gta7lite`, `pc` | each device's drivers |
+| `boards/qcom` | what the Qualcomm phones share: I2C, the SD host controller, secure monitor calls |
+| `boot/uefi` | SOS2's UEFI loader for PCs |
+| `sdk` | the C/C++ runtime and syscall interface for programs, and the console library of Filer and the Rabbit app |
+| `programs/browser`, `programs/updater` | the engine (`/bin/sos2-browser`) and the updater (`/bin/sos2-updater`) |
+| `programs/filer` | Filer (`/bin/sos2-filer`) |
+| `apps` | native apps, packaged and published apart from the system |
+| `tools` | build, launch, packaging and publishing scripts |
+| `third_party` | vendored libraries and trust data, with their licenses; device firmware, with its source |
+
+A board's directory is on the include path only for its own build. Shared
+code includes board headers inside `#ifdef SOS2_BOARD_*`, and tests the kind
+of board with `tools/build.mk`'s family macros: `SOS2_DEVICE`, `SOS2_PHONE`,
+`SOS2_LOADER_FRAMEBUFFER` and `SOS2_CPU_SLEEP`.
+
+## Documentation
+
+- [Architecture](docs/architecture.md): processes, storage, networking,
+  rendering, apps and updates.
+- [GPU](docs/gpu.md): virgl in QEMU, and the phones' Adrenos.
+- [Web-platform-tests](docs/wpt.md): the browser's compatibility, measured
+  in QEMU against a committed baseline.
+- [Redmi 2](docs/redmi2.md), [Nexus 5](docs/nexus5.md),
+  [Galaxy Tab A7 Lite](docs/gta7lite.md): building, installing, Wi-Fi, the
+  USB link and the hardware.
+- [x64](docs/x64.md): QEMU's microvm and PCs; [x86](docs/x86.md): the v86
+  emulator.
+- [Filer](docs/filer.md): the file explorer and text editor.
+- [Rabbit](docs/rabbit.md): the Rabbit app's prompt and language.
+- [Roadmap](docs/roadmap.md): open work.
