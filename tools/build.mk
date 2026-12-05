@@ -75,8 +75,8 @@ QEMU_ONLY := kernel/ramfb.c kernel/input.c kernel/virtio_gpu.c kernel/qemu_board
 # without QEMU's virtio devices, the board's drivers, the Qualcomm ones the
 # phones share (boards/qcom), Wi-Fi on the shared station and CPU-jitter
 # randomness.
-PHONE_KERNEL = $(filter-out $(QEMU_ONLY),$(wildcard kernel/*.c kernel/protection/*.c)) \
-    $(wildcard boards/$(1)/*.c) boards/qcom/qup_i2c.c boards/qcom/scm.c boards/qcom/sdhci.c boards/qcom/smd.c kernel/net/network.c kernel/net/network_time.c kernel/net/strings.c kernel/net/remote_desktop.c kernel/net/des.c kernel/audio/audio.c \
+PHONE_KERNEL = $(filter-out $(QEMU_ONLY),$(wildcard kernel/*.c kernel/protection/*.c kernel/net/*.c)) \
+    $(wildcard boards/$(1)/*.c) boards/qcom/qup_i2c.c boards/qcom/scm.c boards/qcom/sdhci.c boards/qcom/smd.c kernel/audio/audio.c \
     $(USB_HOST_SOURCES) kernel/usb/ehci.c \
     $(ARM32_SOURCES) $(LIBRARIES) $(wildcard third_party/jitterentropy/src/*.c) $(WIFI_SOURCES) \
     $(HOSTAP_SOURCES) $(WIFI_MBEDTLS_SOURCES)

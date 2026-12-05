@@ -557,9 +557,33 @@ void fs_space_close(struct fs_space *s) {
     }
 }
 
+/* A process's memory, or with no vm the kernel's own: the file server's
+ * calls (kernel/net/file_server.c). */
+static bool copy_in(struct vm_space *vm, void *out, user_ptr address, size_t size) {
+    if (vm) return vm_copy_from_user(vm, out, address, size);
+    memcpy(out, (const void *)(uintptr_t)address, size);
+    return true;
+}
+
+static bool copy_out(struct vm_space *vm, user_ptr address, const void *data, size_t size) {
+    if (vm) return vm_copy_to_user(vm, address, data, size);
+    memcpy((void *)(uintptr_t)address, data, size);
+    return true;
+}
+
+static bool writable(struct vm_space *vm, user_ptr address, size_t size) {
+    return !vm || vm_accessible(vm, address, size, VM_WRITE);
+}
+
+unsigned fs_space_held_pages(const struct fs_space *s) {
+    unsigned pages = 0;
+    for (unsigned i = 0; s->pool && i < USER_FILE_HANDLES; ++i) pages += s->pool->inodes[i].cache != 0;
+    return pages;
+}
+
 static int path_from_user(struct vm_space *vm, char *path, user_ptr address, uint32_t length) {
     if (!length || length > USER_PATH_MAX) return USER_EINVAL;
-    if (!vm_copy_from_user(vm, path, address, length)) return USER_EFAULT;
+    if (!copy_in(vm, path, address, length)) return USER_EFAULT;
     if (path[0] != '/' || memchr(path, 0, length)) return USER_EINVAL;
     path[length] = 0;
     /* Canonical absolute paths only: normalization belongs in the C runtime. */
@@ -576,14 +600,21 @@ static int path_from_user(struct vm_space *vm, char *path, user_ptr address, uin
     return 0;
 }
 
+/* path is name or below it. */
+static bool under(const char *path, const char *name, size_t length) {
+    return !memcmp(path, name, length) && (!path[length] || path[length] == '/');
+}
+
+bool fs_volume_path(const char *path) { return under(path, "/data", 5) || under(path, "/tmp", 4); }
+
 static struct volume *volume_for(struct fs_space *s, const char *path,
                                  char relative[INTERNAL_PATH]) {
     if (!s->profile[0] && !s->whole) return 0;
     unsigned index, skip;
-    if (!memcmp(path, "/data", 5) && (!path[5] || path[5] == '/')) {
+    if (under(path, "/data", 5)) {
         index = DATA;
         skip = 5;
-    } else if (!memcmp(path, "/tmp", 4) && (!path[4] || path[4] == '/')) {
+    } else if (under(path, "/tmp", 4)) {
         index = TEMP;
         skip = 4;
     } else return 0;
@@ -1025,7 +1056,7 @@ int32_t fs_call(struct fs_space *s, struct vm_space *vm, uint32_t number, user_p
             struct user_file_info info;
             err = path_info(s, path, &info);
             if (err) return err;
-            return vm_copy_to_user(vm, c, &info, sizeof(info)) ? 0 : USER_EFAULT;
+            return copy_out(vm, c, &info, sizeof(info)) ? 0 : USER_EFAULT;
         }
         if (number == SYS_FS_INFO) {
             struct user_file_info file;
@@ -1047,7 +1078,7 @@ int32_t fs_call(struct fs_space *s, struct vm_space *vm, uint32_t number, user_p
                 info.free_blocks = info.blocks - used;
                 info.read_only = 0;
             }
-            return vm_copy_to_user(vm, c, &info, sizeof(info)) ? 0 : USER_EFAULT;
+            return copy_out(vm, c, &info, sizeof(info)) ? 0 : USER_EFAULT;
         }
         if (number == SYS_PATH_RENAME) {
             err = path_from_user(vm, other, c, (uint32_t)d);
@@ -1066,12 +1097,12 @@ int32_t fs_call(struct fs_space *s, struct vm_space *vm, uint32_t number, user_p
     bool ram = n && in_ram(n->volume);
     switch (number) {
         case SYS_FILE_SIZE: return info.type == FILE_REGULAR ? (int32_t)info.size : USER_EISDIR;
-        case SYS_FILE_INFO: return vm_copy_to_user(vm, b, &info, sizeof(info)) ? 0 : USER_EFAULT;
+        case SYS_FILE_INFO: return copy_out(vm, b, &info, sizeof(info)) ? 0 : USER_EFAULT;
         case SYS_FILE_NEXT: {
-            if (!vm_accessible(vm, b, sizeof(struct user_dir_entry), VM_WRITE)) return USER_EFAULT;
+            if (!writable(vm, b, sizeof(struct user_dir_entry))) return USER_EFAULT;
             struct user_dir_entry entry;
             int result = read_directory(s, h, &entry);
-            if (result > 0 && !vm_copy_to_user(vm, b, &entry, sizeof(entry))) return USER_EFAULT;
+            if (result > 0 && !copy_out(vm, b, &entry, sizeof(entry))) return USER_EFAULT;
             return result;
         }
         case SYS_FILE_READ: {
@@ -1081,22 +1112,22 @@ int32_t fs_call(struct fs_space *s, struct vm_space *vm, uint32_t number, user_p
             uint32_t offset = h->offset, count = offset >= info.size ? 0 : info.size - offset;
             if (count > c) count = (uint32_t)c;
             if (!count) return 0;
-            if (!vm_accessible(vm, b, count, VM_WRITE)) return USER_EFAULT;
-            const void *data;
+            if (!writable(vm, b, count)) return USER_EFAULT;
+            /* The kernel's own calls read straight into their buffer. */
+            void *into = vm ? transfer : (void *)(uintptr_t)b;
+            const void *data = into;
             if (ram) {
-                err = ramfs_read(n->node, offset, transfer, count);
+                err = ramfs_read(n->node, offset, into, count);
                 if (err < 0) return err;
                 count = (unsigned)err;
-                data = transfer;
             } else if (n) {
                 err = lfs_file_seek(&n->volume->fs, &n->file, offset, LFS_SEEK_SET);
                 if (err < 0) return error(err);
-                err = lfs_file_read(&n->volume->fs, &n->file, transfer, count);
+                err = lfs_file_read(&n->volume->fs, &n->file, into, count);
                 if (err < 0) return error(err);
                 count = (unsigned)err;
-                data = transfer;
             } else data = (const unsigned char *)runtime_file_data(h->object) + offset;
-            if (!vm_copy_to_user(vm, b, data, count)) return USER_EFAULT;
+            if ((vm || data != into) && !copy_out(vm, b, data, count)) return USER_EFAULT;
             h->offset = offset + count;
             return (int32_t)count;
         }
@@ -1105,19 +1136,21 @@ int32_t fs_call(struct fs_space *s, struct vm_space *vm, uint32_t number, user_p
             if (!n) return USER_EROFS;
             if (!(h->flags & FILE_WRITE)) return USER_EBADF;
             if (c > USER_FILE_READ_MAX) return USER_EINVAL;
-            if (!vm_copy_from_user(vm, transfer, b, c)) return USER_EFAULT;
+            if (vm && !copy_in(vm, transfer, b, c)) return USER_EFAULT;
             if (!c) return 0;
             {
+                /* The kernel's own calls write straight from their buffer. */
+                const void *from = vm ? transfer : (const void *)(uintptr_t)b;
                 uint32_t offset = (h->flags & FILE_APPEND) ? info.size : h->offset;
                 if (offset > LFS_FILE_MAX || c > LFS_FILE_MAX - offset) return USER_EFBIG;
                 if (ram) {
-                    err = ramfs_write(n->node, offset, transfer, (uint32_t)c);
+                    err = ramfs_write(n->node, offset, from, (uint32_t)c);
                     if (err >= 0) h->offset = offset + (unsigned)err;
                     return err;
                 }
                 err = lfs_file_seek(&n->volume->fs, &n->file, offset, LFS_SEEK_SET);
                 if (err < 0) return error(err);
-                err = lfs_file_write(&n->volume->fs, &n->file, transfer, (lfs_size_t)c);
+                err = lfs_file_write(&n->volume->fs, &n->file, from, (lfs_size_t)c);
                 if (err >= 0) h->offset = offset + (unsigned)err;
                 return error(err);
             }

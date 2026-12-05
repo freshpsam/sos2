@@ -4,12 +4,11 @@
 #include "fdt.h"
 #include "fs.h"
 #include "network.h"
+#include "network_server.h"
 #include "page_host.h"
 #include "pixel_frame.h"
 #include "platform.h"
 #include "vm.h"
-#include "lwip/netif.h"
-#include "lwip/tcp.h"
 
 /* The VNC server (remote_desktop.h). CPU 0 runs the protocol in the network
  * poll. Its I/O worker reads and saves the device password.
@@ -51,12 +50,10 @@ enum {
     SCROLLS = 4,
     HANDSHAKE_US = 10000000,
     PASSWORD_RETRY_US = 30000000,
-    /* After a wrong password nothing may connect for this long: 27^8
-     * passwords, a guess every two seconds. */
-    REFUSAL_US = 2000000,
-    KEEPALIVE_IDLE_MS = 30000,
-    KEEPALIVE_INTERVAL_MS = 5000,
-    KEEPALIVE_COUNT = 3
+    /* After a wrong password, a viewer's or the file server's, no viewer
+     * connects and no password is checked for this long: 27^8 passwords, a
+     * guess every two seconds. */
+    REFUSAL_US = 2000000
 };
 
 _Static_assert(TILE_BYTES_MAX <= SEND_BYTES, "a tile must fit the send buffer");
@@ -146,6 +143,9 @@ static struct {
 } state __attribute__((section(".cpu_private")));
 
 static const uint8_t native_format[16] = {32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0};
+
+/* A wrong password, a viewer's or the file server's. */
+static void refuse(void) { state.refused_until = loop_time_us() + REFUSAL_US; }
 
 static unsigned get16(const uint8_t *p) { return (unsigned)p[0] << 8 | p[1]; }
 
@@ -275,20 +275,12 @@ static void reply(struct client *c, const void *bytes, unsigned length) {
 
 static void flush(void) {
     struct client *c = state.viewer;
-    while (state.send_sent < state.send_length) {
-        unsigned length = state.send_length - state.send_sent, room = tcp_sndbuf(c->pcb);
-        if (length > room) length = room;
-        if (!length) break;
-        err_t error =
-            tcp_write(c->pcb, state.send + state.send_sent, (u16_t)length, TCP_WRITE_FLAG_COPY);
-        if (error == ERR_MEM) break; /* lwIP's queue is full: after the next acknowledgement */
-        if (error != ERR_OK) {
-            c->failed = true;
-            return;
-        }
-        state.send_sent += length;
+    int sent = network_send(c->pcb, state.send + state.send_sent, state.send_length - state.send_sent);
+    if (sent < 0) {
+        c->failed = true;
+        return;
     }
-    (void)tcp_output(c->pcb);
+    state.send_sent += (unsigned)sent;
     if (state.send_sent == state.send_length) state.send_sent = state.send_length = 0;
 }
 
@@ -596,12 +588,7 @@ static void viewer_end(void) {
 
 static void drop(struct client *c) {
     if (c == state.viewer) viewer_end();
-    if (c->pcb) {
-        tcp_arg(c->pcb, 0);
-        tcp_recv(c->pcb, 0);
-        tcp_err(c->pcb, 0);
-        if (tcp_close(c->pcb) != ERR_OK) tcp_abort(c->pcb);
-    }
+    if (c->pcb) network_close(c->pcb);
     c->pcb = 0;
     c->phase = FREE;
 }
@@ -725,7 +712,7 @@ static bool message(struct client *c) {
             }
             /* The reply goes out before the close. */
             reply(c, wrong, c->minor >= 8 ? sizeof(wrong) : 4);
-            state.refused_until = state.now + REFUSAL_US;
+            refuse();
             c->failed = true;
             return false;
         case CLIENT_INIT:
@@ -795,10 +782,7 @@ static err_t received(void *argument, struct tcp_pcb *pcb, struct pbuf *p, err_t
      * has for any login: lwIP keeps what does not fit and offers it again,
      * until the client is dropped for the time it took. */
     if (p->tot_len > c->size - c->count) return ERR_MEM;
-    unsigned tail = (c->head + c->count) % c->size, first = c->size - tail;
-    if (first > p->tot_len) first = p->tot_len;
-    pbuf_copy_partial(p, c->ring + tail, (u16_t)first, 0);
-    pbuf_copy_partial(p, c->ring, (u16_t)(p->tot_len - first), (u16_t)first);
+    network_ring_put(c->ring, c->size, c->head, c->count, p);
     c->count += p->tot_len;
     pbuf_free(p);
     return ERR_OK;
@@ -819,10 +803,7 @@ static err_t accepted(void *argument, struct tcp_pcb *pcb, err_t error) {
     struct client *c = 0;
     for (unsigned i = 0; i < CLIENTS && !c; ++i)
         if (state.clients[i].phase == FREE) c = &state.clients[i];
-    const struct netif *interface = netif_default;
-    if (!remote_desktop_password()[0] || !c || !interface || state.now < state.refused_until ||
-        !ip4_addr_net_eq(ip_2_ip4(&pcb->remote_ip), netif_ip4_addr(interface),
-                         netif_ip4_netmask(interface)))
+    if (!remote_desktop_password()[0] || !c || remote_desktop_refusing() || !network_admit(pcb))
         return ERR_MEM;
     c->pcb = pcb;
     c->phase = VERSION;
@@ -834,28 +815,8 @@ static err_t accepted(void *argument, struct tcp_pcb *pcb, err_t error) {
     tcp_arg(pcb, c);
     tcp_recv(pcb, received);
     tcp_err(pcb, lost);
-    tcp_nagle_disable(pcb);
-    /* A viewer that vanished gives its place and its shadow back. */
-    ip_set_option(pcb, SOF_KEEPALIVE);
-    pcb->keep_idle = KEEPALIVE_IDLE_MS;
-    pcb->keep_intvl = KEEPALIVE_INTERVAL_MS;
-    pcb->keep_cnt = KEEPALIVE_COUNT;
     reply(c, "RFB 003.008\n", 12);
     return ERR_OK;
-}
-
-static void listen(void) {
-    struct tcp_pcb *pcb = tcp_new_ip_type(IPADDR_TYPE_V4);
-    if (!pcb) return; /* tried again at the next poll */
-    /* Turned off and on again: the last viewer's closed connection still
-     * holds the port for two minutes. Connections inherit the option. */
-    ip_set_option(pcb, SOF_REUSEADDR);
-    if (tcp_bind(pcb, IP_ANY_TYPE, REMOTE_DESKTOP_PORT) != ERR_OK ||
-        !(state.listener = tcp_listen(pcb))) {
-        (void)tcp_close(pcb);
-        return;
-    }
-    tcp_accept(state.listener, accepted);
 }
 
 static bool generate_password(void) {
@@ -916,11 +877,7 @@ void remote_desktop_poll(uint64_t now, bool addressed) {
         if (state.password_state == PASSWORD_READY) page_host_redraw();
     }
     bool enabled = remote_desktop_password()[0] != 0;
-    if (enabled && !state.listener) listen();
-    if (!enabled && state.listener) {
-        (void)tcp_close(state.listener);
-        state.listener = 0;
-    }
+    network_listen(&state.listener, enabled, REMOTE_DESKTOP_PORT, accepted, 0);
     for (unsigned i = 0; i < CLIENTS; ++i) {
         struct client *c = &state.clients[i];
         if (c->phase == FREE) continue;
@@ -964,6 +921,17 @@ bool remote_desktop_status(char out[REMOTE_STATUS_MAX]) {
     if (!state.on || ip4_addr_isany_val(state.shown_peer)) return false;
     address_text(stpcpy(out, "REMOTE IN USE FROM "), &state.shown_peer);
     return true;
+}
+
+bool remote_desktop_refusing(void) { return loop_time_us() < state.refused_until; }
+
+bool remote_desktop_password_right(const char *given) {
+    const char *password = remote_desktop_password();
+    size_t length = strlen(password);
+    unsigned different = strlen(given) != length || !length;
+    for (size_t i = 0; i < length && given[i]; ++i) different |= (unsigned)(given[i] ^ password[i]);
+    if (different) refuse();
+    return !different;
 }
 
 bool remote_desktop_on(void) { return state.on; }

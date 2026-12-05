@@ -89,8 +89,10 @@ Open work; the other documents describe what exists.
     loader and VESA screen for BIOS PCs (its BIOS start, for v86, sets only
     emulators' Bochs display), and mappings for RAM above 2 GiB.
 13. **Remote desktop.** The [VNC server](architecture.md#remote-desktop)
-    has run only in QEMU, against a test client: try it on the devices over
-    Wi-Fi and with the usual viewers (TigerVNC, Remmina). Then a viewer in a
+    and its [FTP server](architecture.md#file-transfer) have run only in
+    QEMU, against test clients (and curl): try them on the devices over
+    Wi-Fi and with the usual viewers (TigerVNC, Remmina) and FTP clients
+    (FileZilla, the file managers'). Then a viewer in a
     web browser (noVNC needs WebSocket framing, and a page the device
     serves, as an HTTPS page may not open a plain connection); an encrypted
     session; sound; a compressed encoding for photos and video; waking the

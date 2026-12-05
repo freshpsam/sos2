@@ -15,6 +15,9 @@ bool network_startup_pending(void);
 bool network_service_pending(void);
 void network_service_work(void *);
 void network_close_process(unsigned pid);
+/* The pages the kernel's network servers hold (the remote desktop's and the
+ * file server's), no process's (kernel/protection/process.c's leak check). */
+unsigned network_held_pages(void);
 int32_t network_call(unsigned pid, struct vm_space *, unsigned call, user_ptr a, user_ptr b,
                      user_ptr c);
 #endif

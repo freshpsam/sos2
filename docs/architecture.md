@@ -122,9 +122,9 @@ editor, `/bin/sos2-filer`.
 All web pages share the profile `/profiles/browser`. The updater has
 `/profiles/updater`, and each app `/profiles/apps/<id>`, deleted with the app.
 The kernel separates profiles and WebKit separates origins. Nothing is
-encrypted at rest. Filer alone sees the whole file system: both
-volumes from their roots as `/data` and `/tmp`, with every profile and the
-kernel's settings, and all the boot files.
+encrypted at rest. Filer and the [file server](#file-transfer) alone see the
+whole file system: both volumes from their roots as `/data` and `/tmp`, with
+every profile and the kernel's settings, and all the boot files.
 
 | Mode | Data volume |
 | --- | --- |
@@ -175,8 +175,9 @@ updates but install none.
 - lwIP provides IPv4, DHCP, DNS and TCP over virtio Ethernet (QEMU), a PC's
   Ethernet ([x64](x64.md)) or the devices' own Wi-Fi drivers. TCP reports
   segments past a gap with SACK, so a lost Wi-Fi frame costs one resend.
-  Pages only connect; the one port that listens is the
-  [remote desktop](#remote-desktop)'s, while it is on.
+  Pages only connect; the ports that listen are the
+  [remote desktop](#remote-desktop)'s and its [file server](#file-transfer)'s,
+  while it is on.
 - The devices share one Wi-Fi station (`kernel/wifi`), which builds and
   parses 802.11 and runs WPA2/WPA3. The Nexus 5's FullMAC firmware joins by
   itself and reports through the station's FullMAC calls
@@ -327,9 +328,9 @@ RFB 3.8 on TCP port 5900). Connect a viewer on the same network using the
 address and the password on the Wi-Fi screen: the password is the label of
 the button left of **SCAN NETWORKS**. The Wi-Fi screen also shows the
 address on Ethernet. The button shows **VNC WAIT** while the password is
-being prepared. Tap it to turn the server off for this boot. Tap **REMOTE**
-to turn it back on. A status line on the desktop's top bar names the
-connected viewer.
+being prepared. Tap it to turn the server off for this boot, with its
+[file transfer](#file-transfer). Tap **REMOTE** to turn both back on. A
+status line on the desktop's top bar names the connected viewer.
 
 - The viewer's mouse button is a finger and its wheel scrolls. Its keys are
   a keyboard's: it sends characters, which become the US layout's keys that
@@ -342,9 +343,10 @@ connected viewer.
   its password until shutdown.
 - One viewer at a time: a new one that knows the password takes the place
   of the last. Only addresses on the device's own subnet connect, and after
-  a wrong password nothing connects for 2 s.
+  a wrong password, a viewer's or an FTP client's, none is checked for 2 s.
 - VNC's password check is DES and nothing after it is encrypted, the
-  password aside: for a network whose computers are trusted.
+  password aside, nor is anything of FTP's (AUTH TLS is refused): for a
+  network whose computers are trusted.
 - The kernel keeps a copy of what the viewer has, 1.6 MiB while one is
   connected (and 128 KiB for what the viewer sends), and sends the 16-pixel
   tiles that differ from it, where the display's damage says to look. A
@@ -352,20 +354,48 @@ connected viewer.
   go as Hextile or raw, in the viewer's pixel format: the desktop at rest
   takes 13 KB, a wheel step down an article about 20 KB. Each loop turn
   compares or sends at most 64 tiles.
-- No sound, clipboard or files cross. While the screen is off the viewer's
-  input goes nowhere, and the phones and the tablet drop the viewer, as
-  their Wi-Fi leaves the network in standby. In v86 no viewer of your
-  network reaches it: its network card ends at a proxy that the browser tab
-  connects to.
+- No sound or clipboard crosses; files go by [FTP](#file-transfer). While
+  the screen is off the viewer's input goes nowhere, and the phones and the
+  tablet drop the viewer, as their Wi-Fi leaves the network in standby. In
+  v86 no viewer of your network reaches it: its network card ends at a
+  proxy that the browser tab connects to.
 - In QEMU, `RUN_ARGS='--remote-port 5900'` forwards port 5900 on localhost
-  to the guest for `make run`, `make x64-run` and `make x86-run`. For an
-  unattended session, `make run` and `make x86-run` also accept
-  `RUN_ARGS='--remote PASSWORD'`. This overrides the password for that boot
-  (`sos2.remote=PASSWORD`) and forwards port 5900 by default. The next
-  normal boot uses the device's own password.
+  to the guest for `make run`, `make x64-run` and `make x86-run`, and
+  `--files-port 2121` port 2121 to the file server's port 21, with its data
+  ports 40000-40003 at the same numbers. For an unattended session,
+  `make run` and `make x86-run` also accept `RUN_ARGS='--remote PASSWORD'`.
+  This overrides the password for that boot (`sos2.remote=PASSWORD`) and
+  forwards ports 5900 and 2121 by default. The next normal boot uses the
+  device's own password.
   With virgl, a viewer needs CPU frames. Pages opened while a viewer is
   connected present them. A page already open gives up its GPU until it is
   opened again.
+
+### File transfer
+
+The kernel's FTP server (`kernel/net/file_server.c`, RFC 959 on TCP port
+21, with RFC 2428's EPSV and EPRT and RFC 3659's SIZE, REST, MLSD and MLST)
+is on while the remote desktop is and takes its password, with any user
+name: `ftp://ADDRESS/` in a client such as FileZilla, or
+`curl -u sos2:PASSWORD ftp://ADDRESS/data/`.
+
+- It sees what Filer sees: `/data` and `/tmp` from their roots, writable,
+  and the system's files (`/bin`, `/apps`, `/fonts`, `/certs` and the boot
+  files), read-only. Listings show which: `drwxr-xr-x` against
+  `dr-xr-xr-x`.
+- Up to four clients at a time, each with one transfer. Transfers are
+  binary (TYPE A is taken and sends the bytes unchanged). Passive mode
+  listens on port 40000 plus the session's number (40000-40003), below the
+  ports lwIP gives the connections the device opens; active mode connects
+  only to the client's own address. Uploads and downloads resume from REST,
+  APPE appends, and ABOR stops a transfer.
+- The file work runs a step at a time (32 KiB) on the kernel's I/O worker,
+  between pages' file calls and the Wi-Fi settings, so a transfer never
+  holds a page's own file calls up for long. A logged-in client holds
+  128 KiB, a TCP window, for its transfers.
+- A client is dropped after 60 s without logging in, after 10 minutes
+  idle, and as a viewer is: when the network or the remote desktop goes
+  off, in standby on the phones and the tablet. In v86 none reaches it.
 
 ## Video
 

@@ -12,7 +12,6 @@
 #include "fs.h"
 #include "entropy.h"
 #include "network.h"
-#include "remote_desktop.h"
 #include "audio.h"
 #include "machine.h"
 #include "smp.h"
@@ -994,7 +993,7 @@ static void service_work(void *argument) {
     }
     if (p->parked) return;
     remove_process(p);
-    unsigned held = gpu_client_quarantined_pages() + remote_desktop_held_pages();
+    unsigned held = gpu_client_quarantined_pages() + network_held_pages();
 #ifdef SOS2_BOARD_GTA7LITE
     held += system_update_boot_held_pages(); /* a fastboot download, no process's */
 #endif

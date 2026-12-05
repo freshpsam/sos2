@@ -23,6 +23,8 @@ page on SOS2's own kernel, with no Linux.
 - VNC starts automatically. To connect from the same network, use the
   address and the password on the **WI-FI** screen. An installed device
   keeps its password across restarts. Tap the password to turn VNC off. [Remote desktop](docs/architecture.md#remote-desktop).
+- Files move to and from the device by FTP while VNC is on: any user name,
+  the VNC password. [File transfer](docs/architecture.md#file-transfer).
 - Screens are landscape and 480 pixels tall. Hold the phones and the tablet
   sideways, top to the left.
 - Each page or app is an isolated process. Its top bar has **Close**,

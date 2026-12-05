@@ -5,10 +5,11 @@
 /* A process's /data and /tmp are its profile's directories on the data and
  * temporary volumes: /profiles/browser for every web page, /profiles/updater
  * for the system's updater, /profiles/apps/<id> for an app. Filer, the
- * system's file explorer (programs/filer), has no profile but the whole file
- * system: its /data and /tmp are the two volumes from their roots, with
- * /settings and every profile, and it also sees the boot files that are the
- * kernel's alone, /system and /firmware. Handles remain bounded per process. */
+ * system's file explorer (programs/filer), and the file server
+ * (include/file_server.h) have no profile but the whole file system: /data
+ * and /tmp are the two volumes from their roots, with /settings and every
+ * profile, and they also see the boot files that are the kernel's alone,
+ * /system and /firmware. Handles remain bounded per process. */
 struct fs_handle {
     uint32_t kind, flags, offset;
     void *object;
@@ -19,7 +20,7 @@ struct fs_pool; /* Per-process open-file tables, allocated by fs_space_init. */
 
 struct fs_space {
     char profile[FS_PROFILE_MAX];
-    bool whole; /* Filer: no profile, everything */
+    bool whole; /* Filer's and the file server's: no profile, everything */
     struct fs_pool *pool;
     struct fs_handle handles[USER_FILE_HANDLES];
 };
@@ -52,6 +53,13 @@ void fs_space_close(struct fs_space *space);
 bool fs_profile_remove(const char *profile);
 /* Answered directly on the syscall path; no littlefs access. */
 int32_t fs_seek(struct fs_space *files, uint32_t handle, uint32_t offset);
+/* A file system call. vm: the process's memory; NULL for the kernel's own
+ * calls (the file server, include/file_server.h), whose pointers are kernel
+ * addresses. */
 int32_t fs_call(struct fs_space *files, struct vm_space *vm, uint32_t number, user_ptr a,
                 user_ptr b, user_ptr c, user_ptr d);
+/* The pages the space's open files hold (each littlefs file's cache). */
+unsigned fs_space_held_pages(const struct fs_space *space);
+/* A path on a volume (/data or /tmp, or below one): one that may change. */
+bool fs_volume_path(const char *path);
 #endif

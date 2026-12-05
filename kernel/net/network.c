@@ -1,5 +1,7 @@
 #include "network.h"
+#include "network_server.h"
 #include "network_time.h"
+#include "file_server.h"
 #include "remote_desktop.h"
 #include "page_host.h"
 #include "wifi_setup.h"
@@ -132,16 +134,15 @@ bool network_random_words(uint32_t *out, unsigned count) {
     return true;
 }
 
-/* A new connection's initial sequence number. One the device opens draws a
- * word. The remote desktop's port answers whoever asks, as fast as they ask,
- * and an empty pool stops the network: its connections' numbers take nothing
- * from the pool (RFC 6528: a clock that steps every 4 us plus a hash of the
- * two ends under a key drawn when the stack starts). */
+/* A new connection's initial sequence number (RFC 6528): a clock that steps
+ * every 4 us plus a hash of the two ends under a key drawn when the stack
+ * starts. It takes nothing from the pool of random words: the ports that
+ * listen answer whoever asks, as fast as they ask, and an empty pool stops
+ * the network. */
 static uint32_t isn_key[ISN_KEY_WORDS];
 
 uint32_t network_tcp_isn(uint32_t local, uint16_t local_port, uint32_t remote,
                          uint16_t remote_port) {
-    if (local_port != REMOTE_DESKTOP_PORT) return network_random();
     uint32_t ends[3] = {local, remote, (uint32_t)local_port << 16 | remote_port}, word;
     uint8_t digest[32];
     struct sha256 hash;
@@ -185,11 +186,7 @@ static int error_code(err_t error) {
 }
 
 static void detach(struct connection *c) {
-    if (c->pcb) {
-        tcp_arg(c->pcb, 0);
-        tcp_recv(c->pcb, 0);
-        tcp_err(c->pcb, 0);
-    }
+    if (c->pcb) network_detach(c->pcb);
 }
 
 static void fail_connection(struct connection *c, int error) {
@@ -221,15 +218,82 @@ static err_t receive_data(void *argument, struct tcp_pcb *pcb, struct pbuf *p, e
         return ERR_OK;
     }
     if (p->tot_len > RECEIVE_BYTES - c->count) return ERR_MEM;
-    unsigned tail = (c->head + c->count) % RECEIVE_BYTES, first = RECEIVE_BYTES - tail;
-    if (first > p->tot_len) first = p->tot_len;
-    pbuf_copy_partial(p, c->received + tail, (u16_t)first, 0);
-    pbuf_copy_partial(p, c->received, (u16_t)(p->tot_len - first), (u16_t)first);
+    network_ring_put(c->received, RECEIVE_BYTES, c->head, c->count, p);
     c->count += p->tot_len;
     pbuf_free(p);
     /* Advertise receive credit only after the owning process consumes bytes. */
     return ERR_OK;
 }
+
+/* The kernel's own servers' TCP (network_server.h). */
+
+enum { KEEPALIVE_IDLE_MS = 30000, KEEPALIVE_INTERVAL_MS = 5000, KEEPALIVE_COUNT = 3 };
+
+void network_listen(struct tcp_pcb **listener, bool on, u16_t port, tcp_accept_fn accept,
+                    void *argument) {
+    if (!on) {
+        if (*listener) (void)tcp_close(*listener);
+        *listener = 0;
+        return;
+    }
+    if (*listener) return;
+    struct tcp_pcb *pcb = tcp_new_ip_type(IPADDR_TYPE_V4);
+    if (!pcb) return;
+    ip_set_option(pcb, SOF_REUSEADDR);
+    if (tcp_bind(pcb, IP_ANY_TYPE, port) != ERR_OK || !(*listener = tcp_listen(pcb))) {
+        (void)tcp_close(pcb);
+        return;
+    }
+    tcp_arg(*listener, argument);
+    tcp_accept(*listener, accept);
+}
+
+bool network_admit(struct tcp_pcb *pcb) {
+    const struct netif *interface = netif_default;
+    if (!interface || !ip4_addr_net_eq(ip_2_ip4(&pcb->remote_ip), netif_ip4_addr(interface),
+                                       netif_ip4_netmask(interface)))
+        return false;
+    tcp_nagle_disable(pcb);
+    ip_set_option(pcb, SOF_KEEPALIVE);
+    pcb->keep_idle = KEEPALIVE_IDLE_MS;
+    pcb->keep_intvl = KEEPALIVE_INTERVAL_MS;
+    pcb->keep_cnt = KEEPALIVE_COUNT;
+    return true;
+}
+
+void network_detach(struct tcp_pcb *pcb) {
+    tcp_arg(pcb, 0);
+    tcp_recv(pcb, 0);
+    tcp_err(pcb, 0);
+}
+
+void network_close(struct tcp_pcb *pcb) {
+    network_detach(pcb);
+    if (tcp_close(pcb) != ERR_OK) tcp_abort(pcb);
+}
+
+void network_ring_put(uint8_t *ring, unsigned size, unsigned head, unsigned count,
+                      const struct pbuf *p) {
+    unsigned tail = (head + count) % size, first = size - tail;
+    if (first > p->tot_len) first = p->tot_len;
+    pbuf_copy_partial(p, ring + tail, (u16_t)first, 0);
+    pbuf_copy_partial(p, ring, (u16_t)(p->tot_len - first), (u16_t)first);
+}
+
+_Static_assert(TCP_SND_BUF <= 0xffff, "a send buffer's worth is one tcp_write");
+
+int network_send(struct tcp_pcb *pcb, const void *bytes, unsigned length) {
+    unsigned room = tcp_sndbuf(pcb);
+    if (length > room) length = room;
+    if (!length) return 0;
+    err_t error = tcp_write(pcb, bytes, (u16_t)length, TCP_WRITE_FLAG_COPY);
+    if (error == ERR_MEM) return 0;
+    if (error != ERR_OK) return -1;
+    (void)tcp_output(pcb);
+    return (int)length;
+}
+
+unsigned network_held_pages(void) { return remote_desktop_held_pages() + file_server_held_pages(); }
 
 static err_t connected(void *argument, struct tcp_pcb *pcb, err_t error) {
     struct connection *c = argument;
@@ -338,6 +402,7 @@ void network_init(const struct platform_devices *devices) {
     ip_addr_set_zero(&test_host);
     test_host_init(devices ? devices->bootargs : "");
     remote_desktop_boot(devices ? devices->bootargs : "");
+    file_server_init();
 #ifdef SOS2_BOARD_REDMI2
     (void)devices;
     redmi2_wifi_init(&device);
@@ -425,6 +490,7 @@ void network_poll(void) {
     sys_check_timeouts();
     network_time_poll(addressed() && !random_failed, poll_us);
     remote_desktop_poll(poll_us, addressed() && !random_failed);
+    file_server_poll(addressed() && !random_failed);
     for (unsigned i = 0; i < SOCKET_COUNT; ++i) {
         struct connection *c = &connections[i];
         if (!c->handle) continue;
@@ -615,10 +681,18 @@ int32_t network_call(unsigned pid, struct vm_space *space, unsigned call, user_p
 }
 
 bool network_service_pending(void) {
-    return wifi_setup_pending() || remote_desktop_settings_pending();
+    return wifi_setup_pending() || remote_desktop_settings_pending() || file_server_pending();
 }
 
+/* A file transfer's steps take turns with Wi-Fi's work. */
 void network_service_work(void *argument) {
+    static bool files_turn;
     if (remote_desktop_settings_pending()) remote_desktop_settings_service();
-    else wifi_setup_service(argument);
+    else if (file_server_pending() && (files_turn || !wifi_setup_pending())) {
+        files_turn = false;
+        file_server_service();
+    } else {
+        files_turn = true;
+        wifi_setup_service(argument);
+    }
 }

@@ -40,8 +40,13 @@ const char *remote_desktop_password(void);
  * false without one. The address a viewer connects to is in the Wi-Fi
  * screen's status. */
 bool remote_desktop_status(char out[REMOTE_STATUS_MAX]);
+/* A password given in plain text (the file server's) is the password. A
+ * wrong one, as a viewer's, holds off the next: for 2 s no viewer connects
+ * and the file server checks no password (refusing). */
+bool remote_desktop_password_right(const char *given);
+bool remote_desktop_refusing(void);
 /* The pages a viewer holds (its copy of the screen and what it has sent),
- * no process's (kernel/protection/process.c's leak check). */
+ * no process's (network_held_pages). */
 unsigned remote_desktop_held_pages(void);
 
 /* A region of source that changed, if source is the desktop: from the
