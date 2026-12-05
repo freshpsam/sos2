@@ -1,0 +1,21 @@
+{
+  "release": "2026-12-05 07:57 0b2a190",
+  "board": "x64",
+  "wifi_firmware": false,
+  "wifi_profile": false,
+  "files": {
+    "sos2-x64.img.xz": {
+      "bytes": 32526564,
+      "sha256": "39214eecd5fa7e797a60c46c4e5d44047e5392ad822095f7f0a048eca82cc7d8"
+    },
+    "sos2-x64.update": {
+      "bytes": 33775616,
+      "sha256": "810152f641c3aaf1bba671342a93d35a2622c732652da2539888cb731f10f5ba"
+    }
+  },
+  "first_install": "a first install writes sos2-x64.img, uncompressed, to a USB stick of at least 322 MiB (everything on it is lost) and starts the PC from it, a 64-bit UEFI one with Secure Boot off; it is tried on QEMU's emulated PC (make x64-run), not yet on real PCs (docs/x64.md):",
+  "flash": [
+    "xz -dk sos2-x64.img.xz",
+    "(then write sos2-x64.img to the stick with a disk imaging tool)"
+  ]
+}

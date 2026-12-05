@@ -1,0 +1,21 @@
+{
+  "release": "2026-12-05 07:59 0b2a190",
+  "board": "lge-hammerhead",
+  "boot_cmdline": "sos2.storage=installed",
+  "wifi_firmware": true,
+  "wifi_profile": false,
+  "files": {
+    "flash-boot.img": {
+      "bytes": 22917120,
+      "sha256": "32d2cef4c796a33c88476983fa99722edaa2752fedf4880e18f3a660a844d6b0"
+    },
+    "sos2-nexus5.update": {
+      "bytes": 22921216,
+      "sha256": "f664dddfe5cedd7f3c92661c04ab43771d6548f67beb63a45f4c8cf72be6076e"
+    }
+  },
+  "flash": [
+    "fastboot flash boot flash-boot.img",
+    "fastboot reboot"
+  ]
+}

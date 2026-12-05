@@ -1,0 +1,20 @@
+{
+  "release": "2026-12-05 07:59 0b2a190",
+  "board": "gta7litewifi",
+  "wifi_firmware": true,
+  "wifi_profile": false,
+  "files": {
+    "flash-boot.img": {
+      "bytes": 26892304,
+      "sha256": "34da44305a904f2d0c20cf45f821c543dcb8d9eb4dd27b96b436ea89a8f82905"
+    },
+    "sos2-gta7lite.update": {
+      "bytes": 26898432,
+      "sha256": "72c4dd47089f5cc343edfb5be05f931be34672b7b526a706e771f7bee334500a"
+    }
+  },
+  "flash": [
+    "fastboot flash boot flash-boot.img",
+    "fastboot reboot"
+  ]
+}
