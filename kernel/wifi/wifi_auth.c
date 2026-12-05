@@ -61,6 +61,10 @@ struct wifi_auth {
         unsigned char data[AUTH_FRAME];
     } tx[TX_QUEUE];
     struct saved_key installed[7];
+    /* An EAPOL frame from before the association was known: handled once it
+     * is (wifi_auth_associated). */
+    unsigned char early[AUTH_FRAME];
+    unsigned early_length;
     bool failed, authorized, associated, completion;
 };
 
@@ -472,14 +476,26 @@ bool wifi_auth_associated(struct wifi_auth *a) {
     a->associated = true;
     a->state = WPA_ASSOCIATED;
     wpa_sm_notify_assoc(a->wpa, a->bssid);
+    if (a->early_length) {
+        wpa_sm_rx_eapol(a->wpa, a->bssid, a->early, a->early_length, FRAME_NOT_ENCRYPTED);
+        a->early_length = 0;
+    }
     return true;
 }
 
 void wifi_auth_eapol(struct wifi_auth *a, const unsigned char *p, unsigned n,
                      bool protected_frame) {
-    if (!a || !a->associated || a->failed || n < 4 || n > AUTH_FRAME ||
-        WPA_GET_BE16(p + 2) != n - 4)
+    if (!a || a->failed || n < 4 || n > AUTH_FRAME || WPA_GET_BE16(p + 2) != n - 4) return;
+    /* The access point's first message follows the association at once and
+     * can come while the station is still setting up: the latest one is kept
+     * for wifi_auth_associated, as wpa_supplicant keeps one (pending_eapol_rx). */
+    if (!a->associated) {
+        if (!protected_frame) {
+            memcpy(a->early, p, n);
+            a->early_length = n;
+        }
         return;
+    }
     wpa_sm_rx_eapol(a->wpa, a->bssid, p, n,
                     protected_frame ? FRAME_ENCRYPTED : FRAME_NOT_ENCRYPTED);
 }

@@ -22,7 +22,8 @@
  * as the beacon it describes; the station's authentication is answered at
  * once (open system); its association request becomes the firmware's
  * join, with the station's RSN element as the firmware's own, and the
- * station associated when the firmware reports the network joined; WPA2's
+ * station associated when the firmware reports the link up (its report of
+ * the join can come after the access point's first EAPOL frame); WPA2's
  * handshake is EAPOL in data frames, and its keys go to the firmware; data
  * moves as Ethernet, converted to and from 802.11 data frames; a link lost
  * or a deauthentication reported disconnects the station, and its probes of
@@ -197,6 +198,13 @@ static void deauthenticate(unsigned reason) {
  * comes again and is answered at once while the firmware holds the link. */
 static void answer_association(void) { (void)tell(ASSOCIATED, 0); }
 
+/* The join done: frames from the network reach the station from here on. */
+static void joined(void) {
+    link.joining = false;
+    link.associated = true;
+    answer_association();
+}
+
 static void event(const uint8_t *m, unsigned length) {
     static const uint8_t oui[3] = {0x00, 0x10, 0x18};
     if (length < 72 || be16(m + 12) != 0x886c || memcmp(m + 19, oui, 3) || be16(m + 22) != 1)
@@ -210,15 +218,19 @@ static void event(const uint8_t *m, unsigned length) {
                 if (data >= 12 + 128 && le16(m + 72 + 10) == 1) scanned(m + 72 + 12, data - 12);
             } else scan.running = false;
             break;
+        /* The link comes up before the join's result (2-94 ms before, in
+         * tests), and the access point's first EAPOL frame can come in
+         * between: the link up completes the join; the result fails a join
+         * that never came up, or completes one whose link up went unseen. */
         case E_SET_SSID:
             if (!link.joining) break;
-            link.joining = false;
-            if (status) break; /* the station asks again */
-            link.associated = true;
-            answer_association();
+            if (status) link.joining = false; /* the station asks again */
+            else joined();
             break;
         case E_LINK:
-            if (!(flags & 1) && link.associated) deauthenticate(0);
+            if (!(flags & 1)) {
+                if (link.associated) deauthenticate(0);
+            } else if (link.joining && !status && !memcmp(m + 48, link.bssid, 6)) joined();
             break;
         case E_DEAUTH:
         case E_DEAUTH_IND:

@@ -703,7 +703,9 @@ void wifi_station_receive_checked(struct wifi_station *s, const unsigned char *p
         enter(s, WIFI_LINKING, now);
         return;
     }
-    if ((s->state != WIFI_ONLINE && s->state != WIFI_HANDSHAKE) || (type != 0x08 && type != 0x88) ||
+    /* Data from the association on: EAPOL from before the handshake state
+     * waits in the authentication for the station's setup to finish. */
+    if (s->state < WIFI_LINKING || s->state > WIFI_ONLINE || (type != 0x08 && type != 0x88) ||
         (fc & 0x0300) != 0x0200)
         return;
     if ((memcmp(p + 4, s->profile.mac, 6) && !(p[4] & 1)) || !unicast(p + 16)) return;
