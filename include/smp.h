@@ -10,10 +10,14 @@ enum cpu_state { CPU_OFF, CPU_STARTING, CPU_IDLE, CPU_FAILED, CPU_ASLEEP };
 
 /* What a CPU runs: one thread's slice of user time, then whatever that
  * thread's trap asks of the kernel (kernel/protection/process.c). The
- * scheduler fills space, context, runtime and budget; the CPU's trap leaves
- * the registers in trap and the thread's other state in runtime, which the
- * CPU loads again before the thread goes on. On ARM the slices are cached
- * memory, as the records are not. */
+ * scheduler fills space, context, runtime and budget, which the CPU loads
+ * and arms its timer for. A trap leaves the registers in trap; the thread's
+ * other state stays in the CPU, and the timer runs on, while the same
+ * thread goes on, and the scheduler takes that state into runtime
+ * (user_runtime_save) when the thread leaves the CPU. The CPU tells the
+ * time of each trap and the time since the last one, or since the slice
+ * began: the thread's, its calls on this CPU included. On ARM the slices
+ * are cached memory, as the records are not. */
 struct cpu_slice {
     const struct vm_space *space;
     struct user_context context;
@@ -21,7 +25,7 @@ struct cpu_slice {
     struct cpu_trap trap;
     uint32_t budget;
     bool active; /* In user mode: a trap then is the thread's. */
-    uint64_t elapsed;
+    uint64_t now, elapsed;
 };
 
 /* kernel_sp is the assembly ABI at offset zero, and on arm64, x64 and x86

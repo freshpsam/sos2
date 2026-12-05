@@ -22,7 +22,8 @@ editor, `/bin/sos2-filer`.
   process (`process_slice_end` in `kernel/protection/process.c`): the first
   touch of a page, new mappings, locks and waits, sleeps, clocks and thread
   information. The thread then runs on, on the same CPU, to the end of its
-  5 ms. Calls for a device, the network, a file or the desktop wait for
+  5 ms: its timer keeps running through such a call, and its floating-point
+  registers stay in the CPU until the thread leaves it. Calls for a device, the network, a file or the desktop wait for
   CPU 0, which takes them between its loop's steps. With no other CPU, CPU 0
   runs the threads too, a slice per loop turn.
 - One lock holds the scheduler's state, one the page pool, and two each

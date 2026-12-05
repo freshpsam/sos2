@@ -660,18 +660,22 @@ static pte_t user_entry_at(const struct vm_space *s, user_ptr address, uint64_t 
     return (pte & 3) == DESCRIPTOR || lazy(pte) ? pte : 0;
 }
 
-bool vm_allows(const struct vm_space *s, user_ptr address, unsigned permissions) {
-    uint64_t span;
-    pte_t pte = user_entry_at(s, address, &span);
+/* Whether a user entry, mapped or lazy, grants the permissions. */
+static bool entry_allows(pte_t pte, unsigned permissions) {
     if (!pte) return false;
     unsigned granted = lazy(pte) ? lazy_permissions(pte) : entry_permissions(pte);
     return granted && (permissions & ~granted) == 0;
 }
 
+bool vm_allows(const struct vm_space *s, user_ptr address, unsigned permissions) {
+    uint64_t span;
+    return entry_allows(user_entry_at(s, address, &span), permissions);
+}
+
 void *vm_resolve(const struct vm_space *s, user_ptr address, unsigned permissions) {
-    if (!vm_allows(s, address, permissions)) return 0;
     uint64_t span;
     pte_t pte = user_entry_at(s, address, &span);
+    if (!entry_allows(pte, permissions)) return 0;
     if (lazy(pte)) {
         if (!vm_fault((struct vm_space *)s, address)) return 0;
         pte = user_entry_at(s, address, &span);
@@ -737,7 +741,13 @@ bool vm_copy_from_user(const struct vm_space *s, void *out, user_ptr address, si
 }
 
 bool vm_copy_to_user(const struct vm_space *s, user_ptr address, const void *data, size_t size) {
-    /* Never partially deliver an event. This address space cannot change here. */
+    /* Never partially deliver an event. This address space cannot change
+     * here. Within one page, as most are, one walk checks and finds it. */
+    if (size && (address & (PAGE_SIZE - 1)) + size <= PAGE_SIZE) {
+        void *destination = vm_resolve(s, address, VM_WRITE);
+        if (destination) memcpy(destination, data, size);
+        return destination != 0;
+    }
     if (!vm_accessible(s, address, size, VM_WRITE)) return false;
     const unsigned char *source = data;
     while (size) {

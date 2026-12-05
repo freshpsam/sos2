@@ -59,7 +59,9 @@ static uint64_t last_epoch[CPU_MAX];
 
 /* As arch/arm32/smp.c's: the CPU's slice, then what the scheduler makes of
  * each trap, which entry.S saved in the slice: the same thread again, still
- * in its space, or another's slice. */
+ * in its space, with its runtime in the CPU and the slice's timer running,
+ * or another's slice. A timer that fires during a call stays pending and
+ * interrupts the thread's next instruction, or the next thread's first. */
 static void run(struct cpu_record *cpu, bool chain) {
     unsigned id = cpu->index;
     struct cpu_slice *slice = &cpu->slice;
@@ -74,18 +76,22 @@ static void run(struct cpu_record *cpu, bool chain) {
         last_space[id] = space;
         last_epoch[id] = epoch;
         struct user_context *context = &slice->context;
+        user_runtime_restore(&slice->runtime);
+        timer_arm_us(slice->budget);
+        uint64_t start = time_us();
         do {
-            user_runtime_restore(&slice->runtime);
             arch_user_stack_check(context);
-            timer_arm_us(slice->budget);
-            uint64_t start = time_us();
             slice->active = true;
             cpu_user_run(context);
             slice->active = false;
-            slice->elapsed = time_us() - start;
+            slice->now = time_us();
+            slice->elapsed = slice->now - start;
+            start = slice->now;
             next = process_slice_end(id, slice, chain);
             context = &slice->trap.context;
         } while (next == CPU_NEXT_SAME);
+        /* The timer's own trap stopped it. */
+        if (slice->trap.vector != 6) timer_stop(false);
     }
 }
 
@@ -105,8 +111,7 @@ void x86_trap_dispatch(struct cpu_trap *trap) {
         *decimal(stpcpy(text, "unexpected trap, vector "), vector) = 0;
         panic(text);
     }
-    timer_stop(vector == X86_TIMER_VECTOR);
-    user_runtime_save(&cpu->slice.runtime);
+    if (vector == X86_TIMER_VECTOR) timer_stop(true);
 }
 
 _Noreturn void x86_cpu_failed(struct cpu_record *cpu) {

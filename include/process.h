@@ -7,7 +7,8 @@ void user_runtime_init(void);
 void user_runtime_save(struct user_runtime *context);
 void user_runtime_restore(const struct user_runtime *context);
 void arm_user_run(struct user_context *context);
-/* Ends the slice the trap interrupted, saving its context for the kernel. */
+/* Takes the trap that interrupted the slice: its registers into the slice,
+ * and the timer's interrupt acknowledged. */
 void arm_trap_dispatch(struct cpu_trap *trap);
 bool process_init(struct platform_devices *devices, uintptr_t dtb);
 /* The scheduler's side of a CPU's loop (include/smp.h), on that CPU.
@@ -21,7 +22,7 @@ bool process_init(struct platform_devices *devices, uintptr_t dtb);
  * the same call. */
 enum cpu_next {
     CPU_NEXT_NONE,  /* Nothing to run */
-    CPU_NEXT_SAME,  /* slice->trap.context goes on, for slice->budget */
+    CPU_NEXT_SAME,  /* slice->trap.context goes on, to the slice's end */
     CPU_NEXT_THREAD /* Another thread's slice, as from process_slice_begin */
 };
 struct cpu_slice;

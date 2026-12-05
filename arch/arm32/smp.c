@@ -76,10 +76,13 @@ static const struct vm_space *last_space[CPU_MAX];
 static uint64_t last_epoch[CPU_MAX];
 
 /* Runs the CPU's slice, then what the scheduler makes of each trap: the
- * same thread again, still in its space, or another's slice. The scheduler
- * leaves the space (vm_leave) before it gives the thread up, so that a CPU
- * no longer counted as running a process never uses its root: only then may
- * CPU 0 unmap or reclaim its pages. */
+ * same thread again, still in its space, or another's slice. While the same
+ * thread goes on, the CPU keeps its runtime and the slice's timer keeps
+ * running: the kernel uses no register of the runtime and runs masked, so
+ * a timer that fires during a call interrupts the thread's next
+ * instruction. The scheduler leaves the space (vm_leave) before it gives
+ * the thread up, so that a CPU no longer counted as running a process never
+ * uses its root: only then may CPU 0 unmap or reclaim its pages. */
 static void run(struct cpu_record *cpu, bool chain) {
     unsigned id = cpu->index;
     struct cpu_slice *slice = CPU_SLICE(cpu);
@@ -97,17 +100,21 @@ static void run(struct cpu_record *cpu, bool chain) {
         last_space[id] = space;
         last_epoch[id] = epoch;
         struct user_context *context = &slice->context;
+        user_runtime_restore(&slice->runtime);
+        timer_arm_us(slice->budget);
+        uint64_t start = time_us();
         do {
-            user_runtime_restore(&slice->runtime);
-            timer_arm_us(slice->budget);
-            uint64_t start = time_us();
             slice->active = true;
             arm_user_run(context);
             slice->active = false;
-            slice->elapsed = time_us() - start;
+            slice->now = time_us();
+            slice->elapsed = slice->now - start;
+            start = slice->now;
             next = process_slice_end(id, slice, chain);
             context = &slice->trap.context;
         } while (next == CPU_NEXT_SAME);
+        /* The timer's own trap stopped it. */
+        if (slice->trap.vector != 6) timer_stop(false);
     }
 }
 
@@ -159,8 +166,7 @@ void arm_trap_dispatch(struct cpu_trap *trap) {
         panic(kernel_trap_text(trap));
 #endif
     }
-    timer_stop(trap->vector == 6);
-    user_runtime_save(&slice->runtime);
+    if (trap->vector == 6) timer_stop(true);
     slice->trap = *trap;
 }
 #ifdef SOS2_CPU_SLEEP

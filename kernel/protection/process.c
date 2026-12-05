@@ -72,7 +72,8 @@ struct thread {
     uint64_t wait_epoch; /* vm_epoch() when wait_address was last found mapped */
     uint32_t suspended;
     uint32_t gpu_fence; /* T_GPU: the job it waits for (gpu_client.h) */
-    unsigned running_cpu;
+    unsigned running_cpu; /* The CPU that runs it, plus one */
+    unsigned last_cpu;    /* The CPU that last ran it */
     bool resume;
     bool fault; /* T_CALL: no call, a trap that ends the process */
     uint64_t deadline, cpu_us, slice_deadline;
@@ -153,6 +154,9 @@ static struct {
 } __attribute__((aligned(64))) running[CPU_MAX];
 
 static uint64_t user_us;
+/* CPU 0's copy from its last turn at the scheduler, for the clocks'
+ * governors, which ask every turn of its loop. */
+static uint64_t user_us_seen;
 static struct process *io_owner;
 static bool frozen;
 static struct thread *io_thread;
@@ -190,6 +194,16 @@ static unsigned claim_idle(unsigned count) {
     return mask;
 }
 
+/* The same for one thread: the CPU that last ran it, if that one waits, for
+ * what its caches still hold of the thread; it may still be looking for
+ * work, too, before it sleeps. */
+static unsigned claim_for(const struct thread *t) {
+    unsigned bit = 1u << t->last_cpu;
+    if (!t->last_cpu || !(idle_cpus & bit)) return claim_idle(1);
+    idle_cpus &= ~bit;
+    return bit;
+}
+
 static void nudge(unsigned mask) {
     for (unsigned cpu = 1; mask >> cpu; ++cpu)
         if (mask & (1u << cpu)) cpu_nudge(cpu);
@@ -199,7 +213,7 @@ static void nudge(unsigned mask) {
 static void make_ready(struct thread *t) {
     spin_lock(&sched);
     t->state = T_READY;
-    unsigned mask = claim_idle(1);
+    unsigned mask = claim_for(t);
     spin_unlock(&sched);
     nudge(mask);
 }
@@ -343,14 +357,17 @@ static bool store_word(struct process *p, user_ptr address, uint32_t value) {
     return true;
 }
 
-/* With the lock held; the caller claims a CPU for each thread woken. */
-static unsigned wake_word(struct process *p, user_ptr address, unsigned count) {
+/* With the lock held: wakes up to count threads that wait for the word and
+ * claims a CPU for each, which the caller nudges (*idle). */
+static unsigned wake_word(struct process *p, user_ptr address, unsigned count, unsigned *idle) {
     unsigned woken = 0;
+    *idle = 0;
     for (unsigned i = 0; i < p->thread_end && woken < count; ++i) {
         struct thread *t = &p->threads[i];
         if (t->state == T_WAIT && t->wait_address == address) {
             t->state = T_READY;
             t->context.r[0] = 0;
+            *idle |= claim_for(t);
             ++woken;
         }
     }
@@ -441,8 +458,8 @@ static void exit_thread(struct process *p, struct thread *t, uint32_t result) {
     spin_lock(&sched);
     t->result = result;
     t->state = T_DONE;
-    unsigned mask =
-        t->completion ? claim_idle(wake_word(p, t->completion, USER_THREAD_LIMIT)) : 0;
+    unsigned mask = 0;
+    if (t->completion) wake_word(p, t->completion, USER_THREAD_LIMIT, &mask);
     bool last = true;
     for (unsigned i = 0; i < p->thread_end; ++i)
         if (p->threads[i].state != T_UNUSED && p->threads[i].state != T_DONE) last = false;
@@ -632,7 +649,7 @@ static void syscall(struct process *p) {
             } else if (!target->suspended) r[0] = (user_reg)USER_EINVAL;
             else if (r[SYSCALL_NUMBER] == SYS_THREAD_RESUME) {
                 spin_lock(&sched);
-                unsigned mask = --target->suspended ? 0 : claim_idle(1);
+                unsigned mask = --target->suspended ? 0 : claim_for(target);
                 spin_unlock(&sched);
                 nudge(mask);
                 r[0] = 0;
@@ -1175,20 +1192,23 @@ static void expire(struct thread *t, uint64_t now) {
  * A sleep or a timed wait that has ended makes its thread ready here too,
  * between CPU 0's turns (wake_expired). With the lock held. */
 static struct thread *next_ready(struct process *p, uint64_t now) {
-    for (unsigned pass = 0; pass < 2; ++pass)
-        for (unsigned attempt = 0; attempt < p->thread_end; ++attempt) {
-            unsigned index = p->next_thread + attempt;
-            if (index >= p->thread_end) index -= p->thread_end;
-            struct thread *t = &p->threads[index];
-            if (t->running_cpu) continue;
-            if (pass) expire(t, now);
-            if (t->state == T_READY && !t->suspended &&
-                (pass || (t->resume && now < t->slice_deadline))) {
-                p->next_thread = index + 1 < p->thread_end ? index + 1 : 0;
-                return t;
-            }
+    unsigned found = p->thread_end;
+    for (unsigned attempt = 0; attempt < p->thread_end; ++attempt) {
+        unsigned index = p->next_thread + attempt;
+        if (index >= p->thread_end) index -= p->thread_end;
+        struct thread *t = &p->threads[index];
+        if (t->running_cpu) continue;
+        expire(t, now);
+        if (t->state != T_READY || t->suspended) continue;
+        if (found == p->thread_end) found = index;
+        if (t->resume && now < t->slice_deadline) {
+            found = index;
+            break;
         }
-    return 0;
+    }
+    if (found == p->thread_end) return 0;
+    p->next_thread = found + 1 < p->thread_end ? found + 1 : 0;
+    return &p->threads[found];
 }
 
 /* Takes a ready thread for the CPU, with the lock held: processes in turn.
@@ -1198,24 +1218,26 @@ static struct thread *next_ready(struct process *p, uint64_t now) {
 static bool pick(unsigned cpu, struct cpu_slice *slice) {
     if (frozen) return false;
     uint64_t now = time_us();
-    unsigned count = 0;
-    for (struct process *p = processes; p; p = p->next) ++count;
-    for (unsigned checked = 0; checked < count; ++checked) {
-        struct process *p = next_process ? next_process : processes;
-        next_process = p->next ? p->next : processes;
+    struct process *first = next_process ? next_process : processes, *following = first;
+    if (!first) return false;
+    do {
+        struct process *p = following;
+        following = p->next ? p->next : processes;
         if (p->state != RUNNABLE || p->quiescing) continue;
         struct thread *t = next_ready(p, now);
         if (!t) continue;
+        next_process = following;
         if (!t->resume || now >= t->slice_deadline) t->slice_deadline = now + SLICE_US;
         t->resume = false;
         t->running_cpu = cpu + 1;
+        t->last_cpu = cpu;
         p->running_mask |= 1u << cpu;
         running[cpu].process = p;
         running[cpu].thread = t;
         slice->space = &p->space;
         slice->budget = (uint32_t)(t->slice_deadline - now);
         return true;
-    }
+    } while (following != first);
     return false;
 }
 
@@ -1236,7 +1258,11 @@ bool process_slice_begin(unsigned cpu, struct cpu_slice *slice) {
     return found;
 }
 
-static void save(struct thread *t, const struct cpu_slice *slice) {
+/* The thread's registers leave the CPU: those of its trap, and the others
+ * (its runtime), which the CPU still held, since the kernel uses none of
+ * them. */
+static void save(struct thread *t, struct cpu_slice *slice) {
+    user_runtime_save(&slice->runtime);
     t->context = slice->trap.context;
     t->runtime = slice->runtime;
 }
@@ -1312,8 +1338,10 @@ static enum outcome local_call(unsigned cpu, struct process *p, struct thread *t
         case SYS_THREAD_TLS:
             if (r[0] && !vm_accessible(&p->space, r[0], 4, VM_READ)) r[0] = (user_reg)USER_EFAULT;
             else {
-                /* The CPU loads the slice's runtime before the thread goes on. */
+                /* The CPU holds the thread's runtime: out, changed, in. */
+                user_runtime_save(&slice->runtime);
                 slice->runtime.thread_pointer = t->runtime.thread_pointer = r[0];
+                user_runtime_restore(&slice->runtime);
                 r[0] = 0;
             }
             return GO_ON;
@@ -1344,12 +1372,20 @@ static enum outcome local_call(unsigned cpu, struct process *p, struct thread *t
                 return GO_ON;
             }
             if (number == SYS_WAKE_WORD) {
+                unsigned mask;
                 spin_lock(&sched);
-                unsigned woken = wake_word(p, address, expected);
-                unsigned mask = claim_idle(woken);
+                unsigned woken = wake_word(p, address, expected, &mask);
                 spin_unlock(&sched);
                 nudge(mask);
                 r[0] = woken;
+                return GO_ON;
+            }
+            /* A wait that would not block needs neither the lock nor the
+             * registers saved: any value the word has during the call is an
+             * answer. */
+            uint32_t value = __atomic_load_n(word, __ATOMIC_RELAXED);
+            if (value != expected || !timeout) {
+                r[0] = (user_reg)(value != expected ? USER_EAGAIN : USER_ETIMEDOUT);
                 return GO_ON;
             }
             /* The word is read under the lock that a waker, having changed
@@ -1358,10 +1394,9 @@ static enum outcome local_call(unsigned cpu, struct process *p, struct thread *t
              * the thread is on its CPU (needs_quiescence). */
             save(t, slice);
             spin_lock(&sched);
-            uint32_t value = __atomic_load_n(word, __ATOMIC_RELAXED);
-            if (value != expected || !timeout) {
+            if (__atomic_load_n(word, __ATOMIC_RELAXED) != expected) {
                 spin_unlock(&sched);
-                r[0] = (user_reg)(value != expected ? USER_EAGAIN : USER_ETIMEDOUT);
+                r[0] = (user_reg)USER_EAGAIN;
                 return GO_ON;
             }
             t->context.r[0] = 0;
@@ -1454,12 +1489,11 @@ enum cpu_next process_slice_end(unsigned cpu, struct cpu_slice *slice, bool chai
     if (outcome == GO_ON) {
         if (p->space.mapped_pages > p->peak_pages) p->peak_pages = p->space.mapped_pages;
         /* On within its slice, unless CPU 0 waits for the process's threads
-         * to stop (finish_quiescent) or has stopped it. */
-        uint64_t now = time_us();
-        if (now < t->slice_deadline && !p->quiescing && p->state == RUNNABLE && !frozen) {
-            slice->budget = (uint32_t)(t->slice_deadline - now);
+         * to stop (finish_quiescent) or has stopped it. The slice's timer
+         * runs on meanwhile: a slice that ended during the call ends at the
+         * thread's next instruction. */
+        if (slice->now < t->slice_deadline && !p->quiescing && p->state == RUNNABLE && !frozen)
             return CPU_NEXT_SAME;
-        }
     }
     if (outcome != BLOCKED) {
         save(t, slice);
@@ -1545,6 +1579,7 @@ static void kernel_calls(void) {
  * mapping change since (vm_epoch) can have removed it, so the table walk
  * that checks it happens only then. Returns the threads waiting for a CPU. */
 static unsigned wake_expired(struct process *p, uint64_t now, uint64_t epoch) {
+    unsigned waiting = 0;
     for (unsigned i = 0; i < p->thread_end; ++i) {
         struct thread *t = &p->threads[i];
         if (t->running_cpu) continue;
@@ -1553,19 +1588,17 @@ static unsigned wake_expired(struct process *p, uint64_t now, uint64_t epoch) {
             else if (now >= t->deadline) t->context.r[0] = (user_reg)USER_ETIMEDOUT;
             else continue;
             t->state = T_READY;
-            continue;
+        } else if (t->state == T_WAIT && t->wait_epoch != epoch &&
+                   !vm_allows(&p->space, t->wait_address, VM_READ)) {
+            t->context.r[0] = (user_reg)USER_EFAULT;
+            t->state = T_READY;
+        } else {
+            if (t->state == T_WAIT) t->wait_epoch = epoch;
+            expire(t, now);
         }
-        if (t->state == T_WAIT && t->wait_epoch != epoch) {
-            t->wait_epoch = epoch;
-            if (!vm_allows(&p->space, t->wait_address, VM_READ)) {
-                t->context.r[0] = (user_reg)USER_EFAULT;
-                t->state = T_READY;
-                continue;
-            }
-        }
-        expire(t, now);
+        if (t->state == T_READY && !t->suspended) ++waiting;
     }
-    return waiting_threads(p);
+    return p->quiescing ? 0 : waiting;
 }
 
 /* CPU 0's turn at the scheduler: the waits that ended, and a nudge for an
@@ -1579,26 +1612,19 @@ static void schedule(void) {
     if (smp_online() != 1 && !idle_cpus && now - last < 1000) return;
     last = now;
     uint64_t epoch = vm_epoch();
-    unsigned waiting = 0;
+    unsigned mask = 0;
     for (struct process *p = processes; p; p = p->next) {
         if (p->state != RUNNABLE) continue;
         spin_lock(&sched);
-        waiting += wake_expired(p, now, epoch);
+        unsigned waiting = wake_expired(p, now, epoch);
+        if (waiting && !frozen) mask |= claim_idle(waiting);
+        user_us_seen = user_us;
         spin_unlock(&sched);
     }
-    if (!waiting) return;
-    spin_lock(&sched);
-    unsigned mask = frozen ? 0 : claim_idle(waiting);
-    spin_unlock(&sched);
     nudge(mask);
 }
 
-uint64_t process_user_us(void) {
-    spin_lock(&sched);
-    uint64_t us = user_us;
-    spin_unlock(&sched);
-    return us;
-}
+uint64_t process_user_us(void) { return user_us_seen; }
 
 bool process_active(void) {
     for (struct process *p = processes; p; p = p->next)

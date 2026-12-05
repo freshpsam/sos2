@@ -768,26 +768,35 @@ bool vm_fault(struct vm_space *s, user_ptr address) {
     return present;
 }
 
-bool vm_allows(const struct vm_space *s, user_ptr address, unsigned permissions) {
-    uint32_t *table = user_table(s, address);
-    if (!table) {
-        /* Sections without a table hold the shared block alone, read-only. */
-        uint32_t section = user_section(s, address);
-        return section && !(permissions & VM_WRITE) &&
-               (!(permissions & VM_EXEC) || !(section & SECTION_XN));
-    }
-    uint32_t pte = table[(address >> 12) & 255];
+/* Whether a section without a table grants the permissions: such sections
+ * hold the shared block alone, read-only. */
+static bool section_allows(uint32_t section, unsigned permissions) {
+    return section && !(permissions & VM_WRITE) &&
+           (!(permissions & VM_EXEC) || !(section & SECTION_XN));
+}
+
+/* Whether a table's entry, mapped or lazy, grants the permissions. */
+static bool entry_allows(uint32_t pte, unsigned permissions) {
     if (!(pte & SMALL) && !lazy(pte)) return false;
     unsigned granted = lazy(pte) ? lazy_permissions(pte) : entry_permissions(pte);
     return granted && (permissions & ~granted) == 0;
 }
 
-void *vm_resolve(const struct vm_space *s, user_ptr address, unsigned permissions) {
-    if (!vm_allows(s, address, permissions)) return 0;
+bool vm_allows(const struct vm_space *s, user_ptr address, unsigned permissions) {
     uint32_t *table = user_table(s, address);
-    if (!table)
-        return (void *)(uintptr_t)((user_section(s, address) & 0xfff00000u) | (address & 0xfffffu));
+    return table ? entry_allows(table[(address >> 12) & 255], permissions)
+                 : section_allows(user_section(s, address), permissions);
+}
+
+void *vm_resolve(const struct vm_space *s, user_ptr address, unsigned permissions) {
+    uint32_t *table = user_table(s, address);
+    if (!table) {
+        uint32_t section = user_section(s, address);
+        if (!section_allows(section, permissions)) return 0;
+        return (void *)(uintptr_t)((section & 0xfff00000u) | (address & 0xfffffu));
+    }
     uint32_t *pte = &table[(address >> 12) & 255];
+    if (!entry_allows(*pte, permissions)) return 0;
     if (lazy(*pte) && !vm_fault((struct vm_space *)s, address)) return 0;
     uint32_t entry = *pte;
     if (!(entry & SMALL)) return 0;
@@ -863,7 +872,13 @@ bool vm_copy_from_user(const struct vm_space *s, void *out, user_ptr address, si
 }
 
 bool vm_copy_to_user(const struct vm_space *s, user_ptr address, const void *data, size_t size) {
-    /* Never partially deliver an event. This address space cannot change here. */
+    /* Never partially deliver an event. This address space cannot change
+     * here. Within one page, as most are, one walk checks and finds it. */
+    if (size && (address & (PAGE_SIZE - 1)) + size <= PAGE_SIZE) {
+        void *destination = vm_resolve(s, address, VM_WRITE);
+        if (destination) memcpy(destination, data, size);
+        return destination != 0;
+    }
     if (!vm_accessible(s, address, size, VM_WRITE)) return false;
     const unsigned char *source = data;
     while (size) {
