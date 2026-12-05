@@ -507,11 +507,11 @@ void Input::cancelPointer() {
 Input::Input(Page &page) : page(page), viewportHeight(WEB_HEIGHT) { }
 
 void Input::resizeViewport(int width, int height) {
-    if (unsigned(width) != sos2_surface_width() || height < 1 || height > int(WEB_HEIGHT) ||
+    RefPtr frame = page.localMainFrame();
+    if (width != frame->view()->width() || height < 1 || height > int(WEB_HEIGHT) ||
         height == viewportHeight)
         return;
     viewportHeight = height;
-    RefPtr frame = page.localMainFrame();
     frame->view()->resize(width, height);
     frame->document()->updateLayoutIgnorePendingStylesheets();
     if (auto *element = focusedElement(page); needsKeyboard(element))

@@ -170,7 +170,7 @@ static _Noreturn void fault(const struct x86_fault *f, uint32_t esp) {
     uint32_t address;
     __asm__ volatile("movl %%cr2, %0" : "=r"(address));
     if (cpu->index) {
-        cpu->trap = (struct cpu_trap){.context = {.sp = esp, .pc = f->eip, .flags = f->eflags},
+        cpu->slice.trap = (struct cpu_trap){.context = {.sp = esp, .pc = f->eip, .flags = f->eflags},
                                       .vector = 1,
                                       .status = f->vector << 16 | (f->error & 0xffff),
                                       .address = address,

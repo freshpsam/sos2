@@ -10,11 +10,29 @@ void arm_user_run(struct user_context *context);
 /* Ends the slice the trap interrupted, saving its context for the kernel. */
 void arm_trap_dispatch(struct cpu_trap *trap);
 bool process_init(struct platform_devices *devices, uintptr_t dtb);
-/* Collect worker completions and dispatch bounded slices between UI iterations.
- * On one CPU, executes one slice locally. Kernel services stay on the boot CPU. */
+/* The scheduler's side of a CPU's loop (include/smp.h), on that CPU.
+ * process_slice_begin gives it a ready thread's slice, or none: then a
+ * nudge will tell it when to ask again. process_slice_end takes the slice's
+ * trap: a first touch of lazy memory and the calls that concern the thread
+ * and its process alone (its memory, locks, clocks and sleeps) are handled
+ * there and then, under the scheduler's lock where they touch other
+ * threads; the rest wait for CPU 0, which owns the devices, the network,
+ * the files and the desktop. With chain, the CPU gets its next slice from
+ * the same call. */
+enum cpu_next {
+    CPU_NEXT_NONE,  /* Nothing to run */
+    CPU_NEXT_SAME,  /* slice->trap.context goes on, for slice->budget */
+    CPU_NEXT_THREAD /* Another thread's slice, as from process_slice_begin */
+};
+struct cpu_slice;
+bool process_slice_begin(unsigned cpu, struct cpu_slice *slice);
+enum cpu_next process_slice_end(unsigned cpu, struct cpu_slice *slice, bool chain);
+/* CPU 0's loop: the calls that threads left for it, the kernel's services,
+ * the threads whose waits ended, and a nudge for each CPU that could run
+ * one. On one CPU, executes one slice locally. */
 void process_step(void);
-/* Between the main loop's other work: system calls that workers brought are
- * handled and their threads sent back at once, not once a turn. */
+/* Between the main loop's other work: the calls that threads left for CPU 0
+ * are handled at once, not once a turn. */
 void process_turnaround(void);
 /* User time all processes have run, in microseconds, as of their last
  * completed slices: the tablet's CPU clocks follow it. */

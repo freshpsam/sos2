@@ -6,9 +6,12 @@
 // compositor (web_gpu_compositor.h) also draws with. WebCore's direct paint
 // does not know: it paints through the same GraphicsContextSkia, and images
 // and filters stay in CPU memory until Skia uploads them. The kernel
-// compositor takes frames from the surface itself (USER_GPU_PRESENT, through
-// the libdrm shim's dma-buf export); without that, painted rectangles are
-// read back into the pixel buffer, which is then presented as before.
+// compositor takes frames from the GPU (USER_GPU_PRESENT, through the libdrm
+// shim's dma-buf export): a second surface, the whole page surface, which
+// holds the page's own columns to the left (the side bar, web_bar.h) and
+// receives each frame's changed rectangles from the first. Without that,
+// painted rectangles are read back into the pixel buffer, which is then
+// presented as before.
 //
 // A virgl context the host disables (for a command it refuses) fails silently,
 // so readbacks also check a probe pixel drawn after the frame, at most every
@@ -21,6 +24,7 @@
 #include <span>
 
 class GrDirectContext;
+class SkCanvas;
 class SkSurface;
 
 namespace WebCore {
@@ -31,8 +35,10 @@ namespace SOS2 {
 
 class GPURaster {
 public:
-    // Null when the page has no GPU, or Mesa or Skia cannot start on it.
-    static std::unique_ptr<GPURaster> create(unsigned width, unsigned height);
+    // Null when the page has no GPU, or Mesa or Skia cannot start on it. The
+    // surface is the page's view; presented frames have `left` more columns
+    // before it.
+    static std::unique_ptr<GPURaster> create(unsigned width, unsigned height, unsigned left);
     ~GPURaster();
 
     SkSurface &surface() { return *m_surface; }
@@ -47,30 +53,36 @@ public:
     // Whether frames can go to the compositor without a readback.
     bool canPresent() const { return m_resource > 0; }
 
+    // The presented frame, for drawing its left columns; only when canPresent.
+    SkCanvas &frameCanvas();
+
     // Makes the page's Skia context current again: WebGL leaves its own
     // (GraphicsContextGLSOS2) current on this thread.
     void makeCurrent();
 
-    // Submits the frame's drawing and shows the surface's changed rectangles
-    // (at most USER_FRAME_RECTS; the first frame covers the whole surface).
-    // False when the GPU was lost.
-    bool present(std::span<const WebCore::IntRect>);
+    // Submits the frame's drawing and shows the surface's changed rectangle,
+    // if any, with the frame's left columns if they changed too; the first
+    // frame is the whole surface and those columns. False when the GPU was
+    // lost.
+    bool present(const WebCore::IntRect &changed, bool leftChanged);
 
 private:
     GPURaster() = default;
     bool probe();
     bool check(uint64_t now);
     void lose();
-    int exportSurface();
+    int exportFrame();
 
     void *m_display{nullptr};               // WebKit's shared EGL display
     WebCore::GLContext *m_context{nullptr}; // its Skia context, shared with the compositor
     sk_sp<GrDirectContext> m_skia;
     sk_sp<SkSurface> m_surface;
+    sk_sp<SkSurface> m_shown; // what the compositor takes, when presentable
     sk_sp<SkSurface> m_probe;
+    int m_left{0};
     uint32_t m_frame{0};
     uint64_t m_probedAt{0};
-    int m_resource{0}; // the surface's SYS_GPU resource, when presentable
+    int m_resource{0}; // the frame's SYS_GPU resource, when presentable
     bool m_lost{false};
 };
 

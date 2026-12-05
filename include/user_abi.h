@@ -117,7 +117,6 @@
 #define SYS_CPU_COUNT        64
 #define SYS_PRESENT_FRAME    65
 #define SYS_GPU              67
-#define SYS_BACK_KEY         68
 #define SYS_FILE_LOCK        69
 #define SYS_HAPTIC_TAP       70
 #define SYS_UPDATE           71

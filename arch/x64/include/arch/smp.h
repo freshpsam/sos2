@@ -14,7 +14,7 @@
 #define ARCH_CPU_SELF              16
 #define ARCH_CPU_INDEX             24
 /* struct cpu_record's trap, which entry.S fills (struct cpu_trap). */
-#define ARCH_CPU_TRAP 720
+#define ARCH_CPU_TRAP 736
 
 /* Interrupt vectors: the scheduler's timer, the wake an idle CPU halts for
  * (smp.c) and the local APIC's spurious one. The kernel takes no other. */

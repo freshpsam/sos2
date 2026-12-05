@@ -6,8 +6,8 @@ architecture at a time: ARM32 (QEMU, the [Redmi 2](redmi2.md), the
 [x64](x64.md) (QEMU's microvm, and PCs, so far only QEMU's) or 32-bit
 [x86](x86.md) (the v86 emulator). Apps are web pages, plus [native apps](#native-apps). The system's
 own programs are the engine, `/bin/sos2-browser`, one process per open page, the
-[updater](#updates), `/bin/sos2-updater`, and [Filer](filer.md),
-`/bin/sos2-filer`.
+[updater](#updates), `/bin/sos2-updater`, and Filer, the file explorer and text
+editor, `/bin/sos2-filer`.
 
 ## Processes and CPUs
 
@@ -16,10 +16,22 @@ own programs are the engine, `/bin/sos2-browser`, one process per open page, the
   kernel preempts user code every 5 ms. A fault ends only that process, and
   **Close** reclaims even a hung page.
 - Up to four CPUs run on ARM32, eight on the others. CPU 0 owns the desktop,
-  scheduler, system calls and drivers. Between its loop's steps it takes the
-  other CPUs' system calls and ended time slices and starts their next threads.
-  The others run page threads, several of one page at once. Only unmapping or
-  protecting memory and suspending a thread pause a page's other threads.
+  the drivers, the network and the files. Every other CPU runs page and app
+  threads by itself: it takes its next thread from the scheduler, runs it,
+  and handles what that thread asks that concerns only the thread and its
+  process (`process_slice_end` in `kernel/protection/process.c`): the first
+  touch of a page, new mappings, locks and waits, sleeps, clocks and thread
+  information. The thread then runs on, on the same CPU, to the end of its
+  5 ms. Calls for a device, the network, a file or the desktop wait for
+  CPU 0, which takes them between its loop's steps. With no other CPU, CPU 0
+  runs the threads too, a slice per loop turn.
+- One lock holds the scheduler's state, one the page pool, and two each
+  process's memory: its ranges and its table entries
+  (`include/spinlock.h`). The kernel runs with interrupts off and never
+  waits while it holds one.
+- Several threads of one page run at once. Only unmapping, protecting or
+  discarding memory and suspending a thread pause a page's other threads:
+  CPU 0 does these once none of them is on a CPU.
 - When the desktop, scheduler and service worker have no work, CPU 0 waits
   for up to 8 ms between input polls. Earlier thread deadlines and network
   polls shorten the wait. A frame that still has pixels to compose gets
@@ -28,8 +40,8 @@ own programs are the engine, `/bin/sos2-browser`, one process per open page, the
   a core that misses a bounded wait.
 - A page with under 64 MiB left, of its quota or of free RAM, has WebKit drop
   its caches, decoded images and compiled code and collect garbage
-  (`programs/browser/web_main.cpp`). Memory a page frees stays its own, and a
-  page whose allocation fails stops. So with under 64 MiB of RAM free, the
+  (`programs/browser/web_main.cpp`). A page that touches memory when none is
+  left stops. So with under 64 MiB of RAM free, the
   kernel parks the web page shown least recently, silent ones first, never
   the one on screen or an app (`kernel/protection/page_host.c`). Its process
   ends; its card stays on the desktop, darker, and reloads the page when opened.
@@ -48,19 +60,29 @@ own programs are the engine, `/bin/sos2-browser`, one process per open page, the
   write-back and inner shareable, as Linux sets them up (ARM32 through TEX
   remap, `include/arm_cache.h`), and the MMU walks cached translation tables.
   The kernel's other mutable data is uncached, since devices read some of it,
-  except the page allocator's, audio mixer's and network stack's, which only
+  except the scheduler's and the page allocator's, which every CPU uses
+  under their locks, and the audio mixer's and network stack's, which only
   CPU 0 uses. On x64 and x86 all RAM is write-back ([x64](x64.md#memory)).
 - The engine's code and constants load once and are shared by every page:
   mapped where the packager aligned them in the resources
   (`tools/package_redmi2.py`), else copied once into a shared block
   (`kernel/protection/elf_load.c`), with 2 MiB blocks on 64-bit systems and
-  1 MiB sections on ARM32. ARM32 also
-  maps whole aligned megabytes of big private mappings, such as the heaps, as
-  sections when it finds runs of free pages (`arch/arm32/mmu.c`).
-- Every mapping is backed by RAM when it is created. mimalloc and
-  JavaScriptCore's heap ask for aligned memory (`MAP_ALIGNED`). A mapping
-  over 1 MiB is filled or freed 32 pages per loop turn, so it does not hold up
-  CPU 0 (`kernel/protection/process.c`).
+  1 MiB sections on ARM32.
+- A private mapping takes no RAM until it is used. The CPU whose thread
+  first touches a page commits it, zeroed (`vm_fault`, `include/vm.h`), and
+  the kernel commits the pages a system call has it read or write. So
+  mapping never fails for want of RAM: a process that touches a page when
+  the pool or its quota is spent stops, as one that faults does. A page's
+  quota and its memory figures count committed pages.
+  `madvise(MADV_DONTNEED)` gives a page's RAM back.
+- On ARM32 the first touch of an untouched megabyte of a heap mapping
+  commits it whole, as a section, when a run of free pages is there and
+  64 MiB of RAM and of quota remain (`arch/arm32/mmu.c`); such a megabyte
+  keeps its RAM until it is unmapped. Mappings of 1 MiB or more start on a
+  megabyte if one is free.
+- mimalloc and JavaScriptCore's heap ask for aligned memory (`MAP_ALIGNED`).
+  An unmapping of 1 MiB or more frees 32 pages per loop turn, so it does not
+  hold up CPU 0 (`kernel/protection/process.c`).
 - On AArch64 the page pool is the 16 largest free stretches of RAM below 4 GiB
   in the device tree, and a compressed (SORZ) initrd, as on the tablet,
   expands at boot into the smallest that holds it (`arch/arm64/boot_cache.c`).
@@ -99,7 +121,7 @@ own programs are the engine, `/bin/sos2-browser`, one process per open page, the
 All web pages share the profile `/profiles/browser`. The updater has
 `/profiles/updater`, and each app `/profiles/apps/<id>`, deleted with the app.
 The kernel separates profiles and WebKit separates origins. Nothing is
-encrypted at rest. [Filer](filer.md) alone sees the whole file system: both
+encrypted at rest. Filer alone sees the whole file system: both
 volumes from their roots as `/data` and `/tmp`, with every profile and the
 kernel's settings, and all the boot files.
 
@@ -191,7 +213,7 @@ Each opens with what it changes.
   including some WebCore leaves off: lazy loading, the Navigation,
   Permissions, User Activation, Compression Streams, Beacon, Media
   Capabilities and Fullscreen APIs, and the cross-origin opener and embedder
-  policies. Fullscreen fills the page's view below the top bar. A form with
+  policies. Fullscreen fills the page's view between the bars. A form with
   invalid fields does not submit; the first takes the focus, with no message.
 - **Not available:** IPv6, WebSocket, file uploads, IndexedDB, service
   workers, Web Audio, WebAssembly, `crypto.subtle` and WebGPU. Video plays
@@ -240,7 +262,8 @@ Each opens with what it changes.
   (`kernel/display.c`), 853 at 16:9 and 804 on the tablet. A PC monitor
   squarer than 4:3 or wider than 2.4:1 shows bars. A 48-pixel header sits
   above the page surface, the screen's width by 432 (`SYS_SURFACE_WIDTH`).
-  The touch keyboard leaves a page 218 rows.
+  The surface is the program's own: a web page's side bar takes its left 48
+  columns, an app uses all of it. The touch keyboard leaves either 218 rows.
 - The phones' and the tablet's panels scan out portrait, so they are held
   sideways and show the desktop turned a quarter (`include/graphics.h`).
   CPU 0 scales a page's new frame into the screen 16,384 pixels per loop turn
@@ -248,15 +271,25 @@ Each opens with what it changes.
 
 | Screen | Top bar |
 | --- | --- |
-| Desktop | SOS2, **WI-FI**, **REMOTE**, the status lines, the UTC time and the battery |
-| Wi-Fi | SOS2, **Home**, **Back**, the time and the battery |
-| Page or app | **Close**, **Home**, **Back**, the title, the time and the battery |
+| Desktop | SOS2, **WI-FI**, the status lines, the UTC time and the battery |
+| Wi-Fi | SOS2, **Home**, the time and the battery |
+| Page or app | **Close**, **Home**, the title, the time and the battery |
+
+- A web page has a side bar on the left, as wide as the top bar is tall,
+  with two square buttons from the top: Back (an arrow) and Refresh (a
+  turning arrow). Back goes to the page's previous address and is dim when
+  there is none; Refresh loads the address shown again. The browser program
+  draws the bar into its surface and takes its taps
+  (`programs/browser/web_bar.h`); the kernel knows nothing of it, and of a
+  page's history only the address shown. The page lays out in the columns
+  to the bar's right, which it also sees as its screen. Apps have no side
+  bar, and the touch keyboard leaves both buttons in view.
 
 - Under its top bar the desktop has the address field with **OPEN**, the
   open pages as cards, the system programs' buttons, **FILER** and
   **UPDATER**, and along the bottom the dock, a band with the apps. A green
   bar under a button or a dock icon marks a program that is running.
-- The status lines, in small type beside the top bar's buttons, tell the
+- The status lines, in small type beside **WI-FI** on the top bar, tell the
   storage (persistent or a RAM session) and the remote desktop's viewer
   while one is connected, then in green what does not work and the answer
   to the last action. Three lines fit; of more, the last three show.
@@ -265,10 +298,12 @@ Each opens with what it changes.
   fields as tall, 6 pixels between the buttons or cards of a group and 12
   between groups.
 
-- Every device shows **Home** and **Back**, keys or not; Home and Back keys
-  (Alt+Home and Alt+Left in QEMU) do the same. Home shows the desktop. Back
-  goes back within a page's history, an app that takes it (`sos2_back_key`)
-  or the Wi-Fi screen, never to the desktop.
+- Every device shows **Home**, key or not; a Home key (Alt+Home in QEMU)
+  does the same: it shows the desktop. Nothing handles a Back key: Back is
+  a button where there is somewhere to go back to, in a web page's side
+  bar and on a Wi-Fi network's page: **CONNECT** or **FORGET**, then
+  **BACK**, to the list. Like **PREVIOUS** and **NEXT** on the list, the two
+  share the width between the margins, 12 pixels apart.
 - Dragging scrolls; a move of up to six pixels is a tap. On the phones,
   buttons and keys give a 15 ms buzz (`kernel/protection/haptics.c`).
 - Pages get touchstart, touchmove and touchend as from a phone's browser,
@@ -288,11 +323,12 @@ Each opens with what it changes.
 
 SOS2 starts its VNC server automatically at boot (`kernel/net/remote_desktop.c`,
 RFB 3.8 on TCP port 5900). Connect a viewer on the same network using the
-address on the Wi-Fi screen and the password on the desktop's top bar.
-The Wi-Fi screen also shows the address on Ethernet. The button shows
-**VNC WAIT** while the password is being prepared. Tap it to turn the server
-off for this boot. Tap **REMOTE** to turn it back on. A status line beside
-the button names the connected viewer.
+address and the password on the Wi-Fi screen: the password is the label of
+the button left of **SCAN NETWORKS**. The Wi-Fi screen also shows the
+address on Ethernet. The button shows **VNC WAIT** while the password is
+being prepared. Tap it to turn the server off for this boot. Tap **REMOTE**
+to turn it back on. A status line on the desktop's top bar names the
+connected viewer.
 
 - The viewer's mouse button is a finger and its wheel scrolls. Its keys are
   a keyboard's: it sends characters, which become the US layout's keys that
@@ -389,7 +425,7 @@ files, built by `tools/build_native_apps.py`.
 The **Calculator** gives multiplication and division precedence, shows
 `Error` on division by zero and takes keyboard input. [**Rabbit**](rabbit.md)
 provides an interactive prompt and runs scripts stored in its profile.
-Those scripts can be edited in [Filer](filer.md).
+Those scripts can be edited in Filer.
 
 ## Power and standby
 

@@ -20,7 +20,7 @@ class Input {
     bool touching = false, touchHeld = false, touchCancelled = false;
     unsigned clicks = 0;
     double lastClick = 0;
-    int viewportHeight; // the frame view's height: the surface's, or above the keyboard
+    int viewportHeight; // the frame view's height: the view's, or above the keyboard
     WebCore::IntPoint lastPoint, pointerPoint, pressPoint, dragPoint, touchPoint;
     void cancelPointer();
     void resizeViewport(int width, int height);
@@ -30,6 +30,7 @@ class Input {
 public:
     explicit Input(WebCore::Page &);
 
+    // An event in the view's coordinates (web_bar.h).
     void handle(const user_input_event &);
 };
 }

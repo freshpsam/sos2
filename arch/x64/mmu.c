@@ -58,13 +58,15 @@
 #define ENTRIES     512
 #define L3_SPAN     0x200000ull /* bytes one page table maps */
 #define GIB         0x40000000ull
-/* Entries without PRESENT, which the CPU ignores, mark ranges in progress
- * (include/vm.h), as arm64's invalid ones: RESERVED awaits its page,
- * FREEING holds the page its retired translation mapped, RETIRED held one
- * freed since. */
-#define RESERVED (1ull << 2)
-#define FREEING  (1ull << 3)
-#define RETIRED  (RESERVED | FREEING)
+/* Entries without PRESENT, which the CPU ignores (include/vm.h), as arm64's
+ * invalid ones: LAZY awaits its first touch, with the permissions its page
+ * will have from LAZY_SHIFT up; of a range being unmapped, FREEING holds the
+ * page its retired translation mapped and RETIRED held one freed since, or
+ * was lazy. */
+#define LAZY       (1ull << 2)
+#define FREEING    (1ull << 3)
+#define RETIRED    (LAZY | FREEING)
+#define LAZY_SHIFT 4
 #ifdef __i386__
 _Static_assert(USER_BASE == 2 * GIB && USER_END == 3 * GIB,
                "user window: the third page-directory-pointer entry");
@@ -204,6 +206,12 @@ void vm_cpu_free(void *buffer, unsigned count) {
 static void free_user_page(uintptr_t address) {
     if (!pages_free((void *)address, 1)) panic("user page ownership corrupt");
 }
+
+static bool lazy(pte_t entry) { return (entry & (PRESENT | RETIRED)) == LAZY; }
+
+static pte_t lazy_entry(unsigned permissions) { return LAZY | (pte_t)permissions << LAZY_SHIFT; }
+
+static unsigned lazy_permissions(pte_t entry) { return (unsigned)(entry >> LAZY_SHIFT) & 7; }
 
 /* Mapping epoch, as in arch/arm32/mmu.c: advanced (by the boot CPU, while that
  * space is quiescent) whenever a user mapping is removed, downgraded or made
@@ -598,7 +606,6 @@ void vm_destroy(struct vm_space *s) {
         vm_cpu_free(root, 1);
 #endif
         vm_cpu_free(s->root, 1);
-        if (s->promised) pages_unpromise(s->promised);
         epoch_advance();
         if (s->shared) {
             if (!shared_users) panic("shared page block reference count");
@@ -674,27 +681,87 @@ unsigned vm_map_shared(struct vm_space *s, user_ptr address, unsigned page, unsi
     return mapped;
 }
 
-void *vm_resolve(const struct vm_space *s, user_ptr address, unsigned permissions) {
+/* The permissions a present entry was given; without NX none is known to be
+ * executable, and none needs to be. */
+static unsigned entry_permissions(pte_t pte) {
+    if (!(pte & USER)) return 0;
+    return VM_READ | ((pte & WRITABLE) ? VM_WRITE : 0) | ((pte & NX) || !NX ? 0 : VM_EXEC);
+}
+
+bool vm_fault(struct vm_space *s, user_ptr address) {
     pte_t *table = user_table(s, address);
-    pte_t pte = table ? table[index_at(address, 3)] : user_block(s, address);
-    uintptr_t span = table ? PAGE_SIZE : L3_SPAN;
-    if (!(pte & PRESENT) || !(pte & USER) || ((permissions & VM_WRITE) && !(pte & WRITABLE)) ||
-        ((permissions & VM_EXEC) && (pte & NX)))
-        return 0;
+    if (!table) return user_block(s, address) != 0;
+    pte_t *pte = &table[index_at(address, 3)];
+    if (*pte & PRESENT) return true;
+    if (!lazy(*pte)) return false;
+    /* The page is zeroed outside the lock, which then holds only the
+     * entry's change; one that lost the race to another CPU goes back. */
+    void *page = pages_alloc(1, 1);
+    if (!page) return false;
+    spin_lock(&s->lock);
+    pte_t entry = *pte;
+    bool commit = lazy(entry) && s->mapped_pages < USER_PAGE_QUOTA;
+    if (commit) {
+        store(pte, user_entry((uintptr_t)page, lazy_permissions(entry)));
+        ++s->mapped_pages;
+    }
+    bool present = (*pte & PRESENT) != 0;
+    spin_unlock(&s->lock);
+    if (!commit) free_user_page((uintptr_t)page);
+    return present;
+}
+
+/* The entry of a user address and what it covers, for the checks below: a
+ * page's, or a 2 MiB page's. */
+static pte_t user_entry_at(const struct vm_space *s, user_ptr address, uintptr_t *span) {
+    pte_t *table = user_table(s, address);
+    *span = table ? PAGE_SIZE : L3_SPAN;
+    if (!table) return user_block(s, address);
+    pte_t pte = table[index_at(address, 3)];
+    return (pte & PRESENT) || lazy(pte) ? pte : 0;
+}
+
+bool vm_allows(const struct vm_space *s, user_ptr address, unsigned permissions) {
+    uintptr_t span;
+    pte_t pte = user_entry_at(s, address, &span);
+    if (!pte) return false;
+    if (lazy(pte)) {
+        unsigned granted = lazy_permissions(pte);
+        return granted && (permissions & ~granted) == 0;
+    }
+    /* Without NX every page a process reads is executable to it. */
+    return (pte & USER) && (!(permissions & VM_WRITE) || (pte & WRITABLE)) &&
+           (!(permissions & VM_EXEC) || !(pte & NX));
+}
+
+void *vm_resolve(const struct vm_space *s, user_ptr address, unsigned permissions) {
+    if (!vm_allows(s, address, permissions)) return 0;
+    uintptr_t span;
+    pte_t pte = user_entry_at(s, address, &span);
+    if (lazy(pte)) {
+        if (!vm_fault((struct vm_space *)s, address)) return 0;
+        pte = user_entry_at(s, address, &span);
+        if (!pte || lazy(pte)) return 0;
+    }
     return (void *)(((uintptr_t)(pte & ADDRESS) & ~(span - 1)) | (address & (span - 1)));
 }
 
 bool vm_mapped(const struct vm_space *s, user_ptr address) {
-    pte_t *table = user_table(s, address);
-    return table ? (table[index_at(address, 3)] & PRESENT) != 0 : user_block(s, address) != 0;
+    uintptr_t span;
+    return user_entry_at(s, address, &span) != 0;
 }
 
 bool vm_protect(struct vm_space *s, user_ptr address, unsigned permissions) {
     if ((address & (PAGE_SIZE - 1)) || (permissions && !user_permissions(address, permissions)))
         return false;
     pte_t *table = user_table(s, address);
-    if (!table || !(table[index_at(address, 3)] & PRESENT)) return false;
+    if (!table) return false;
     pte_t *pte = &table[index_at(address, 3)];
+    if (lazy(*pte)) {
+        store(pte, lazy_entry(permissions));
+        return true;
+    }
+    if (!(*pte & PRESENT)) return false;
     uintptr_t physical = (uintptr_t)(*pte & ADDRESS);
     if (shared_page(physical)) return false;
     store(pte, user_entry(physical, permissions));
@@ -706,11 +773,15 @@ bool vm_clear(struct vm_space *s, user_ptr address) {
     if (address & (PAGE_SIZE - 1)) return false;
     pte_t *table = user_table(s, address);
     if (!table) return false;
-    pte_t pte = table[index_at(address, 3)];
-    uintptr_t physical = (uintptr_t)(pte & ADDRESS);
-    if (!(pte & PRESENT) || shared_page(physical)) return false;
-    memset((void *)physical, 0, PAGE_SIZE);
-    if (!(pte & NX)) epoch_advance();
+    pte_t *pte = &table[index_at(address, 3)], entry = *pte;
+    if (lazy(entry)) return true;
+    uintptr_t physical = (uintptr_t)(entry & ADDRESS);
+    if (!(entry & PRESENT) || shared_page(physical)) return false;
+    /* The page goes back to the pool; the next touch commits a new one. */
+    store(pte, lazy_entry(entry_permissions(entry)));
+    free_user_page(physical);
+    --s->mapped_pages;
+    epoch_advance();
     return true;
 }
 
@@ -760,14 +831,15 @@ bool vm_release(struct vm_space *s, user_ptr address, unsigned count) {
     for (unsigned i = 0; i < count; ++i) {
         user_ptr at = address + (user_ptr)i * PAGE_SIZE;
         pte_t *table = user_table(s, at), pte = table ? table[index_at(at, 3)] : 0;
-        if (!(pte & PRESENT) || shared_page((uintptr_t)(pte & ADDRESS))) return false;
+        if (!lazy(pte) && (!(pte & PRESENT) || shared_page((uintptr_t)(pte & ADDRESS))))
+            return false;
     }
     for (unsigned i = 0; i < count; ++i) {
         user_ptr at = address + (user_ptr)i * PAGE_SIZE;
-        pte_t *pte = &user_table(s, at)[index_at(at, 3)];
-        uintptr_t physical = (uintptr_t)(*pte & ADDRESS);
+        pte_t *pte = &user_table(s, at)[index_at(at, 3)], entry = *pte;
         store(pte, 0);
-        free_user_page(physical);
+        if (lazy(entry)) continue;
+        free_user_page((uintptr_t)(entry & ADDRESS));
         --s->mapped_pages;
     }
     release_empty_tables(s, address, count);
@@ -783,7 +855,7 @@ static user_ptr table_stretch(user_ptr at, user_ptr end) {
 }
 
 /* The first run of count free pages at a multiple of alignment pages in
- * [lower, upper), or 0. Reserved and retiring entries are not free. It goes
+ * [lower, upper), or 0. Lazy and retiring entries are not free. It goes
  * a table at a time, as in arch/arm32/mmu.c. */
 static user_ptr find_range(const struct vm_space *s, unsigned count, unsigned alignment,
                            user_ptr lower, user_ptr upper) {
@@ -791,7 +863,7 @@ static user_ptr find_range(const struct vm_space *s, unsigned count, unsigned al
         count > (upper - lower) / PAGE_SIZE || !alignment || (alignment & (alignment - 1)) ||
         alignment > (upper - lower) / PAGE_SIZE)
         return 0;
-    if (!s->root || !count || count > USER_PAGE_QUOTA - s->mapped_pages) return 0;
+    if (!s->root || !count) return 0;
     user_ptr step = (user_ptr)alignment * PAGE_SIZE;
     user_ptr start = (lower + step - 1) & ~(step - 1);
     unsigned free_run = 0; /* Free pages from start to at */
@@ -829,53 +901,36 @@ static user_ptr find_range(const struct vm_space *s, unsigned count, unsigned al
     return 0;
 }
 
-user_ptr vm_allocate_range(struct vm_space *s, unsigned count, unsigned alignment, user_ptr lower,
-                           user_ptr upper, unsigned permissions) {
-    user_ptr start = find_range(s, count, alignment, lower, upper);
-    if (!start) return 0;
-    unsigned mapped = 0;
-    for (; mapped < count; ++mapped)
-        if (!vm_map(s, start + (user_ptr)mapped * PAGE_SIZE, permissions)) break;
-    if (mapped == count) return start;
-    if (mapped && !vm_release(s, start, mapped)) panic("heap rollback failed");
-    return 0;
-}
-
 bool vm_occupied(const struct vm_space *s, user_ptr address) {
     pte_t *table = user_table(s, address);
     return table ? table[index_at(address, 3)] != 0 : user_block(s, address) != 0;
 }
 
 bool vm_reserve(struct vm_space *s, user_ptr address, unsigned count, unsigned permissions) {
-    if (!s->root || !count || (address & (PAGE_SIZE - 1)) || count > USER_PAGE_QUOTA ||
-        count > USER_PAGE_QUOTA - s->mapped_pages || count > (USER_END - address) / PAGE_SIZE ||
-        !allocation_range(address, address + (user_ptr)count * PAGE_SIZE) ||
+    if (!s->root || !count || (address & (PAGE_SIZE - 1)) || address < USER_BASE ||
+        address >= USER_END || count > (USER_END - address) / PAGE_SIZE ||
         (permissions && !user_permissions(address, permissions)))
         return false;
     user_ptr end = address + (user_ptr)count * PAGE_SIZE;
     for (user_ptr at = address, n; at < end; at += n) {
         n = table_stretch(at, end);
         const pte_t *table = user_table(s, at);
+        if (!table && user_block(s, at)) return false;
         if (table)
             for (unsigned i = 0; i < n / PAGE_SIZE; ++i)
                 if (table[index_at(at, 3) + i]) return false;
     }
+    /* Tables a failure leaves empty stay: the process's other threads may be
+     * running, and a walk of theirs, or the kernel's, may be passing one. */
     for (user_ptr at = address; at < end; at += table_stretch(at, end))
-        if (!new_user_table(s, at)) {
-            release_empty_tables(s, address, count);
-            return false;
-        }
-    if (!pages_promise(count)) {
-        release_empty_tables(s, address, count);
-        return false;
-    }
+        if (!new_user_table(s, at)) return false;
     for (user_ptr at = address, n; at < end; at += n) {
         n = table_stretch(at, end);
         pte_t *entry = &user_table(s, at)[index_at(at, 3)];
-        for (unsigned i = 0; i < n / PAGE_SIZE; ++i) store(&entry[i], RESERVED);
+        spin_lock(&s->lock);
+        for (unsigned i = 0; i < n / PAGE_SIZE; ++i) store(&entry[i], lazy_entry(permissions));
+        spin_unlock(&s->lock);
     }
-    s->mapped_pages += count;
-    s->promised += count;
     return true;
 }
 
@@ -883,16 +938,6 @@ user_ptr vm_reserve_range(struct vm_space *s, unsigned count, unsigned alignment
                           user_ptr upper, unsigned permissions) {
     user_ptr start = find_range(s, count, alignment, lower, upper);
     return start && vm_reserve(s, start, count, permissions) ? start : 0;
-}
-
-void vm_fill_reserved(struct vm_space *s, user_ptr address, unsigned permissions) {
-    pte_t *table = user_table(s, address);
-    pte_t *pte = table ? &table[index_at(address, 3)] : 0;
-    if (!pte || *pte != RESERVED || !s->promised) panic("reserved mapping corrupt");
-    void *page = pages_alloc_promised();
-    --s->promised;
-    store(pte, user_entry((uintptr_t)page, permissions));
-    if (permissions & VM_EXEC) epoch_advance();
 }
 
 bool vm_unmap_begin(struct vm_space *s, user_ptr address, unsigned count) {
@@ -907,14 +952,15 @@ bool vm_unmap_begin(struct vm_space *s, user_ptr address, unsigned count) {
         if (!table) return false;
         for (unsigned i = 0; i < n / PAGE_SIZE; ++i) {
             pte_t pte = table[index_at(at, 3) + i];
-            if (!(pte & PRESENT) || shared_page((uintptr_t)(pte & ADDRESS))) return false;
+            if (!lazy(pte) && (!(pte & PRESENT) || shared_page((uintptr_t)(pte & ADDRESS))))
+                return false;
         }
     }
     for (user_ptr at = address, n; at < end; at += n) {
         n = table_stretch(at, end);
         pte_t *entry = &user_table(s, at)[index_at(at, 3)];
         for (unsigned i = 0; i < n / PAGE_SIZE; ++i)
-            store(&entry[i], (entry[i] & ADDRESS) | FREEING);
+            store(&entry[i], lazy(entry[i]) ? RETIRED : (entry[i] & ADDRESS) | FREEING);
     }
     epoch_advance();
     return true;
@@ -923,11 +969,15 @@ bool vm_unmap_begin(struct vm_space *s, user_ptr address, unsigned count) {
 void vm_unmap_page(struct vm_space *s, user_ptr address) {
     pte_t *table = user_table(s, address);
     pte_t *pte = table ? &table[index_at(address, 3)] : 0;
+    if (pte && *pte == RETIRED) return; /* It was lazy. */
     if (!pte || (*pte & ~ADDRESS) != FREEING) panic("retiring mapping corrupt");
     uintptr_t physical = (uintptr_t)(*pte & ADDRESS);
+    /* The process's threads may be touching their first pages elsewhere. */
+    spin_lock(&s->lock);
     store(pte, RETIRED);
-    free_user_page(physical);
     --s->mapped_pages;
+    spin_unlock(&s->lock);
+    free_user_page(physical);
 }
 
 void vm_unmap_end(struct vm_space *s, user_ptr address, unsigned count) {

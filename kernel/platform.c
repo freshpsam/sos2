@@ -3,6 +3,7 @@
 #include "graphics.h"
 #include "display.h"
 #include "haptics.h"
+#include "spinlock.h"
 #ifdef SOS2_BOARD_GTA7LITE
 #include "gta7lite.h"
 #include "fastboot.h"
@@ -13,6 +14,13 @@
 #endif
 
 static struct framebuffer *panic_screen;
+
+bool spinlocks_live SPINLOCK_DATA;
+
+void spinlocks_enable(void) {
+    spinlocks_live = true;
+    barrier();
+}
 
 void platform_set_framebuffer(struct framebuffer *fb) { panic_screen = fb; }
 

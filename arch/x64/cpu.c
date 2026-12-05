@@ -140,7 +140,7 @@ _Noreturn void x86_kernel_fault(const struct x86_fault *f) {
     uint64_t address;
     __asm__ volatile("movq %%cr2, %0" : "=r"(address));
     if (cpu->index) {
-        cpu->trap = (struct cpu_trap){.context = {.sp = f->rsp, .pc = f->rip, .flags = f->rflags},
+        cpu->slice.trap = (struct cpu_trap){.context = {.sp = f->rsp, .pc = f->rip, .flags = f->rflags},
                                       .vector = 1,
                                       .status = f->vector << 32 | (uint32_t)f->error,
                                       .address = address,

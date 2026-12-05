@@ -28,9 +28,7 @@ Open work; the other documents describe what exists.
    [Galaxy Tab A7 Lite](gta7lite.md); the Redmi 2 cannot leave 32-bit mode.
    Next: the tablet's chip asleep in standby, through MediaTek's power
    manager; WebAssembly and, with it, JavaScriptCore's FTL tier, whose B3
-   backend WebKit builds only with WebAssembly; memory committed on first
-   touch, as the 64-bit JavaScriptCore maps its JIT pool and structure heap
-   up front.
+   backend WebKit builds only with WebAssembly.
 6. **Updates and time.** A way back when a release fails to start (now that
    takes lk2nd's fastboot). Authenticated time and time zones.
 7. **Web platform.** Fix what [web-platform-tests](wpt.md) show failing,
@@ -59,8 +57,11 @@ Open work; the other documents describe what exists.
 10. **Speed.**
     - Cache the kernel's mutable data beyond the network stack's and the
       audio mixer's, after moving DMA buffers out of each board's BSS.
-      Uncached data slows CPU 0's loop, which every syscall waits for.
-    - Shorten CPU 0's long steps, which syscalls wait behind: a full redraw
+      Uncached data slows CPU 0's loop, which every device, network and
+      file call waits for.
+    - Let the other CPUs serve socket and file calls and wake their own
+      sleeping threads, which wait for CPU 0's loop today.
+    - Shorten CPU 0's long steps, which those calls wait behind: a full redraw
       scales the whole screen at once (5.6 ms on the Nexus 5), and a socket
       call can copy for up to 3 ms.
     - Scale page frames to the panel in the display engines, not on CPU 0.

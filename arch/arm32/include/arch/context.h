@@ -42,6 +42,14 @@ _Static_assert(offsetof(struct user_context, cpsr) == 64, "assembly CPSR");
  * with bit 0 set. */
 static inline int arch_user_entry_valid(user_reg entry) { return (entry & 3) != 2; }
 
+/* Whether an abort (vector 3 or 4) found no translation: the short
+ * descriptors' fault status 5, a section's, or 7, a page's (DFSR/IFSR bits
+ * 10 and 3:0). A lazy page's first touch is one (include/vm.h). */
+static inline int arch_trap_unmapped(const struct cpu_trap *trap) {
+    uint32_t fault = (trap->status & 15) | (trap->status >> 6 & 16);
+    return (trap->vector == 3 || trap->vector == 4) && (fault == 5 || fault == 7);
+}
+
 /* Whether the trap interrupted user mode. */
 static inline int arch_trap_from_user(const struct cpu_trap *trap) {
     return (trap->context.cpsr & 31) == 16;

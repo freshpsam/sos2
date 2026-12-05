@@ -19,7 +19,6 @@ struct page {
     struct page *next;
     unsigned slot, head, count, viewport;
     bool ready, keyboard_wanted;
-    bool back_key; /* SYS_BACK_KEY: Back arrives as key 158 */
     /* SYS_HAPTIC_TAP: presses sent here that may each still get a buzz, until
      * tap_until, 250 ms after the latest. */
     unsigned taps;
@@ -321,42 +320,38 @@ enum {
     ACTION_OPEN,
     ACTION_CLOSE,
     ACTION_WIFI,
-    ACTION_REMOTE,
     ACTION_UPDATER,
     ACTION_FILER,
-    ACTION_HOME,
-    ACTION_BACK
+    ACTION_HOME
 };
 
-/* The top bar's places, a button's size and spacing from the left margin:
- * CLOSE, HOME and BACK over a page; SOS2, HOME and BACK on the Wi-Fi screen;
- * SOS2, WI-FI and REMOTE on the desktop. HOME and BACK show on every device,
- * whether or not it has Home and Back keys too (the Redmi 2's below its
- * display, a keyboard's), BACK on the right as on Samsung's navigation bar.
- * REMOTE is the remote desktop's switch (remote_desktop.h): while on, its
- * label shows the password once ready. A page's title follows the places,
- * on the desktop its status lines. The clock and the battery are at the
- * right end (STATUS_WIDTH). */
+/* The top bar's two places, a button's size and spacing from the left
+ * margin: CLOSE and HOME over a page or an app; SOS2 and HOME on the Wi-Fi
+ * screen; SOS2 and WI-FI on the desktop. HOME shows on every device, whether
+ * or not it has a Home key too (the Redmi 2's below its display, a
+ * keyboard's). A page's title follows the places, on the desktop its status
+ * lines. The clock and the battery are at the right end (STATUS_WIDTH).
+ * Everything below the top bar is the page's or the app's own: a web page's
+ * side bar, with its Back and Refresh, is the browser program's. */
 enum {
     HEADER_Y = (WEB_TOP - CONTROL_HEIGHT) / 2,
     CLOSE_X = DESKTOP_MARGIN,
     HOME_X = CLOSE_X + BUTTON_PITCH,
-    BACK_X = HOME_X + BUTTON_PITCH,
     SOS2_X = CLOSE_X,
     WIFI_X = HOME_X,
-    REMOTE_X = BACK_X,
     FILER_X = DESKTOP_MARGIN,
     UPDATER_X = FILER_X + BUTTON_PITCH
 };
 
 static bool in_button(unsigned x, unsigned left) { return x >= left && x < left + BUTTON_WIDTH; }
 
+/* The top bar's button at a point. */
 static int header_hit(unsigned x, unsigned y) {
     if (y < HEADER_Y || y >= HEADER_Y + CONTROL_HEIGHT) return -1;
     if (panel && !desktop_wifi_visible())
-        return in_button(x, WIFI_X) ? ACTION_WIFI : in_button(x, REMOTE_X) ? ACTION_REMOTE : -1;
+        return in_button(x, WIFI_X) ? ACTION_WIFI : -1;
     if (!panel && in_button(x, CLOSE_X)) return ACTION_CLOSE;
-    return in_button(x, HOME_X) ? ACTION_HOME : in_button(x, BACK_X) ? ACTION_BACK : -1;
+    return in_button(x, HOME_X) ? ACTION_HOME : -1;
 }
 
 /* The address field spans the width but for Open. It never moves. */
@@ -562,14 +557,6 @@ int32_t page_host_input_method(unsigned slot, unsigned enabled) {
     return 0;
 }
 
-int32_t page_host_back_key(unsigned slot, unsigned enabled) {
-    struct page *p = page(slot);
-    if (enabled > 1) return USER_EINVAL;
-    if (!display || !p) return USER_ENODEV;
-    p->back_key = enabled != 0;
-    return 0;
-}
-
 int32_t page_host_haptic_tap(unsigned slot) {
     struct page *p = page(slot);
     if (!display || !p) return USER_ENODEV;
@@ -713,8 +700,7 @@ static bool desktop_pointer(const struct pointer_event *event) {
     int toolbar = header_hit(event->x, event->y);
     if (press) {
         toolbar_press = toolbar;
-        /* CLOSE takes the page's focus at once and HOME on release; BACK
-         * leaves it with the page, as the Back key does. */
+        /* CLOSE takes the page's focus at once, HOME on release. */
         if (toolbar == ACTION_CLOSE) set_focus(-1);
         if (toolbar >= 0) haptics_tap();
     }
@@ -839,30 +825,6 @@ static void desktop_wheel(const struct pointer_event *point, int32_t dx, int32_t
                                                 .delta_y = dy});
 }
 
-void page_host_back(void) {
-    if (!display) return;
-    if (desktop_wifi_visible()) {
-        desktop_wifi_back();
-        update_keyboard();
-        return;
-    }
-    if (panel) return;
-    struct page *p = page(selected);
-    if (p && p->back_key) {
-        struct user_input_event key = {
-            .type = INPUT_KEY, .flags = INPUT_DOWN, .modifiers = current_modifiers, .code = 158};
-        enqueue(selected, key);
-        key.flags = 0;
-        enqueue(selected, key);
-        return;
-    }
-    if (!p || p->app || p->command.action || !(p->browser.flags & BROWSER_CAN_GO_BACK)) return;
-    p->command = (struct user_browser_command){.action = BROWSER_BACK};
-    p->keyboard_wanted = false;
-    update_keyboard();
-    set_focus((int)selected);
-}
-
 void page_host_home(void) {
     if (display) browser_panel(true);
 }
@@ -888,10 +850,8 @@ void page_host_keyboard(const struct user_input_event *event) {
      * their owner, so a page still sees the release of a key it saw go down. */
     bool press = (event->flags & (INPUT_DOWN | INPUT_REPEAT)) == INPUT_DOWN,
          ctrl = event->modifiers & INPUT_CTRL;
-    /* QEMU has no phone Home or Back key: a keyboard's Home page and Back
-     * keys, or Alt+Home and Alt+Left. */
-    bool alt = event->modifiers & INPUT_ALT,
-         back = press && (event->code == 158 || (event->code == 105 && alt));
+    /* QEMU has no phone Home key: a keyboard's Home page key, or Alt+Home. */
+    bool alt = event->modifiers & INPUT_ALT;
     if (press && (event->code == 172 || (event->code == 102 && alt))) {
         key_owners[event->code] = -1;
         page_host_home();
@@ -905,11 +865,6 @@ void page_host_keyboard(const struct user_input_event *event) {
         return;
     }
     if (desktop_wifi_visible()) {
-        if (back) {
-            key_owners[event->code] = -1;
-            page_host_back();
-            return;
-        }
         desktop_wifi_key(event, 0);
         update_keyboard();
         return;
@@ -927,11 +882,6 @@ void page_host_keyboard(const struct user_input_event *event) {
     }
     if (panel) {
         address_key(event, 0);
-        return;
-    }
-    if (back) {
-        key_owners[event->code] = -1;
-        page_host_back();
         return;
     }
     if (press && ctrl && event->code == 15) {
@@ -1117,19 +1067,17 @@ void page_host_closed(unsigned slot) {
 }
 
 /* Pages share one pool of memory, and a page whose allocation fails stops,
- * most often the one in use, as it is the one asking. So below PARK_BELOW
+ * most often the one in use, as it is the one asking. So below PAGES_SHORT
  * free pages the web page shown least recently, a silent one first, never
  * the one on screen nor an app, gives its memory back: its process ends,
  * and its entry stays in the list, starting it again at its address when
  * opened. A page that published no address (one too long to keep) would
  * come back blank, so it stays. One at a time, and none while a stopped
  * process's memory is still coming back. */
-#define PARK_BELOW (64u * 1024 * 1024 / PAGE_SIZE)
-
 static void park_for_memory(void) {
     struct page *on_screen = page(selected);
     if (on_screen) on_screen->shown = loop_time_us();
-    if (pages_available() >= PARK_BELOW || process_reclaiming()) return;
+    if (pages_available() >= PAGES_SHORT || process_reclaiming()) return;
     struct page *oldest = 0, *quiet = 0;
     for (struct page *p = pages; p; p = p->next) {
         if (p->app || p->parked || p == on_screen || !p->browser.url[0]) continue;
@@ -1157,7 +1105,6 @@ bool page_host_opened(unsigned slot, const struct app *app) {
         p = vm_cpu_alloc(page_pages());
         if (!p) return false;
         p->slot = slot;
-        p->viewport = WEB_HEIGHT;
         struct page **link = &pages;
         while (*link && (*link)->slot < slot) link = &(*link)->next;
         p->next = *link;
@@ -1166,13 +1113,13 @@ bool page_host_opened(unsigned slot, const struct app *app) {
     view_closed(slot); /* A new process lifetime must not reuse old pixels. */
     if (composed_view == slot) composed_view = UINT32_MAX;
     p->app = app;
+    p->viewport = WEB_HEIGHT; /* the focus event tells the new process */
     p->ready = p->parked = p->gpu_frames = false;
     p->shown = loop_time_us();
     p->head = p->count = 0;
-    p->keyboard_wanted = p->back_key = false;
+    p->keyboard_wanted = false;
     p->taps = 0;
     p->tap_until = 0;
-    p->browser.flags = 0;
     enqueue(slot, focus_event(slot, INPUT_FOCUS));
     update_keyboard();
     dirty = true;
@@ -1186,10 +1133,10 @@ void page_host_start_failed(unsigned slot) {
         boot_url_retry_at = loop_time_us() + 1000000;
     }
     page_host_closed(slot);
-    browser_message = !app                 ? "UNABLE TO START PAGE / CHECK AVAILABLE MEMORY"
-                      : app == apps_filer() ? "UNABLE TO START FILER / CHECK AVAILABLE MEMORY"
-                      : app->system         ? "UNABLE TO START UPDATER / CHECK AVAILABLE MEMORY"
-                                            : "UNABLE TO START APP / CHECK AVAILABLE MEMORY";
+    browser_message = !app                 ? "UNABLE TO START PAGE / CHECK MEMORY"
+                      : app == apps_filer() ? "UNABLE TO START FILER / CHECK MEMORY"
+                      : app->system         ? "UNABLE TO START UPDATER / CHECK MEMORY"
+                                            : "UNABLE TO START APP / CHECK MEMORY";
     dirty = true;
 }
 
@@ -1258,7 +1205,7 @@ void page_host_usb_status(const char *error) {
 }
 
 void page_host_usb_device_status(const char *error) {
-    device_status(DEVICE_USB_HOST, "USB DEVICE UNAVAILABLE: ", error);
+    device_status(DEVICE_USB_HOST, "USB DEVICE FAILED: ", error);
 }
 
 void page_host_entropy_status(bool ready, const char *error) {
@@ -1287,8 +1234,7 @@ bool page_host_browser_command(unsigned slot, struct user_browser_command *out) 
 int32_t page_host_browser_state(unsigned slot, const struct user_browser_state *state) {
     struct page *p = page(slot);
     if (!display || !p) return USER_ENODEV;
-    if (!state || state->flags & ~BROWSER_CAN_GO_BACK ||
-        !memchr(state->url, 0, sizeof(state->url)) ||
+    if (!state || !memchr(state->url, 0, sizeof(state->url)) ||
         !memchr(state->title, 0, sizeof(state->title)))
         return USER_EINVAL;
     for (const char *p = state->url; *p; ++p)
@@ -1414,11 +1360,6 @@ static void browser_action(unsigned action) {
         }
         return;
     }
-    if (action == ACTION_REMOTE) {
-        browser_message = remote_desktop_set(!remote_desktop_on()) ? 0 : "REMOTE UNAVAILABLE";
-        dirty = true;
-        return;
-    }
     if (action == ACTION_WIFI) {
         soft_cancel();
         address_edit = false;
@@ -1440,10 +1381,6 @@ static void browser_action(unsigned action) {
     }
     if (action == ACTION_HOME) {
         page_host_home();
-        return;
-    }
-    if (action == ACTION_BACK) {
-        page_host_back();
         return;
     }
     if (action != ACTION_OPEN) return;
@@ -1645,7 +1582,7 @@ static unsigned status_left(void) { return screen_width - STATUS_WIDTH; }
 
 /* A page's title in its top bar, between the buttons and the clock: the
  * page's title, else its address, or the app's name. */
-static unsigned title_left(void) { return BACK_X + BUTTON_WIDTH + DESKTOP_SPACE; }
+static unsigned title_left(void) { return HOME_X + BUTTON_WIDTH + DESKTOP_SPACE; }
 
 static unsigned title_right(void) { return status_left() - 8; }
 
@@ -1700,15 +1637,11 @@ static void page_header_render(struct framebuffer *screen, unsigned x, unsigned 
                  HEADER_Y + (CONTROL_HEIGHT - 16) / 2, "SOS2", 2, 0xf1f5f6);
         if (!desktop_wifi_visible()) {
             header_button(screen, WIFI_X, "WI-FI");
-            const char *remote = remote_desktop_password();
-            if (!remote[0]) remote = remote_desktop_on() ? "VNC WAIT" : "REMOTE";
-            header_button(screen, REMOTE_X, remote);
             desktop_status_render(screen);
             return;
         }
     } else header_button(screen, CLOSE_X, "CLOSE");
     header_button(screen, HOME_X, "HOME");
-    header_button(screen, BACK_X, "BACK");
     title_render(screen, 0, 0);
 }
 

@@ -45,8 +45,9 @@ in `sdk/drm`, which serves `/dev/dri/renderD128` in user space over
 ## GPU rasterization
 
 With virgl and on the Nexus 5, pages paint with Skia's GL backend on Mesa
-(`programs/browser/web_gpu.h`). With virgl a page presents its GPU surface
-(`USER_GPU_PRESENT`) and scrolls on the GPU; on the Nexus 5 its frames are
+(`programs/browser/web_gpu.h`). With virgl a page presents a GPU surface
+(`USER_GPU_PRESENT`), into which each frame's changed rectangles are copied
+beside the side bar, and scrolls on the GPU; on the Nexus 5 its frames are
 read back into its pixel buffer. A probe pixel read back every 250 ms
 catches a silently failed context; a lost GPU returns the page to the CPU
 for good.

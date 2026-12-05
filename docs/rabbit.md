@@ -27,7 +27,7 @@ modules it imports, replace the prompt's only while it runs. To keep a
 file's functions at the prompt, `import` it there.
 
 Rabbit has no editor and starts with no scripts: write and change them in
-[Filer](filer.md), in `/data/profiles/apps/rabbit`, a folder that is there
+Filer, in `/data/profiles/apps/rabbit`, a folder that is there
 once Rabbit has been opened. `:run` reads the file each time, so Rabbit can
 stay open meanwhile.
 
@@ -188,7 +188,7 @@ bounded. Prompt declarations occupy storage until Rabbit closes.
   Its HIDE key puts it away until the next tap on the console.
 - **Files.** Scripts and the files of `load` and `save` are in the app's
   own `/data`, where relative paths start: `/data/profiles/apps/rabbit` in
-  [Filer](filer.md). An [installed](architecture.md#storage) system keeps
+  Filer. An [installed](architecture.md#storage) system keeps
   them; a RAM session loses them at power-off. Removing the app deletes them.
 - **Stopping.** Ctrl-C ends a running script with `error line N: stopped`.
   Without a keyboard that has Ctrl, close Rabbit to end a script that does

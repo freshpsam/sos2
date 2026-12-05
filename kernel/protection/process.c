@@ -19,6 +19,7 @@
 #include "kernel_io.h"
 #include "boot_progress.h"
 #include "system_update.h"
+#include "spinlock.h"
 #ifdef SOS2_BOARD_REDMI2
 #include "redmi2_startup.h"
 #include "redmi2_adreno.h"
@@ -32,6 +33,7 @@ enum thread_state {
     T_READY,
     T_SLEEP,
     T_WAIT,
+    T_CALL, /* Parked with a trap for CPU 0: a call of its, or a fault that ends the process */
     T_SERVICE,
     T_MEMORY,
     T_QUIESCE,
@@ -39,20 +41,22 @@ enum thread_state {
     T_DONE
 };
 
-/* Mappings and unmappings of MEMORY_JOB_PAGES pages (1 MiB) or more take
+/* Unmappings of MEMORY_JOB_PAGES pages (1 MiB) or more take
  * MEMORY_SLICE_PAGES a turn of the kernel's loop, about 0.1 ms on the Nexus
- * 5, while their thread waits (T_MEMORY): mapping 60 MiB in one call held
- * every other syscall and the desktop for 45 ms there. */
+ * 5, while their thread waits (T_MEMORY): one of 60 MiB held every other
+ * call for CPU 0 and the desktop for tens of ms there. Mappings that large
+ * start on a megabyte if one is free, where ARM32's sections fit. */
 #define MEMORY_JOB_PAGES   256
 #define MEMORY_SLICE_PAGES 32
 
-/* A thread's big mapping or unmapping (include/vm.h). */
+/* A thread's time on a CPU before another ready thread may have it. */
+#define SLICE_US 5000
+
+/* A thread's big unmapping (include/vm.h). */
 struct memory_job {
     user_ptr address;
     unsigned count, done;
-    unsigned char permissions;
-    bool unmap;
-    bool finish; /* The unmap's last step waits in T_QUIESCE. */
+    bool finish; /* Its last step waits in T_QUIESCE. */
 };
 
 struct thread {
@@ -70,6 +74,7 @@ struct thread {
     uint32_t gpu_fence; /* T_GPU: the job it waits for (gpu_client.h) */
     unsigned running_cpu;
     bool resume;
+    bool fault; /* T_CALL: no call, a trap that ends the process */
     uint64_t deadline, cpu_us, slice_deadline;
     struct memory_job memory;
 };
@@ -106,8 +111,11 @@ struct process {
      * desktop its entry, until process_web_resume starts it again. */
     bool parked;
     const struct app *app; /* Its program and storage; NULL: a web page */
-    unsigned running_mask;
-    unsigned memory_jobs; /* Threads with a memory_job under way */
+    unsigned running_mask; /* The CPUs running its threads */
+    unsigned quiescing;    /* Threads waiting for running_mask to empty: none starts */
+    unsigned calls;        /* Threads in T_CALL */
+    unsigned thread_end;   /* One past the last of threads[] in use since the start */
+    unsigned memory_jobs;  /* Threads with a memory_job under way */
 };
 
 #define PROCESS_PAGES ((sizeof(struct process) + PAGE_SIZE - 1) / PAGE_SIZE)
@@ -120,32 +128,82 @@ static struct process *process_for(unsigned slot) {
     return 0;
 }
 
-static void remove_process(struct process *p) {
-    struct process **link = &processes;
-    while (*link && *link != p) link = &(*link)->next;
-    if (!*link) panic("process list ownership");
-    *link = p->next;
-    if (next_process == p) next_process = p->next ? p->next : processes;
-    if (next_io == p) next_io = p->next ? p->next : processes;
-    vm_cpu_free(p, PROCESS_PAGES);
-}
+/* The scheduler's lock (include/spinlock.h) holds the list of processes and
+ * their states, every thread's state, deadline, suspension and CPU,
+ * running_mask, quiescing, the calls that wait for CPU 0, the idle CPUs and
+ * the times. A thread is its CPU's from the moment that CPU takes it
+ * (running_cpu) until it parks it again, both under the lock, the second
+ * with the registers saved; CPU 0's while it is in T_CALL, T_SERVICE,
+ * T_MEMORY, T_QUIESCE or T_GPU; otherwise the lock's holder's. Only CPU 0
+ * adds, removes and restarts processes, so it walks the list without the
+ * lock, and it alone makes a thread unused or used. */
+static struct spinlock sched SPINLOCK_DATA;
+static unsigned idle_cpus; /* CPUs that found no thread and wait for a nudge */
 static struct process *current;
 static struct thread *current_thread;
 static bool random_ready;
 static unsigned baseline_pages;
-static unsigned next_cpu = 1;
 
+/* What each CPU runs, and its user time not yet added to the totals: each
+ * CPU writes its own at every trap, so they share no cache line. */
 static struct {
     struct process *process;
     struct thread *thread;
-} dispatched[CPU_MAX];
+    uint64_t us;
+} __attribute__((aligned(64))) running[CPU_MAX];
 
-static bool continue_slice;
 static uint64_t user_us;
 static struct process *io_owner;
 static bool frozen;
 static struct thread *io_thread;
 static bool background_turn;
+
+static void remove_process(struct process *p) {
+    spin_lock(&sched);
+    struct process **link = &processes;
+    while (*link && *link != p) link = &(*link)->next;
+    if (!*link) panic("process list ownership");
+    *link = p->next;
+    if (next_process == p) next_process = p->next ? p->next : processes;
+    spin_unlock(&sched);
+    if (next_io == p) next_io = p->next ? p->next : processes;
+    vm_cpu_free(p, PROCESS_PAGES);
+}
+
+static void set_state(struct process *p, enum state state) {
+    spin_lock(&sched);
+    p->state = state;
+    spin_unlock(&sched);
+}
+
+/* Idle CPUs for count threads that became ready, taken with the lock held
+ * and nudged once it is released: each then looks for a thread, and says so
+ * again if it finds none. */
+static unsigned claim_idle(unsigned count) {
+    unsigned mask = 0;
+    for (unsigned cpu = 1; cpu < CPU_MAX && count && idle_cpus; ++cpu)
+        if (idle_cpus & (1u << cpu)) {
+            idle_cpus &= ~(1u << cpu);
+            mask |= 1u << cpu;
+            --count;
+        }
+    return mask;
+}
+
+static void nudge(unsigned mask) {
+    for (unsigned cpu = 1; mask >> cpu; ++cpu)
+        if (mask & (1u << cpu)) cpu_nudge(cpu);
+}
+
+/* CPU 0 gives a thread it held back to the scheduler. */
+static void make_ready(struct thread *t) {
+    spin_lock(&sched);
+    t->state = T_READY;
+    unsigned mask = claim_idle(1);
+    spin_unlock(&sched);
+    nudge(mask);
+}
+
 extern char __image_start[], __image_end[];
 
 /* sos2.jsc=OPTIONS: JavaScriptCore options for every web page process,
@@ -159,7 +217,9 @@ static void engine_options_init(const char *args) {
 }
 
 static bool spawn(struct process *p, uint32_t pid, const struct app *app) {
+    spin_lock(&sched);
     *p = (struct process){.next = p->next, .pid = pid, .state = RUNNABLE, .app = app};
+    spin_unlock(&sched);
     const struct runtime_file *program = app ? app->program : runtime_file_find(browser_program);
     if (!program && !(app && app->stored)) return false;
     /* A failed start is removed without another reap: release the per-process
@@ -190,11 +250,10 @@ static bool spawn(struct process *p, uint32_t pid, const struct app *app) {
     bool loaded = elf_load(&p->space, image, size, !app, &entry);
     if (read) vm_cpu_free(read, read_pages);
     if (!loaded) goto failed;
+    /* The stack takes its pages as it grows into them. */
     user_ptr bottom = WEB_STACK_BOTTOM, top = WEB_STACK_TOP;
-    for (user_ptr page = bottom; page < top; page += PAGE_SIZE) {
-        if (!vm_map(&p->space, page, VM_READ | VM_WRITE)) goto failed;
-        if ((page & 0xffffu) == 0xf000u) kernel_io_wait();
-    }
+    if (!vm_reserve(&p->space, bottom, (unsigned)((top - bottom) / PAGE_SIZE), VM_READ | VM_WRITE))
+        goto failed;
     user_ptr options = 0;
     if (!app && engine_options[0]) {
         size_t n = strlen(engine_options) + 1;
@@ -205,13 +264,14 @@ static bool spawn(struct process *p, uint32_t pid, const struct app *app) {
     /* A desktop Close/Open can arrive while the worker yields. Keep the
      * partial image owned until reaping, and never run a cancelled load. */
     if (p->state != RUNNABLE) return true;
+    p->next_tid = 2;
+    p->peak_pages = p->space.mapped_pages;
+    spin_lock(&sched);
     p->threads[0] = (struct thread){.state = T_READY,
                                     .id = 1,
                                     .stack = bottom,
                                     .size = (uint32_t)(top - bottom),
                                     .context = {USER_CONTEXT_FIELDS(entry, top)}};
-    p->next_tid = 2;
-    p->peak_pages = p->space.mapped_pages;
     p->threads[0].context.r[0] = 0;
     p->threads[0].context.r[1] = pid;
     p->threads[0].context.r[2] = options;
@@ -220,7 +280,10 @@ static bool spawn(struct process *p, uint32_t pid, const struct app *app) {
      * read (sdk/runtime/start.S). */
     p->threads[0].context.r[3] = arch_counter_frequency();
 #endif
-
+    p->thread_end = 1;
+    unsigned mask = claim_idle(1);
+    spin_unlock(&sched);
+    nudge(mask);
     return true;
 failed:
     vm_destroy(&p->space);
@@ -280,17 +343,10 @@ static bool store_word(struct process *p, user_ptr address, uint32_t value) {
     return true;
 }
 
-static bool load_word(struct process *p, user_ptr address, uint32_t *value) {
-    const uint32_t *word = (const uint32_t *)vm_resolve(&p->space, address, VM_READ);
-    if ((address & 3) || !word) return false;
-    *value = __atomic_load_n(word, __ATOMIC_RELAXED);
-    arch_memory_barrier();
-    return true;
-}
-
+/* With the lock held; the caller claims a CPU for each thread woken. */
 static unsigned wake_word(struct process *p, user_ptr address, unsigned count) {
     unsigned woken = 0;
-    for (unsigned i = 0; i < USER_THREAD_LIMIT && woken < count; ++i) {
+    for (unsigned i = 0; i < p->thread_end && woken < count; ++i) {
         struct thread *t = &p->threads[i];
         if (t->state == T_WAIT && t->wait_address == address) {
             t->state = T_READY;
@@ -299,6 +355,18 @@ static unsigned wake_word(struct process *p, user_ptr address, unsigned count) {
         }
     }
     return woken;
+}
+
+/* Whether the process may use [address, address + size) so, counting the
+ * pages it has not touched yet, which this leaves untouched. */
+static bool range_allows(const struct process *p, user_ptr address, size_t size,
+                         unsigned permissions) {
+    if (!size || size - 1 > (user_ptr)-1 - address) return false;
+    user_ptr last = (address + (size - 1)) & ~(user_ptr)(PAGE_SIZE - 1);
+    for (user_ptr page = address & ~(user_ptr)(PAGE_SIZE - 1);; page += PAGE_SIZE) {
+        if (!vm_allows(&p->space, page, permissions)) return false;
+        if (page == last) return true;
+    }
 }
 
 /* SYS_THREAD_CONTEXT's struct user_thread_context: the saved registers and,
@@ -337,19 +405,20 @@ static bool copy_thread_context(struct process *p, user_ptr address, const struc
 static int32_t create_thread(struct process *p, user_ptr address) {
     struct user_thread_start start;
     if (!vm_copy_from_user(&p->space, &start, address, sizeof(start))) return USER_EFAULT;
-    if (!arch_user_entry_valid(start.entry) || !vm_resolve(&p->space, start.entry, VM_EXEC) ||
+    if (!arch_user_entry_valid(start.entry) || !vm_allows(&p->space, start.entry, VM_EXEC) ||
         (start.stack & (USER_STACK_ALIGN - 1)) || (start.size & (USER_STACK_ALIGN - 1)) ||
         start.size < PAGE_SIZE || start.size > 4 * 1024 * 1024 ||
-        !vm_accessible(&p->space, start.stack, start.size, VM_WRITE) ||
-        (start.tls && !vm_accessible(&p->space, start.tls, 4, VM_READ)) ||
+        !range_allows(p, start.stack, start.size, VM_WRITE) ||
+        (start.tls && !range_allows(p, start.tls, 4, VM_READ)) ||
         (start.completion &&
-         ((start.completion & 3) || !vm_accessible(&p->space, start.completion, 4, VM_WRITE))))
+         ((start.completion & 3) || !range_allows(p, start.completion, 4, VM_WRITE))))
         return USER_EINVAL;
     unsigned index = 0;
     while (index < USER_THREAD_LIMIT && p->threads[index].state != T_UNUSED) ++index;
     if (index == USER_THREAD_LIMIT || p->next_tid > INT32_MAX) return USER_EAGAIN;
     uint32_t id = p->next_tid++;
     if (start.completion && !store_word(p, start.completion, id)) return USER_EFAULT;
+    spin_lock(&sched);
     p->threads[index] =
         (struct thread){.state = T_READY,
                         .id = id,
@@ -359,19 +428,27 @@ static int32_t create_thread(struct process *p, user_ptr address) {
                         .runtime = {.thread_pointer = start.tls},
                         .context = {.r = {start.argument},
                                     USER_CONTEXT_FIELDS(start.entry, start.stack + start.size)}};
+    if (index >= p->thread_end) p->thread_end = index + 1;
+    unsigned mask = claim_idle(1);
+    spin_unlock(&sched);
+    nudge(mask);
     return (int32_t)id;
 }
 
 static void exit_thread(struct process *p, struct thread *t, uint32_t result) {
+    /* The word first: a thread about to wait for it reads it under the lock. */
+    if (t->completion) store_word(p, t->completion, 0);
+    spin_lock(&sched);
     t->result = result;
     t->state = T_DONE;
-    if (t->completion) {
-        store_word(p, t->completion, 0);
-        wake_word(p, t->completion, USER_THREAD_LIMIT);
-    }
-    for (unsigned i = 0; i < USER_THREAD_LIMIT; ++i)
-        if (p->threads[i].state != T_UNUSED && p->threads[i].state != T_DONE) return;
-    p->state = EXITED;
+    unsigned mask =
+        t->completion ? claim_idle(wake_word(p, t->completion, USER_THREAD_LIMIT)) : 0;
+    bool last = true;
+    for (unsigned i = 0; i < p->thread_end; ++i)
+        if (p->threads[i].state != T_UNUSED && p->threads[i].state != T_DONE) last = false;
+    if (last) p->state = EXITED;
+    spin_unlock(&sched);
+    nudge(mask);
 }
 
 /* [lower, upper) lies in the engine's JIT window (include/user_abi.h), which
@@ -403,9 +480,10 @@ static void lower_hints(struct process *p, user_ptr address) {
 
 /* First-fit placement of count pages at a multiple of alignment pages in
  * [lower, upper), within the heap or the JIT window, resumed where earlier
- * searches for such runs ended; reserved only, for a memory job, if asked. */
+ * searches for such runs ended. The pages come when they are first touched
+ * (include/vm.h). With the space's ranges lock held, as every placing. */
 static user_ptr allocate_range(struct process *p, unsigned count, unsigned alignment,
-                               user_ptr lower, user_ptr upper, unsigned flags, bool reserve) {
+                               user_ptr lower, user_ptr upper, unsigned flags) {
     unsigned range = hint_range(lower);
     struct range_hint *hint = 0;
     for (unsigned i = 0; i < RANGE_HINTS; ++i)
@@ -414,9 +492,7 @@ static user_ptr allocate_range(struct process *p, unsigned count, unsigned align
     user_ptr known = hint ? hint->address : range ? USER_JIT_BASE : USER_HEAP_BASE;
     user_ptr from = known > lower ? known : lower;
     if (from >= upper) return 0;
-    user_ptr address = reserve
-                           ? vm_reserve_range(&p->space, count, alignment, from, upper, flags)
-                           : vm_allocate_range(&p->space, count, alignment, from, upper, flags);
+    user_ptr address = vm_reserve_range(&p->space, count, alignment, from, upper, flags);
     /* Only a search that covered the range from its start teaches anything;
      * a failure may be the page pool running out, not a lack of room. */
     if (address && from == known) {
@@ -431,28 +507,25 @@ static user_ptr allocate_range(struct process *p, unsigned count, unsigned align
     return address;
 }
 
-/* Whether a mapping of count pages runs as a job. */
-static bool deferred_mapping(unsigned count) { return count >= MEMORY_JOB_PAGES; }
-
-/* A job's range starts on a megabyte if one is free, where sections fit. */
+/* A large range starts on a megabyte if one is free. */
 static user_ptr place(struct process *p, unsigned count, unsigned alignment, user_ptr lower,
-                      user_ptr upper, unsigned flags, bool reserve) {
+                      user_ptr upper, unsigned flags) {
     user_ptr address = 0;
-    if (reserve && alignment < MEMORY_JOB_PAGES)
-        address = allocate_range(p, count, MEMORY_JOB_PAGES, lower, upper, flags, true);
-    return address ? address : allocate_range(p, count, alignment, lower, upper, flags, reserve);
+    if (count >= MEMORY_JOB_PAGES && alignment < MEMORY_JOB_PAGES)
+        address = allocate_range(p, count, MEMORY_JOB_PAGES, lower, upper, flags);
+    return address ? address : allocate_range(p, count, alignment, lower, upper, flags);
 }
 
-/* The calling thread waits while memory_step runs the job. */
-static void memory_defer(struct process *p, user_ptr address, unsigned count, unsigned flags,
-                         bool unmap) {
-    current_thread->memory = (struct memory_job){
-        .address = address, .count = count, .permissions = (unsigned char)flags, .unmap = unmap};
+/* The calling thread waits while memory_step runs its unmapping. */
+static void memory_defer(struct process *p, user_ptr address, unsigned count) {
+    current_thread->memory = (struct memory_job){.address = address, .count = count};
     current_thread->state = T_MEMORY;
-    continue_slice = false;
     ++p->memory_jobs;
 }
 
+/* SYS_VM_MAP and SYS_VM_CHECK on the calling thread's CPU, the first with
+ * the space's ranges lock held; the others on CPU 0, the process quiescent
+ * (needs_quiescence). */
 static user_result memory_call(struct process *p, uint32_t number, user_ptr address, unsigned count,
                                unsigned flags) {
     bool jit = jit_window(p, address, address + (user_ptr)count * PAGE_SIZE);
@@ -460,11 +533,8 @@ static user_result memory_call(struct process *p, uint32_t number, user_ptr addr
         ((flags & 6) == 6 && !jit) || (flags && !(flags & VM_READ)))
         return USER_EINVAL;
     if (number == SYS_VM_MAP && !address) {
-        bool reserve = deferred_mapping(count);
-        address = place(p, count, 1, USER_HEAP_BASE, USER_HEAP_END, flags, reserve);
-        if (!address) return USER_ENOMEM;
-        if (reserve) memory_defer(p, address, count, flags, false);
-        return (user_result)address;
+        address = place(p, count, 1, USER_HEAP_BASE, USER_HEAP_END, flags);
+        return address ? (user_result)address : USER_ENOMEM;
     }
     if (number == SYS_VM_CHECK) {
         if ((address & (PAGE_SIZE - 1)) || address < USER_BASE || address >= USER_END ||
@@ -483,22 +553,11 @@ static user_result memory_call(struct process *p, uint32_t number, user_ptr addr
         if (number == SYS_VM_MAP ? vm_occupied(&p->space, at) : !vm_mapped(&p->space, at))
             return USER_EINVAL;
     }
-    if (number == SYS_VM_MAP && deferred_mapping(count)) {
-        if (!vm_reserve(&p->space, address, count, flags)) return USER_ENOMEM;
-        memory_defer(p, address, count, flags, false);
-        return (user_result)address;
-    }
-    if (number == SYS_VM_MAP) {
-        unsigned i = 0;
-        while (i < count && vm_map(&p->space, address + i * PAGE_SIZE, flags)) ++i;
-        if (i == count) return (user_result)address;
-        if (i && !vm_release(&p->space, address, i)) panic("mapping rollback failed");
-        return USER_ENOMEM;
-    }
-    if (number == SYS_VM_UNMAP && deferred_mapping(count)) {
-        /* Quiescent here, as every unmap (needs_quiescence). */
+    if (number == SYS_VM_MAP)
+        return vm_reserve(&p->space, address, count, flags) ? (user_result)address : USER_ENOMEM;
+    if (number == SYS_VM_UNMAP && count >= MEMORY_JOB_PAGES) {
         if (!vm_unmap_begin(&p->space, address, count)) return USER_EINVAL;
-        memory_defer(p, address, count, 0, true);
+        memory_defer(p, address, count);
         return 0;
     }
     if (number == SYS_VM_UNMAP) {
@@ -515,40 +574,17 @@ static user_result memory_call(struct process *p, uint32_t number, user_ptr addr
     return 0;
 }
 
+/* The calls that CPU 0 handles: the devices', the network's, the files' and
+ * the desktop's, and those that change threads or need the process
+ * quiescent. local_call has the others. The thread is in T_CALL, or ready
+ * in a quiescent process, and keeps its state unless the call says other. */
 static void syscall(struct process *p) {
     struct thread *t = current_thread;
     user_reg *r = t->context.r;
     switch (r[SYSCALL_NUMBER]) {
-        case SYS_EXIT: p->state = EXITED; break;
-        case SYS_YIELD: r[0] = 0; break;
-        case SYS_SLEEP:
-            if ((uint32_t)r[0] > 1000000) {
-                r[0] = (user_reg)USER_EINVAL;
-                break;
-            }
-            t->deadline = time_us() + (uint32_t)r[0];
-            t->state = T_SLEEP;
-            r[0] = 0;
-            break;
-        case SYS_GETPID: r[0] = p->pid; break;
-        case SYS_CPU_COUNT: {
-            unsigned mask = smp_online(), count = 0;
-            for (unsigned i = 0; i < CPU_MAX; ++i)
-                if (mask & (1u << i)) ++count;
-            /* CPU 0 is reserved for services when worker CPUs are available. */
-            r[0] = count > 1 ? count - 1 : 1;
-            break;
-        }
+        case SYS_EXIT: set_state(p, EXITED); break;
         case SYS_THREAD_CREATE: r[0] = (user_reg)create_thread(p, r[0]); break;
         case SYS_THREAD_EXIT: exit_thread(p, t, (uint32_t)r[0]); break;
-        case SYS_THREAD_ID: r[0] = t->id; break;
-        case SYS_THREAD_TLS:
-            if (r[0] && !vm_accessible(&p->space, r[0], 4, VM_READ)) r[0] = (user_reg)USER_EFAULT;
-            else {
-                t->runtime.thread_pointer = r[0];
-                r[0] = 0;
-            }
-            break;
         case SYS_THREAD_JOIN: {
             struct thread *target = thread_by_id(p, (uint32_t)r[0]);
             if (!target) {
@@ -567,22 +603,10 @@ static void syscall(struct process *p) {
                 r[0] = (user_reg)USER_EFAULT;
                 break;
             }
+            spin_lock(&sched);
             *target = (struct thread){0};
+            spin_unlock(&sched);
             r[0] = 0;
-            break;
-        }
-        case SYS_THREAD_INFO: {
-            struct thread *target = (uint32_t)r[0] ? thread_by_id(p, (uint32_t)r[0]) : t;
-            if (!target) {
-                r[0] = (user_reg)USER_ESRCH;
-                break;
-            }
-            struct user_thread_info info = {.id = target->id,
-                                            .stack = target->stack,
-                                            .size = target->size,
-                                            .tls = target->runtime.thread_pointer};
-            r[0] =
-                vm_copy_to_user(&p->space, r[1], &info, sizeof(info)) ? 0 : (user_reg)USER_EFAULT;
             break;
         }
         case SYS_THREAD_SUSPEND:
@@ -597,6 +621,8 @@ static void syscall(struct process *p) {
                 r[0] = (user_reg)USER_EDEADLK;
                 break;
             }
+            /* Suspending and reading find the process quiescent; resuming
+             * need not. */
             if (r[SYSCALL_NUMBER] == SYS_THREAD_SUSPEND) {
                 if (target->suspended == 16) r[0] = (user_reg)USER_EAGAIN;
                 else {
@@ -605,46 +631,12 @@ static void syscall(struct process *p) {
                 }
             } else if (!target->suspended) r[0] = (user_reg)USER_EINVAL;
             else if (r[SYSCALL_NUMBER] == SYS_THREAD_RESUME) {
-                --target->suspended;
+                spin_lock(&sched);
+                unsigned mask = --target->suspended ? 0 : claim_idle(1);
+                spin_unlock(&sched);
+                nudge(mask);
                 r[0] = 0;
             } else r[0] = copy_thread_context(p, r[1], target) ? 0 : (user_reg)USER_EFAULT;
-            break;
-        }
-        case SYS_WAIT_WORD:
-        case SYS_WAKE_WORD: {
-            uint32_t value;
-            if (!load_word(p, r[0], &value)) {
-                r[0] = (user_reg)USER_EFAULT;
-                break;
-            }
-            uint32_t expected = (uint32_t)r[1], timeout = (uint32_t)r[2];
-            if (r[SYSCALL_NUMBER] == SYS_WAKE_WORD) r[0] = wake_word(p, r[0], expected);
-            else if (value != expected) r[0] = (user_reg)USER_EAGAIN;
-            else if (!timeout) r[0] = (user_reg)USER_ETIMEDOUT;
-            else {
-                t->state = T_WAIT;
-                t->wait_address = r[0];
-                t->wait_epoch = vm_epoch();
-                t->deadline = timeout == USER_WAIT_FOREVER ? UINT64_MAX : time_us() + timeout;
-                r[0] = 0;
-            }
-            break;
-        }
-        case SYS_CLOCK: {
-            uint32_t clock = (uint32_t)r[0];
-            if (clock > 3) {
-                r[0] = (user_reg)USER_EINVAL;
-                break;
-            }
-            uint64_t value = time_us();
-            if (clock == 1) {
-                if (!system_clock_read(&value)) {
-                    r[0] = (user_reg)USER_ENODEV;
-                    break;
-                }
-            } else if (clock == 2) value = p->cpu_us;
-            else if (clock == 3) value = t->cpu_us;
-            r[0] = vm_copy_to_user(&p->space, r[1], &value, 8) ? 0 : (user_reg)USER_EFAULT;
             break;
         }
         case SYS_RANDOM: {
@@ -671,50 +663,17 @@ static void syscall(struct process *p) {
             if (entropy_read_now(bytes, size) == size)
                 r[0] = vm_copy_to_user(&p->space, r[0], bytes, size) ? (user_reg)size
                                                                      : (user_reg)USER_EFAULT;
-            else {
-                current_thread->state = T_SERVICE;
-                continue_slice = false;
-            }
+            else t->state = T_SERVICE;
             volatile unsigned char *wipe = bytes;
             for (unsigned i = 0; i < sizeof(bytes); ++i) wipe[i] = 0;
             break;
         }
-        case SYS_VM_MAP:
         case SYS_VM_PROTECT:
         case SYS_VM_UNMAP:
         case SYS_VM_DISCARD:
-        case SYS_VM_CHECK:
             r[0] = (user_reg)memory_call(p, (uint32_t)r[SYSCALL_NUMBER], r[0], (uint32_t)r[1],
                                          (uint32_t)r[2]);
             break;
-        case SYS_VM_ALLOC_RANGE: {
-            user_ptr lower = r[0], upper = r[1];
-            unsigned count = (uint32_t)r[2], flags = (uint32_t)r[3] & 7u;
-            unsigned shift = (uint32_t)r[3] >> USER_MAP_ALIGN_SHIFT;
-            bool jit = jit_window(p, lower, upper);
-            if (((lower < USER_HEAP_BASE || upper > USER_HEAP_END) && !jit) || lower >= upper ||
-                ((lower | upper) & (PAGE_SIZE - 1)) || !count ||
-                count > (upper - lower) / PAGE_SIZE || shift > USER_MAP_ALIGN_MAX ||
-                (((uint32_t)r[3] >> 3) & ((1u << (USER_MAP_ALIGN_SHIFT - 3)) - 1)) ||
-                ((flags & 6) == 6 && !jit) || (flags && !(flags & VM_READ))) {
-                r[0] = (user_reg)USER_EINVAL;
-                break;
-            }
-            bool reserve = deferred_mapping(count);
-            user_ptr address = place(p, count, 1u << shift, lower, upper, flags, reserve);
-            r[0] = address ? address : (user_reg)USER_ENOMEM;
-            if (address && reserve) memory_defer(p, address, count, flags, false);
-            break;
-        }
-        case SYS_MEMORY_INFO: {
-            unsigned available = USER_PAGE_QUOTA - p->space.mapped_pages;
-            if (available > pages_available()) available = pages_available();
-            struct user_memory_info info = {PAGE_SIZE, p->space.mapped_pages, p->peak_pages,
-                                            USER_PAGE_QUOTA, available};
-            r[0] =
-                vm_copy_to_user(&p->space, r[0], &info, sizeof(info)) ? 0 : (user_reg)USER_EFAULT;
-            break;
-        }
         case SYS_AUDIO:
             r[0] = (user_reg)audio_call(p->pid, &p->space, (uint32_t)r[0], r[1], (uint32_t)r[2]);
             break;
@@ -735,7 +694,6 @@ static void syscall(struct process *p) {
             break;
         }
         case SYS_SURFACE_STATE: r[0] = page_host_surface_state(p->pid - 1); break;
-        case SYS_SURFACE_WIDTH: r[0] = page_host_surface_width(); break;
         case SYS_PRESENT_FRAME: {
             struct user_present_frame frame;
             if (r[1] != sizeof(frame)) {
@@ -752,7 +710,6 @@ static void syscall(struct process *p) {
         case SYS_INPUT_METHOD:
             r[0] = (user_reg)page_host_input_method(p->pid - 1, (uint32_t)r[0]);
             break;
-        case SYS_BACK_KEY: r[0] = (user_reg)page_host_back_key(p->pid - 1, (uint32_t)r[0]); break;
         case SYS_HAPTIC_TAP: r[0] = (user_reg)page_host_haptic_tap(p->pid - 1); break;
         case SYS_UPDATE:
             /* The system's updater's alone; INFO and APPS need no I/O. */
@@ -761,10 +718,7 @@ static void syscall(struct process *p) {
                 r[0] = (user_reg)system_update_info(&p->space, r[1], (uint32_t)r[2]);
             else if ((uint32_t)r[0] == USER_UPDATE_APPS)
                 r[0] = (user_reg)system_update_apps(&p->space, r[1], (uint32_t)r[2]);
-            else {
-                current_thread->state = T_SERVICE;
-                continue_slice = false;
-            }
+            else t->state = T_SERVICE;
             break;
         case SYS_BROWSER_COMMAND: {
             struct user_browser_command command;
@@ -859,69 +813,24 @@ static void syscall(struct process *p) {
         case SYS_FILE_INFO:
         case SYS_FILE_NEXT:
         case SYS_PATH_INFO:
-        case SYS_FS_INFO:
-            current_thread->state = T_SERVICE;
-            continue_slice = false;
-            break;
+        case SYS_FS_INFO: t->state = T_SERVICE; break;
         default: r[0] = (user_reg)USER_ENOSYS; break;
     }
 }
 
-/* Whether a call must wait for the process's other threads to leave user mode.
- * New pages that are not executable need not: entries go from invalid to
- * valid, which no CPU caches, and with the quota and the page pool holding
- * every page and table they could take, no failure halfway frees one again.
- * Allocating threads then no longer stop GC markers and compiler threads. */
-static bool needs_quiescence(const struct process *p, const user_reg *r) {
-    unsigned count, flags;
+/* The calls that need the process's other threads out of user mode first:
+ * they take mappings away or change what they allow, which CPUs cache, or
+ * take a thread's registers. New mappings need not: their entries go from
+ * invalid to lazy, which no CPU caches, and a first touch fills one under
+ * the space's lock. */
+static bool needs_quiescence(const user_reg *r) {
     switch ((uint32_t)r[SYSCALL_NUMBER]) {
-        case SYS_VM_MAP:
-            count = (uint32_t)r[1];
-            flags = (uint32_t)r[2];
-            break;
-        case SYS_VM_ALLOC_RANGE:
-            count = (uint32_t)r[2];
-            flags = (uint32_t)r[3];
-            break;
         case SYS_VM_PROTECT:
         case SYS_VM_UNMAP:
         case SYS_VM_DISCARD:
         case SYS_THREAD_SUSPEND:
         case SYS_THREAD_CONTEXT: return true;
         default: return false;
-    }
-    return !count || (flags & VM_EXEC) || count > USER_PAGE_QUOTA - p->space.mapped_pages ||
-           pages_available() < count + count / 128 + 8;
-}
-
-static bool quiescence_pending(const struct process *p) {
-    for (unsigned i = 0; i < USER_THREAD_LIMIT; ++i)
-        if (p->threads[i].state == T_QUIESCE) return true;
-    return false;
-}
-
-static void handle_trap(const struct cpu_trap *trap, uint64_t elapsed) {
-    /* All syscalls and mutable kernel services run on CPU 0. The worker has
-     * switched to the kernel root before handing this context back to us. */
-    continue_slice = false;
-    user_us += elapsed;
-    current->cpu_us += elapsed;
-    current_thread->cpu_us += elapsed;
-    current_thread->context = trap->context;
-    if (trap->vector == 2) {
-        /* Mapping changes and GC suspension require every peer to leave user
-         * mode first. Stop dispatching this address space, then collect its
-         * bounded timer slices before changing translations or taking stacks. */
-        if (current->running_mask && needs_quiescence(current, trap->context.r)) {
-            current_thread->state = T_QUIESCE;
-            return;
-        }
-        continue_slice = trap->context.r[SYSCALL_NUMBER] != SYS_YIELD;
-        syscall(current);
-        if (current->space.mapped_pages > current->peak_pages)
-            current->peak_pages = current->space.mapped_pages;
-    } else if (trap->vector != 6) { /* 6: the timer ended the slice */
-        current->state = FAULTED;
     }
 }
 
@@ -932,16 +841,36 @@ static void stop(struct process *p) {
     p->reap_pending = true;
 }
 
-/* A service request of p's may be waiting meanwhile: it touches p's memory
- * only between the worker's yields, through vm_copy_* walking the tables
- * then, so a mapping changed here at worst fails its copy (USER_EFAULT).
- * A memory job's unmap ends here too. */
+/* With the lock held: p's threads that wait for a CPU. */
+static unsigned waiting_threads(const struct process *p) {
+    if (p->state != RUNNABLE || p->quiescing) return 0;
+    unsigned count = 0;
+    for (unsigned i = 0; i < p->thread_end; ++i) {
+        const struct thread *t = &p->threads[i];
+        if (t->state == T_READY && !t->running_cpu && !t->suspended) ++count;
+    }
+    return count;
+}
+
+/* The calls that waited for p's threads to leave their CPUs, once none runs;
+ * none starts while quiescing counts them. A service request of p's may be
+ * waiting meanwhile: it touches p's memory only between the worker's yields,
+ * through vm_copy_* walking the tables then, so a mapping changed here at
+ * worst fails its copy (USER_EFAULT). A memory job's unmap ends here too. */
 static void finish_quiescent(struct process *p) {
-    if (p->running_mask || p->state != RUNNABLE) return;
-    for (unsigned i = 0; i < USER_THREAD_LIMIT; ++i) {
+    if (!p->quiescing || p->state != RUNNABLE) return;
+    spin_lock(&sched);
+    unsigned busy = p->running_mask;
+    spin_unlock(&sched);
+    if (busy) return;
+    unsigned finished = 0;
+    for (unsigned i = 0; i < p->thread_end; ++i) {
         struct thread *t = &p->threads[i];
         if (t->state != T_QUIESCE) continue;
+        ++finished;
+        /* Ready, unless its call says other, with the rest of its slice. */
         t->state = T_READY;
+        t->resume = true;
         if (t->memory.finish) {
             vm_unmap_end(&p->space, t->memory.address, t->memory.count);
             lower_hints(p, t->memory.address);
@@ -953,32 +882,30 @@ static void finish_quiescent(struct process *p) {
         current = p;
         current_thread = t;
         syscall(p);
-        if (p->space.mapped_pages > p->peak_pages) p->peak_pages = p->space.mapped_pages;
         current = 0;
         current_thread = 0;
     }
+    spin_lock(&sched);
+    p->quiescing -= finished;
+    unsigned mask = claim_idle(waiting_threads(p));
+    spin_unlock(&sched);
+    nudge(mask);
 }
 
-/* One slice of a job. An unmap's last step frees the tables it emptied,
+/* One slice of an unmapping. Its last step frees the tables it emptied,
  * which needs the process quiescent (vm_unmap_end). */
 static void memory_slice(struct process *p, struct thread *t) {
     struct memory_job *job = &t->memory;
     unsigned end = job->count;
     if (end - job->done > MEMORY_SLICE_PAGES) end = job->done + MEMORY_SLICE_PAGES;
-    for (; job->done < end; ++job->done) {
-        user_ptr at = job->address + (user_ptr)job->done * PAGE_SIZE;
-        if (job->unmap) vm_unmap_page(&p->space, at);
-        else vm_fill_reserved(&p->space, at, job->permissions);
-    }
+    for (; job->done < end; ++job->done)
+        vm_unmap_page(&p->space, job->address + (user_ptr)job->done * PAGE_SIZE);
     if (job->done < job->count) return;
-    if (job->unmap) {
-        job->finish = true;
-        t->state = T_QUIESCE;
-        return;
-    }
-    t->context.r[0] = (user_reg)job->address;
-    t->state = T_READY;
-    --p->memory_jobs;
+    job->finish = true;
+    spin_lock(&sched);
+    t->state = T_QUIESCE;
+    ++p->quiescing;
+    spin_unlock(&sched);
 }
 
 /* A slice of each job a turn. A process that stopped keeps its job's
@@ -1016,7 +943,7 @@ static void service_work(void *argument) {
         else
             r[0] = (user_reg)fs_call(&p->files, &p->space, (uint32_t)r[SYSCALL_NUMBER], r[0], r[1],
                                      r[2], r[3]);
-        io_thread->state = T_READY;
+        make_ready(io_thread);
         return;
     }
     /* Close may yield on a durable flush. Keep the address space and handles
@@ -1037,7 +964,7 @@ static void service_work(void *argument) {
                 return;
             }
             bool closed = p->state != RUNNABLE;
-            p->state = FAULTED;
+            set_state(p, FAULTED);
             p->restart = false;
             if (!closed) page_host_start_failed(p->pid - 1);
         } else if (p->state == RUNNABLE) {
@@ -1158,7 +1085,9 @@ static int32_t open_slot(const struct app *app) {
                           .restart = true,
                           .reap_pending = true,
                           .app = app};
+    spin_lock(&sched);
     *link = p;
+    spin_unlock(&sched);
     return (int32_t)pid - 1;
 }
 
@@ -1183,7 +1112,7 @@ int32_t process_web_control(unsigned slot, bool restart) {
     if (restart && !p->app && (!random_ready || !runtime_file_find(browser_program)))
         return USER_ENODEV;
     stop(p);
-    p->state = EXITED;
+    set_state(p, EXITED);
     p->parked = false;
     p->restart = restart;
     if (restart && !page_host_opened(slot, p->app)) {
@@ -1199,7 +1128,7 @@ int32_t process_web_park(unsigned slot) {
     if (!p || p->app || p->parked || p->state != RUNNABLE) return USER_ENODEV;
     network_close_process(p->pid);
     audio_close_process(p->pid);
-    p->state = EXITED;
+    set_state(p, EXITED);
     p->restart = false;
     p->parked = p->reap_pending = true;
     return 0;
@@ -1230,44 +1159,395 @@ bool process_reclaiming(void) {
     return false;
 }
 
-static bool collect(unsigned cpu) {
-    const struct cpu_record *result = cpu_result(cpu);
-    if (!result) {
-        if (cpu_failed(cpu)) panic("secondary CPU kernel exception");
-        return false;
+/* A sleep or a timed wait that has ended makes its thread ready, with the
+ * lock held. An untimed wait's deadline never comes. */
+static void expire(struct thread *t, uint64_t now) {
+    if (now < t->deadline) return;
+    if (t->state == T_SLEEP) t->state = T_READY;
+    else if (t->state == T_WAIT) {
+        t->context.r[0] = (user_reg)USER_ETIMEDOUT;
+        t->state = T_READY;
     }
-    struct process *p = dispatched[cpu].process;
-    struct thread *t = dispatched[cpu].thread;
-    if (!p || !t || t->running_cpu != cpu + 1 || !(p->running_mask & (1u << cpu)))
-        panic("CPU completion ownership corrupt");
-    p->running_mask &= ~(1u << cpu);
-    t->running_cpu = 0;
-    dispatched[cpu].process = 0;
-    dispatched[cpu].thread = 0;
-    /* Close cancels the in-flight syscall as well as its user continuation. */
-    if (p->state == RUNNABLE) {
-        t->runtime = result->runtime;
-        current = p;
-        current_thread = t;
-        handle_trap(&result->trap, result->elapsed);
-        current = 0;
-        current_thread = 0;
-        t->resume = continue_slice && p->state == RUNNABLE && t->state == T_READY && !t->suspended;
-        if (p->state != RUNNABLE) stop(p);
-    }
-    cpu_release(cpu);
-    return true;
 }
 
-/* Sleeps and waits that have ended make their threads ready: once per step,
- * not once per idle CPU and pass. A waiting thread's word was mapped when it
- * began to wait; only a mapping change since (vm_epoch) can have removed it,
- * so the table walk that checks it happens only then. */
-static void wake_expired(struct process *p, uint64_t now, uint64_t epoch) {
-    for (unsigned i = 0; i < USER_THREAD_LIMIT; ++i) {
+/* The thread of p to run next: one still within the slice a call for CPU 0
+ * interrupted first, then any ready one, from where the last one was found.
+ * A sleep or a timed wait that has ended makes its thread ready here too,
+ * between CPU 0's turns (wake_expired). With the lock held. */
+static struct thread *next_ready(struct process *p, uint64_t now) {
+    for (unsigned pass = 0; pass < 2; ++pass)
+        for (unsigned attempt = 0; attempt < p->thread_end; ++attempt) {
+            unsigned index = p->next_thread + attempt;
+            if (index >= p->thread_end) index -= p->thread_end;
+            struct thread *t = &p->threads[index];
+            if (t->running_cpu) continue;
+            if (pass) expire(t, now);
+            if (t->state == T_READY && !t->suspended &&
+                (pass || (t->resume && now < t->slice_deadline))) {
+                p->next_thread = index + 1 < p->thread_end ? index + 1 : 0;
+                return t;
+            }
+        }
+    return 0;
+}
+
+/* Takes a ready thread for the CPU, with the lock held: processes in turn.
+ * Their threads run together, one whose call waits for CPU 0 or a service
+ * aside, until a mapping change or a suspension needs the whole address
+ * space quiescent. No thread runs twice: running_cpu. */
+static bool pick(unsigned cpu, struct cpu_slice *slice) {
+    if (frozen) return false;
+    uint64_t now = time_us();
+    unsigned count = 0;
+    for (struct process *p = processes; p; p = p->next) ++count;
+    for (unsigned checked = 0; checked < count; ++checked) {
+        struct process *p = next_process ? next_process : processes;
+        next_process = p->next ? p->next : processes;
+        if (p->state != RUNNABLE || p->quiescing) continue;
+        struct thread *t = next_ready(p, now);
+        if (!t) continue;
+        if (!t->resume || now >= t->slice_deadline) t->slice_deadline = now + SLICE_US;
+        t->resume = false;
+        t->running_cpu = cpu + 1;
+        p->running_mask |= 1u << cpu;
+        running[cpu].process = p;
+        running[cpu].thread = t;
+        slice->space = &p->space;
+        slice->budget = (uint32_t)(t->slice_deadline - now);
+        return true;
+    }
+    return false;
+}
+
+/* The picked thread is the CPU's: its registers need no lock. */
+static void load_slice(unsigned cpu, struct cpu_slice *slice) {
+    const struct thread *t = running[cpu].thread;
+    slice->context = t->context;
+    slice->runtime = t->runtime;
+}
+
+bool process_slice_begin(unsigned cpu, struct cpu_slice *slice) {
+    spin_lock(&sched);
+    bool found = pick(cpu, slice);
+    if (found) idle_cpus &= ~(1u << cpu);
+    else if (cpu) idle_cpus |= 1u << cpu;
+    spin_unlock(&sched);
+    if (found) load_slice(cpu, slice);
+    return found;
+}
+
+static void save(struct thread *t, const struct cpu_slice *slice) {
+    t->context = slice->trap.context;
+    t->runtime = slice->runtime;
+}
+
+/* The user time the CPU has run p's thread since it last told: to the
+ * process's and the system's counts, with the lock held. */
+static void settle_time(unsigned cpu, struct process *p) {
+    p->cpu_us += running[cpu].us;
+    user_us += running[cpu].us;
+    running[cpu].us = 0;
+}
+
+/* The CPU gives its thread up, with the lock held, the registers saved and
+ * the process's space left: from here another CPU may take the thread, and
+ * CPU 0 may find the process quiescent. */
+static void park(unsigned cpu, struct process *p, struct thread *t) {
+    t->running_cpu = 0;
+    p->running_mask &= ~(1u << cpu);
+    settle_time(cpu, p);
+    running[cpu].process = 0;
+    running[cpu].thread = 0;
+}
+
+static void block(unsigned cpu, struct process *p, struct thread *t, enum thread_state state) {
+    vm_leave();
+    t->state = state;
+    park(cpu, p, t);
+}
+
+/* What a trap makes of its thread. */
+enum outcome {
+    GO_ON,   /* It runs on, if its slice lasts */
+    PARK,    /* Ready, for any CPU */
+    BLOCKED, /* Its call parked it, and holds the lock */
+    KERNEL,  /* A call for CPU 0 */
+    FATAL    /* A trap that ends the process, which CPU 0 does */
+};
+
+/* The calls a thread's own CPU handles: those about the thread, its
+ * process's memory and its threads' waits, which touch no device and no
+ * other process. The registers are the slice's trap. */
+static enum outcome local_call(unsigned cpu, struct process *p, struct thread *t,
+                               struct cpu_slice *slice) {
+    user_reg *r = slice->trap.context.r;
+    uint32_t number = (uint32_t)r[SYSCALL_NUMBER];
+    switch (number) {
+        case SYS_YIELD:
+            r[0] = 0;
+            return PARK;
+        case SYS_SLEEP: {
+            uint32_t us = (uint32_t)r[0];
+            if (us > 1000000) {
+                r[0] = (user_reg)USER_EINVAL;
+                return GO_ON;
+            }
+            r[0] = 0;
+            save(t, slice);
+            spin_lock(&sched);
+            t->deadline = time_us() + us;
+            block(cpu, p, t, T_SLEEP);
+            return BLOCKED;
+        }
+        case SYS_GETPID: r[0] = p->pid; return GO_ON;
+        case SYS_CPU_COUNT: {
+            unsigned mask = smp_online(), count = 0;
+            for (unsigned i = 0; i < CPU_MAX; ++i)
+                if (mask & (1u << i)) ++count;
+            /* CPU 0 keeps to the kernel's services when other CPUs run. */
+            r[0] = count > 1 ? count - 1 : 1;
+            return GO_ON;
+        }
+        case SYS_THREAD_ID: r[0] = t->id; return GO_ON;
+        case SYS_THREAD_TLS:
+            if (r[0] && !vm_accessible(&p->space, r[0], 4, VM_READ)) r[0] = (user_reg)USER_EFAULT;
+            else {
+                /* The CPU loads the slice's runtime before the thread goes on. */
+                slice->runtime.thread_pointer = t->runtime.thread_pointer = r[0];
+                r[0] = 0;
+            }
+            return GO_ON;
+        case SYS_THREAD_INFO: {
+            struct user_thread_info info = {0};
+            spin_lock(&sched);
+            const struct thread *target = (uint32_t)r[0] ? thread_by_id(p, (uint32_t)r[0]) : t;
+            if (target)
+                info = (struct user_thread_info){.id = target->id,
+                                                 .stack = target->stack,
+                                                 .size = target->size,
+                                                 .tls = target->runtime.thread_pointer};
+            spin_unlock(&sched);
+            if (!target) r[0] = (user_reg)USER_ESRCH;
+            else
+                r[0] = vm_copy_to_user(&p->space, r[1], &info, sizeof(info))
+                           ? 0
+                           : (user_reg)USER_EFAULT;
+            return GO_ON;
+        }
+        case SYS_WAIT_WORD:
+        case SYS_WAKE_WORD: {
+            user_ptr address = r[0];
+            uint32_t expected = (uint32_t)r[1], timeout = (uint32_t)r[2];
+            const uint32_t *word = (const uint32_t *)vm_resolve(&p->space, address, VM_READ);
+            if ((address & 3) || !word) {
+                r[0] = (user_reg)USER_EFAULT;
+                return GO_ON;
+            }
+            if (number == SYS_WAKE_WORD) {
+                spin_lock(&sched);
+                unsigned woken = wake_word(p, address, expected);
+                unsigned mask = claim_idle(woken);
+                spin_unlock(&sched);
+                nudge(mask);
+                r[0] = woken;
+                return GO_ON;
+            }
+            /* The word is read under the lock that a waker, having changed
+             * it, takes to look for waiting threads: either this sees the
+             * change, or the waker sees the thread. The page stays while
+             * the thread is on its CPU (needs_quiescence). */
+            save(t, slice);
+            spin_lock(&sched);
+            uint32_t value = __atomic_load_n(word, __ATOMIC_RELAXED);
+            if (value != expected || !timeout) {
+                spin_unlock(&sched);
+                r[0] = (user_reg)(value != expected ? USER_EAGAIN : USER_ETIMEDOUT);
+                return GO_ON;
+            }
+            t->context.r[0] = 0;
+            t->wait_address = address;
+            t->wait_epoch = vm_epoch();
+            t->deadline = timeout == USER_WAIT_FOREVER ? UINT64_MAX : time_us() + timeout;
+            block(cpu, p, t, T_WAIT);
+            return BLOCKED;
+        }
+        case SYS_CLOCK: {
+            uint32_t clock = (uint32_t)r[0];
+            if (clock > 3) {
+                r[0] = (user_reg)USER_EINVAL;
+                return GO_ON;
+            }
+            uint64_t value = time_us();
+            if (clock == 1) {
+                if (!system_clock_read(&value)) {
+                    r[0] = (user_reg)USER_ENODEV;
+                    return GO_ON;
+                }
+            } else if (clock == 2) {
+                /* With this thread's time so far; its siblings' on other
+                 * CPUs since they last parked comes when they do. */
+                spin_lock(&sched);
+                settle_time(cpu, p);
+                value = p->cpu_us;
+                spin_unlock(&sched);
+            } else if (clock == 3) value = t->cpu_us;
+            r[0] = vm_copy_to_user(&p->space, r[1], &value, 8) ? 0 : (user_reg)USER_EFAULT;
+            return GO_ON;
+        }
+        case SYS_VM_MAP:
+            spin_lock(&p->space.ranges);
+            r[0] = (user_reg)memory_call(p, number, r[0], (uint32_t)r[1], (uint32_t)r[2]);
+            spin_unlock(&p->space.ranges);
+            return GO_ON;
+        case SYS_VM_CHECK:
+            r[0] = (user_reg)memory_call(p, number, r[0], (uint32_t)r[1], (uint32_t)r[2]);
+            return GO_ON;
+        case SYS_VM_ALLOC_RANGE: {
+            user_ptr lower = r[0], upper = r[1];
+            unsigned count = (uint32_t)r[2], flags = (uint32_t)r[3] & 7u;
+            unsigned shift = (uint32_t)r[3] >> USER_MAP_ALIGN_SHIFT;
+            bool jit = jit_window(p, lower, upper);
+            if (((lower < USER_HEAP_BASE || upper > USER_HEAP_END) && !jit) || lower >= upper ||
+                ((lower | upper) & (PAGE_SIZE - 1)) || !count ||
+                count > (upper - lower) / PAGE_SIZE || shift > USER_MAP_ALIGN_MAX ||
+                (((uint32_t)r[3] >> 3) & ((1u << (USER_MAP_ALIGN_SHIFT - 3)) - 1)) ||
+                ((flags & 6) == 6 && !jit) || (flags && !(flags & VM_READ))) {
+                r[0] = (user_reg)USER_EINVAL;
+                return GO_ON;
+            }
+            spin_lock(&p->space.ranges);
+            user_ptr address = place(p, count, 1u << shift, lower, upper, flags);
+            spin_unlock(&p->space.ranges);
+            r[0] = address ? address : (user_reg)USER_ENOMEM;
+            return GO_ON;
+        }
+        case SYS_MEMORY_INFO: {
+            unsigned mapped = p->space.mapped_pages;
+            unsigned available = mapped < USER_PAGE_QUOTA ? USER_PAGE_QUOTA - mapped : 0;
+            if (available > pages_available()) available = pages_available();
+            struct user_memory_info info = {PAGE_SIZE, mapped, p->peak_pages, USER_PAGE_QUOTA,
+                                            available};
+            r[0] =
+                vm_copy_to_user(&p->space, r[0], &info, sizeof(info)) ? 0 : (user_reg)USER_EFAULT;
+            return GO_ON;
+        }
+        case SYS_SURFACE_WIDTH: r[0] = page_host_surface_width(); return GO_ON;
+        default: return KERNEL;
+    }
+}
+
+enum cpu_next process_slice_end(unsigned cpu, struct cpu_slice *slice, bool chain) {
+    struct process *p = running[cpu].process;
+    struct thread *t = running[cpu].thread;
+    if (!p || !t || t->running_cpu != cpu + 1) panic("CPU slice ownership corrupt");
+    const struct cpu_trap *trap = &slice->trap;
+    t->cpu_us += slice->elapsed;
+    running[cpu].us += slice->elapsed;
+    /* Close cancels a thread's call with its process; the timer (6) only
+     * ends the slice; the first touch of a lazy page takes it. */
+    enum outcome outcome = PARK;
+    if (p->state == RUNNABLE) {
+        if (trap->vector == 2) outcome = local_call(cpu, p, t, slice);
+        else if (arch_trap_unmapped(trap) && vm_fault(&p->space, trap->address)) outcome = GO_ON;
+        else if (trap->vector != 6) outcome = FATAL;
+    }
+    if (outcome == GO_ON) {
+        if (p->space.mapped_pages > p->peak_pages) p->peak_pages = p->space.mapped_pages;
+        /* On within its slice, unless CPU 0 waits for the process's threads
+         * to stop (finish_quiescent) or has stopped it. */
+        uint64_t now = time_us();
+        if (now < t->slice_deadline && !p->quiescing && p->state == RUNNABLE && !frozen) {
+            slice->budget = (uint32_t)(t->slice_deadline - now);
+            return CPU_NEXT_SAME;
+        }
+    }
+    if (outcome != BLOCKED) {
+        save(t, slice);
+        vm_leave();
+        spin_lock(&sched);
+        if ((outcome == KERNEL || outcome == FATAL) && p->state == RUNNABLE) {
+            t->state = T_CALL;
+            t->fault = outcome == FATAL;
+            ++p->calls;
+        }
+        /* A thread stopped within its slice has the rest of it first. */
+        t->resume = outcome == GO_ON;
+        park(cpu, p, t);
+    }
+    bool next = chain && pick(cpu, slice);
+    /* Another CPU may take the thread this one leaves ready. */
+    unsigned mask = t->state == T_READY && running[cpu].thread != t ? claim_idle(1) : 0;
+    if (!next && cpu) idle_cpus |= 1u << cpu;
+    spin_unlock(&sched);
+    nudge(mask);
+    if (!next) return CPU_NEXT_NONE;
+    load_slice(cpu, slice);
+    return CPU_NEXT_THREAD;
+}
+
+/* A thread's trap that its CPU left for CPU 0. A thread whose process the
+ * trap ends is done. */
+static void kernel_call(struct process *p, struct thread *t) {
+    if (t->fault) {
+        t->state = T_DONE;
+        set_state(p, FAULTED);
+        stop(p);
+        return;
+    }
+    if (needs_quiescence(t->context.r)) {
+        spin_lock(&sched);
+        t->state = T_QUIESCE;
+        ++p->quiescing;
+        spin_unlock(&sched);
+        finish_quiescent(p);
+        return;
+    }
+    current = p;
+    current_thread = t;
+    syscall(p);
+    current = 0;
+    current_thread = 0;
+    if (p->state != RUNNABLE) {
+        t->state = T_DONE;
+        stop(p);
+    } else if (t->state == T_CALL) {
+        t->resume = true;
+        make_ready(t);
+    }
+}
+
+/* A turn of the loop is 20-40 us, and a thread whose call needs CPU 0 waits
+ * for it: the loop comes here between its other work (process_turnaround). */
+static void kernel_calls(void) {
+    for (struct process *p = processes; p; p = p->next) {
+        if (!p->calls) continue;
+        for (unsigned i = 0; i < p->thread_end; ++i) {
+            struct thread *t = &p->threads[i];
+            if (t->state != T_CALL) continue;
+            spin_lock(&sched);
+            bool take = t->state == T_CALL;
+            if (take) {
+                --p->calls;
+                /* Its process has stopped since: the call goes with it. */
+                if (p->state != RUNNABLE) {
+                    t->state = T_DONE;
+                    take = false;
+                }
+            }
+            spin_unlock(&sched);
+            if (take) kernel_call(p, t);
+        }
+    }
+}
+
+/* Sleeps and waits that have ended make their threads ready, with the lock
+ * held. A waiting thread's word was mapped when it began to wait; only a
+ * mapping change since (vm_epoch) can have removed it, so the table walk
+ * that checks it happens only then. Returns the threads waiting for a CPU. */
+static unsigned wake_expired(struct process *p, uint64_t now, uint64_t epoch) {
+    for (unsigned i = 0; i < p->thread_end; ++i) {
         struct thread *t = &p->threads[i];
         if (t->running_cpu) continue;
-        if (t->state == T_SLEEP && now >= t->deadline) t->state = T_READY;
         if (t->state == T_GPU) {
             if (gpu_client_passed(p->gpu, t->gpu_fence)) t->context.r[0] = 0;
             else if (now >= t->deadline) t->context.r[0] = (user_reg)USER_ETIMEDOUT;
@@ -1275,83 +1555,50 @@ static void wake_expired(struct process *p, uint64_t now, uint64_t epoch) {
             t->state = T_READY;
             continue;
         }
-        if (t->state != T_WAIT) continue;
-        if (t->wait_epoch != epoch) {
+        if (t->state == T_WAIT && t->wait_epoch != epoch) {
             t->wait_epoch = epoch;
-            if (!vm_resolve(&p->space, t->wait_address, VM_READ)) {
+            if (!vm_allows(&p->space, t->wait_address, VM_READ)) {
                 t->context.r[0] = (user_reg)USER_EFAULT;
                 t->state = T_READY;
                 continue;
             }
         }
-        if (t->deadline != UINT64_MAX && now >= t->deadline) {
-            t->context.r[0] = (user_reg)USER_ETIMEDOUT;
-            t->state = T_READY;
-        }
+        expire(t, now);
     }
+    return waiting_threads(p);
 }
 
-/* The thread of p to run next: one still within the slice a syscall
- * interrupted first, then any ready one, from where the last one was found. */
-static struct thread *next_ready(struct process *p, uint64_t now) {
-    for (unsigned pass = 0; pass < 2; ++pass)
-        for (unsigned attempt = 0; attempt < USER_THREAD_LIMIT; ++attempt) {
-            unsigned index = (p->next_thread + attempt) % USER_THREAD_LIMIT;
-            struct thread *t = &p->threads[index];
-            if (!t->running_cpu && t->state == T_READY && !t->suspended &&
-                (pass || (t->resume && now < t->slice_deadline))) {
-                p->next_thread = (index + 1) % USER_THREAD_LIMIT;
-                return t;
-            }
-        }
-    return 0;
-}
-
-static void dispatch(unsigned cpu, uint64_t now) {
-    if (!cpu_idle(cpu)) return;
-    unsigned count = 0;
-    for (struct process *p = processes; p; p = p->next) ++count;
-    for (unsigned checked = 0; checked < count; ++checked) {
-        struct process *p = next_process ? next_process : processes;
-        next_process = p->next ? p->next : processes;
-        /* CPU 0 still owns all kernel services. Independent user threads can
-         * run together, a service request included, until a mapping change or
-         * a suspension needs the whole address space quiescent. Never
-         * dispatch one thread twice. */
-        if (p->state != RUNNABLE || quiescence_pending(p)) continue;
-        struct thread *t = next_ready(p, now);
-        if (!t) continue;
-        if (!t->resume || now >= t->slice_deadline) t->slice_deadline = now + 5000;
-        t->resume = false;
-        t->running_cpu = cpu + 1;
-        p->running_mask |= 1u << cpu;
-        dispatched[cpu].process = p;
-        dispatched[cpu].thread = t;
-        now = time_us();
-        unsigned budget = now < t->slice_deadline ? (unsigned)(t->slice_deadline - now) : 1;
-        cpu_submit(cpu, &p->space, &t->context, &t->runtime, budget);
-        return;
+/* CPU 0's turn at the scheduler: the waits that ended, and a nudge for an
+ * idle CPU for each thread that waits for one, whatever made it ready.
+ * While every CPU is busy, each finds its next thread by itself, and this
+ * looks once a millisecond. */
+static void schedule(void) {
+    static uint64_t last;
+    if (!processes) return;
+    uint64_t now = time_us();
+    if (smp_online() != 1 && !idle_cpus && now - last < 1000) return;
+    last = now;
+    uint64_t epoch = vm_epoch();
+    unsigned waiting = 0;
+    for (struct process *p = processes; p; p = p->next) {
+        if (p->state != RUNNABLE) continue;
+        spin_lock(&sched);
+        waiting += wake_expired(p, now, epoch);
+        spin_unlock(&sched);
     }
+    if (!waiting) return;
+    spin_lock(&sched);
+    unsigned mask = frozen ? 0 : claim_idle(waiting);
+    spin_unlock(&sched);
+    nudge(mask);
 }
 
-/* Gives idle CPUs to ready threads: CPU 0 alone while no worker is online
- * (first 0), else the workers in turn from first. */
-static void dispatch_idle(unsigned first) {
-    if (frozen || !processes) return;
-    unsigned cpus = first ? CPU_MAX - 1 : 1, order[CPU_MAX];
-    bool idle = false;
-    for (unsigned i = 0; i < cpus; ++i) {
-        order[i] = first ? 1 + (first - 1 + i) % (CPU_MAX - 1) : 0;
-        idle = idle || cpu_idle(order[i]);
-    }
-    if (!idle) return;
-    uint64_t now = time_us(), epoch = vm_epoch();
-    for (struct process *p = processes; p; p = p->next)
-        if (p->state == RUNNABLE) wake_expired(p, now, epoch);
-    for (unsigned i = 0; i < cpus; ++i) dispatch(order[i], now);
+uint64_t process_user_us(void) {
+    spin_lock(&sched);
+    uint64_t us = user_us;
+    spin_unlock(&sched);
+    return us;
 }
-
-uint64_t process_user_us(void) { return user_us; }
 
 bool process_active(void) {
     for (struct process *p = processes; p; p = p->next)
@@ -1359,10 +1606,12 @@ bool process_active(void) {
     return false;
 }
 
-/* After dispatch, a worker can complete a syscall at any time. Keep polling
- * while it owns a thread, while a kernel job can advance, or while a GPU
+/* A thread on another CPU can leave a call for CPU 0 at any time. Keep
+ * polling while one runs, while a kernel job can advance, or while a GPU
  * fence needs checking. Otherwise sleep up to the next thread deadline or
- * device poll, whichever comes first. */
+ * device poll, whichever comes first. Without the lock: a process none of
+ * whose threads runs changes only here, on CPU 0, and one that starts
+ * meanwhile had a ready thread or a deadline that this saw. */
 uint32_t process_idle_us(uint32_t poll_us) {
     if (kernel_io_busy()) return 0;
     uint64_t deadline = UINT64_MAX;
@@ -1387,23 +1636,19 @@ uint32_t process_idle_us(uint32_t poll_us) {
 
 /* Standby: no user thread starts a slice; running slices end within 5 ms.
  * Kernel services, including I/O already submitted, keep running. */
-void process_freeze(bool freeze) { frozen = freeze; }
+void process_freeze(bool freeze) {
+    spin_lock(&sched);
+    frozen = freeze;
+    spin_unlock(&sched);
+}
 
-/* A turn of the loop is 20-40 us and a thread waited for one at each end of
- * every system call, 5% of YouTube's main thread on the Nexus 5. */
 void process_turnaround(void) {
-    if (smp_online() == 1) return; /* CPU 0 runs slices only in process_step */
-    bool collected = false;
-    for (unsigned cpu = 1; cpu < CPU_MAX; ++cpu) collected = collect(cpu) || collected;
-    if (!collected) return;
+    kernel_calls();
     for (struct process *p = processes; p; p = p->next) finish_quiescent(p);
-    dispatch_idle(next_cpu);
 }
 
 void process_step(void) {
     process_turnaround();
-    for (unsigned cpu = 0; cpu < CPU_MAX; ++cpu) collect(cpu);
-    for (struct process *p = processes; p; p = p->next) finish_quiescent(p);
     memory_step();
     network_poll();
     gpu_client_poll();
@@ -1415,12 +1660,11 @@ void process_step(void) {
         random_ready = entropy_available();
         page_host_entropy_status(random_ready, entropy_error());
     }
-    if (smp_online() == 1) {
-        dispatch_idle(0);
-        collect(0);
-        return;
-    }
-    unsigned first = next_cpu;
-    next_cpu = next_cpu % (CPU_MAX - 1) + 1;
-    dispatch_idle(first);
+    for (unsigned cpu = 1; cpu < CPU_MAX; ++cpu)
+        if (cpu_failed(cpu)) panic("secondary CPU kernel exception");
+    schedule();
+    if (smp_online() != 1) return;
+    /* Alone, CPU 0 runs the threads too, a slice a turn. */
+    cpu_run_local();
+    process_turnaround();
 }

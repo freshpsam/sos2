@@ -14,22 +14,21 @@ page on SOS2's own kernel, with no Linux.
 
 ## Using it
 
-- The desktop is the browser shell: **WI-FI** and **REMOTE** on its top bar
-  with the status beside them, an address field, the open pages as cards,
+- The desktop is the browser shell: **WI-FI** on its top bar with the
+  status beside it, an address field, the open pages as cards,
   the system programs **FILER** and **UPDATER** above a dock with the apps,
   and a touch keyboard.
-- **FILER** opens the [file explorer and text editor](docs/filer.md), which
-  sees the whole file system.
+- **FILER** opens the file explorer and text editor, which sees the whole
+  file system.
 - VNC starts automatically. To connect from the same network, use the
-  address on the **WI-FI** screen and the password on the desktop's top
-  bar. An installed device keeps its password across restarts. Tap the
-  password to turn VNC off. [Remote desktop](docs/architecture.md#remote-desktop).
+  address and the password on the **WI-FI** screen. An installed device
+  keeps its password across restarts. Tap the password to turn VNC off. [Remote desktop](docs/architecture.md#remote-desktop).
 - Screens are landscape and 480 pixels tall. Hold the phones and the tablet
   sideways, top to the left.
 - Each page or app is an isolated process. Its top bar has **Close**,
-  **Home**, **Back**, the title, the UTC time and the battery. Home shows the
-  desktop; Back never goes back to it. In QEMU they are Alt+Home and
-  Alt+Left. The power button toggles standby.
+  **Home**, the title, the UTC time and the battery. Home shows the desktop
+  (Alt+Home in QEMU). A web page also has a side bar on the left with
+  **Back** and **Refresh**. The power button toggles standby.
 - Pages get HTML, CSS, JavaScript, images, Latin text and emoji over
   verified HTTPS, with cookies and web storage. They draw on the CPU, or on
   the GPU: [virgl](docs/gpu.md) in QEMU, the Nexus 5's Adreno. WebGL 1 and 2
@@ -111,6 +110,5 @@ of board with `tools/build.mk`'s family macros: `SOS2_DEVICE`, `SOS2_PHONE`,
   USB link and the hardware.
 - [x64](docs/x64.md): QEMU's microvm and PCs; [x86](docs/x86.md): the v86
   emulator.
-- [Filer](docs/filer.md): the file explorer and text editor.
 - [Rabbit](docs/rabbit.md): the Rabbit app's prompt and language.
 - [Roadmap](docs/roadmap.md): open work.

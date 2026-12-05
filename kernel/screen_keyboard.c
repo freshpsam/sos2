@@ -63,7 +63,7 @@ static bool key_at(unsigned id, bool symbols, bool shift, struct screen_key *key
             key->x = 412;
             key->w = 64;
             key->code = 14;
-            strcpy(key->label, "BACK");
+            strcpy(key->label, "DELETE");
         } else {
             key->x = 76 + (col - 1) * 48;
             key->w = 40;

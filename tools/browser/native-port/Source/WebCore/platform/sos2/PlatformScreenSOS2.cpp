@@ -1,4 +1,5 @@
 #include "config.h"
+#include "PlatformScreenSOS2.h"
 #include "PlatformScreen.h"
 #include "DestinationColorSpace.h"
 #include "FloatRect.h"
@@ -6,13 +7,15 @@
 #include <sos2/services.h>
 
 namespace WebCore {
-// The screen is the page viewport below the desktop header, so screen.height,
-// device-height media queries and innerHeight agree. Its width is the
-// screen's, which keeps it for the whole boot.
-static FloatRect pageScreen() {
-    static const float width = sos2_surface_width();
-    return {0, 0, width, WEB_HEIGHT};
-}
+// The screen is the page's view, so screen.width and screen.height, the
+// device-width and device-height media queries, and innerWidth and
+// innerHeight agree. The browser program gives the view's width
+// (setScreenWidthSOS2) before it creates its page.
+static float viewWidth;
+
+void setScreenWidthSOS2(unsigned width) { viewWidth = width; }
+
+static FloatRect pageScreen() { return {0, 0, viewWidth, WEB_HEIGHT}; }
 
 int screenDepth(Widget *) { return 24; }
 

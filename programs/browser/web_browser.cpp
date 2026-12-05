@@ -26,6 +26,7 @@ static String pendingBack;
 static URL firstURL;
 static bool forcePublish = false;
 static user_browser_state previous{};
+static bool backAvailable = false;
 
 static bool valid(const URL &url) {
     return url.isValid() && (url.protocolIsInHTTPFamily() || url.isAboutBlank()) &&
@@ -82,29 +83,55 @@ static bool canGoBack(const URL &current) {
     return history.size() > 1 || (pendingBack.isEmpty() && current != history.last());
 }
 
+static void load(WebCore::LocalFrame &frame, URL &&target) {
+    failedURL = {};
+    frame.loader().load(
+        WebCore::FrameLoadRequest(frame, WebCore::ResourceRequest(WTF::move(target))));
+}
+
+bool browserCanGoBack() { return backAvailable; }
+
+void browserBack(WebCore::Page &page) {
+    auto frame = page.localMainFrame();
+    if (!frame || !frame->document()) return;
+    auto current = displayedURL(*frame);
+    if (!canGoBack(current)) return;
+    // An unfinished/failed new navigation has not entered the history yet.
+    // Return to its predecessor without discarding that predecessor too.
+    if (!pendingBack.isEmpty() || current == history.last()) history.removeLast();
+    URL target = history.last();
+    pendingBack = target.string();
+    load(*frame, WTF::move(target));
+}
+
+void browserReload(WebCore::Page &page) {
+    auto frame = page.localMainFrame();
+    if (!frame || !frame->document()) return;
+    // A loaded page reloads (a plain load of an address with a fragment
+    // would only scroll to it). One that failed or is still loading is
+    // tried again, and a form's result is fetched without sending the
+    // form again.
+    auto *provisional = frame->loader().provisionalDocumentLoader();
+    auto *loader = frame->loader().documentLoader();
+    if (failedURL.isEmpty() && !(provisional && !provisional->url().isAboutBlank()) && loader &&
+        loader->request().httpMethod() == "GET"_s) {
+        frame->loader().reload();
+        return;
+    }
+    URL target = displayedURL(*frame);
+    if (valid(target)) load(*frame, WTF::move(target));
+}
+
 void handleBrowserCommands(WebCore::Page &page) {
     user_browser_command command{};
     if (sos2_browser_command(&command) <= 0) return;
     forcePublish = true;
     auto frame = page.localMainFrame();
-    if (!frame || !frame->document()) return;
-    URL target;
-    if (command.action == BROWSER_BACK) {
-        auto current = displayedURL(*frame);
-        if (!canGoBack(current)) return;
-        // An unfinished/failed new navigation has not entered the history yet.
-        // Return to its predecessor without discarding that predecessor too.
-        if (!pendingBack.isEmpty() || current == history.last()) history.removeLast();
-        target = history.last();
-        pendingBack = target.string();
-    } else if (command.action == BROWSER_NAVIGATE) {
-        target = URL(String::fromUTF8(command.url));
-        if (!valid(target)) return;
-        pendingBack = {};
-    } else return;
-    failedURL = {};
-    frame->loader().load(
-        WebCore::FrameLoadRequest(*frame, WebCore::ResourceRequest(WTF::move(target))));
+    if (!frame || !frame->document() || command.action != BROWSER_NAVIGATE) return;
+    URL target(String::fromUTF8(command.url));
+    if (!valid(target)) return;
+    pendingBack = {};
+    load(*frame, WTF::move(target));
 }
 
 void publishBrowserState(WebCore::Page &page) {
@@ -112,7 +139,7 @@ void publishBrowserState(WebCore::Page &page) {
     if (!frame || !frame->document()) return;
     user_browser_state state{};
     URL url = displayedURL(*frame);
-    if (canGoBack(url)) state.flags |= BROWSER_CAN_GO_BACK;
+    backAvailable = canGoBack(url);
     auto encoded = url.string().utf8(), title = frame->document()->title().utf8();
     if (encoded.length() <= BROWSER_URL_MAX) memcpy(state.url, encoded.data(), encoded.length());
     size_t length = std::min<size_t>(title.length(), BROWSER_TITLE_MAX);

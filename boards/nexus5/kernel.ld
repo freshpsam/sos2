@@ -36,11 +36,12 @@ SECTIONS
         __bss_start = .;
         __cpu_private_start = .;
         *(.cpu_private)
-        /* Cached as well: the scheduler's, page allocator's, network stack's,
-         * audio mixer's, GPU service's and CPU clock's state, which CPU 0
-         * alone uses and no device reads (virtio-net's and virtio-snd's queues
-         * stay uncached; the GPU's ring, tables and copies are pages of their
-         * own). */
+        /* Cached as well: the scheduler's and page allocator's state, which
+         * every CPU uses under their locks (include/spinlock.h), and the
+         * network stack's, audio mixer's, GPU service's and CPU clock's,
+         * which CPU 0 alone uses; no device reads them (virtio-net's and
+         * virtio-snd's queues stay uncached; the GPU's ring, tables and copies
+         * are pages of their own). */
         *kernel/protection/page_alloc.o(.bss .bss.* COMMON)
         *kernel/protection/process.o(.bss .bss.* COMMON)
         *kernel/protection/gpu_adreno.o(.bss .bss.* COMMON)

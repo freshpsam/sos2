@@ -424,8 +424,9 @@ bool LayerCompositor::moveCover(CompositingLayer &layer, const IntRect &cover) {
         if (!kept.isEmpty()) {
             IntSize delta = old.location() - cover.location();
             scrollPixels(static_cast<uint32_t *>(layer.m_backing.getPixels()), cover.width(),
-                         cover.height(), {0, 0, unsigned(cover.width()), unsigned(cover.height())},
-                         delta.width(), delta.height());
+                         cover.width(), cover.height(),
+                         {0, 0, unsigned(cover.width()), unsigned(cover.height())}, delta.width(),
+                         delta.height());
         }
     } else {
         uint64_t bytes = uint64_t(cover.width()) * cover.height() * 4;

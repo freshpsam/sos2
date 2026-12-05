@@ -21,17 +21,17 @@ bool pages_init(void *start, size_t size);
 /* Takes a gap between stretches of RAM out of the pool, before any allocation
  * there. */
 bool pages_withhold(void *start, size_t size);
+/* Zeroed pages. Any CPU may allocate and free, under the pool's lock
+ * (include/spinlock.h). */
 void *pages_alloc(unsigned count, unsigned alignment_pages);
 /* Like pages_alloc but not zeroed: the caller overwrites every byte. */
 void *pages_reserve(unsigned count, unsigned alignment_pages);
 bool pages_free(void *start, unsigned count);
 unsigned pages_available(void);
-/* Single pages promised to a mapping that installs them later (vm.h): taken
- * out of pages_available now, so that no other allocation can use them up,
- * and allocated (zeroed) one at a time. */
-bool pages_promise(unsigned count);
-void pages_unpromise(unsigned count);
-void *pages_alloc_promised(void);
+/* Free memory is short below this, 64 MiB: the page host parks a web page
+ * (page_host.c), ARM32 commits first touches a page at a time instead of a
+ * megabyte (arch/arm32/mmu.c), and WebKit drops its caches. */
+#define PAGES_SHORT (64u * 1024 * 1024 / PAGE_SIZE)
 /* count single pages that lie in one run aligned to count, a power of two,
  * from the pool's top, away from where single pages are taken; not zeroed,
  * each freed alone. pages_zero zeroes one through its uncached alias. */

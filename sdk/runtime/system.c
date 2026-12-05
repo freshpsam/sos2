@@ -187,8 +187,6 @@ int sos2_input_method(int enabled) {
     return sos2_result(call(SYS_INPUT_METHOD, (unsigned)enabled, 0));
 }
 
-int sos2_back_key(int enabled) { return sos2_result(call(SYS_BACK_KEY, (unsigned)enabled, 0)); }
-
 int sos2_haptic_tap(void) { return sos2_result(call(SYS_HAPTIC_TAP, 0, 0)); }
 
 int sos2_update(unsigned op, void *data, uint32_t size) {

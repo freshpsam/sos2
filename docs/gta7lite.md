@@ -125,7 +125,7 @@ flashed.
 A USB keyboard, a mouse, or a wireless receiver for both works in the USB-C
 port, directly or through an OTG adapter (untried on the tablet): one device
 at a time, without hubs. The status lines say why one does not work (USB
-DEVICE UNAVAILABLE).
+DEVICE FAILED).
 
 The MT6370's Type-C controller sets the port's roles (`typec.c`). While a
 charger or computer powers the tablet, the port stays the sink LK left;
@@ -171,9 +171,9 @@ as LK set it.
   sent at every boot. One 108-byte report is read per rising edge of its
   interrupt line (GPIO 10), latched in EINT 10 and polled. The first finger
   down is the pointer.
-- **Keys** (`keys.c`): there is no Home or Back key; the top bar's **HOME**
-  and **BACK** stand in. Volume Up is the keypad's KPCOL0 (GPIO 93), Volume
-  Down the MT6357's home key. They step the volume of the output in use,
+- **Keys** (`keys.c`): there is no Home key; the top bar's **HOME** stands
+  in. Volume Up is the keypad's KPCOL0 (GPIO 93), Volume Down the MT6357's
+  home key. They step the volume of the output in use,
   repeating after half a second when held. The header shows the level for
   2 s as a bar: white for the speakers, green for headphones.
 - **PMIC and battery** (`pmic.c`): the MT6357, through the PMIC wrapper LK

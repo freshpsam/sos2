@@ -135,7 +135,7 @@ partition. `reboot-bootloader`, then the stock bootloader's `fastboot boot` or
 A USB keyboard, a mouse, or a wireless receiver for both works in a micro-USB
 OTG adapter (`boards/nexus5/usb_host.c`), one device at a time, without hubs;
 not yet tried on the phone. The status lines say why one does not work (USB
-DEVICE UNAVAILABLE). The adapter grounds the ID pin, which the PM8941 reports
+DEVICE FAILED). The adapter grounds the ID pin, which the PM8941 reports
 (read every 50 ms). Unless a powered OTG cable brings VBUS, the BQ24192
 charger boosts onto it (its OTG pin is PM8941 GPIO 35). The ChipIdea
 controller, taken from the fastboot link when no computer uses it, then runs
@@ -386,7 +386,6 @@ minutes. The cable remained plugged in. The probe supplied the absent-VBUS
 signal to the standby driver and verified that both USB controller clocks
 were off. CPU 0's empty-desktop loop fell from 37,850 to 127 passes per
 second. CPU 0 spent 99.0% of the optimized interval in timed waits.
-[Settled samples and calibration readings](nexus5-power.csv).
 
 ## Not yet
 

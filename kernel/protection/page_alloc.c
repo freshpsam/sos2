@@ -1,6 +1,7 @@
 #include "page_alloc.h"
 #include "platform.h"
 #include "boot_progress.h"
+#include "spinlock.h"
 
 /* Each run's first entry holds its length: an allocation's, or with WITHHELD
  * a gap between the pool's stretches of RAM. The rest of a run hold INTERIOR.
@@ -10,8 +11,11 @@
 #define INTERIOR UINT32_MAX
 
 static uintptr_t pool;
-static unsigned capacity, available, promised, first_free;
+static unsigned capacity, available, first_free;
 static uint32_t allocations[PAGE_POOL_PAGES];
+/* Any CPU allocates and frees: a thread's first touch of a page commits it on
+ * the CPU that runs the thread (include/vm.h). Pages are zeroed outside it. */
+static struct spinlock lock SPINLOCK_DATA;
 
 bool pages_init(void *start, size_t size) {
     if (!start || ((uintptr_t)start & (PAGE_SIZE - 1)) || !size || size % PAGE_SIZE ||
@@ -19,7 +23,6 @@ bool pages_init(void *start, size_t size) {
         return false;
     pool = (uintptr_t)start;
     capacity = available = (unsigned)(size / PAGE_SIZE);
-    promised = 0;
     first_free = 0;
     memset(allocations, 0, sizeof(allocations));
     return true;
@@ -53,7 +56,7 @@ bool pages_withhold(void *start, size_t size) {
     return true;
 }
 
-void *pages_reserve(unsigned count, unsigned alignment) {
+static void *reserve(unsigned count, unsigned alignment) {
     if (!count || count > available || !alignment || (alignment & (alignment - 1)) ||
         alignment > PAGE_POOL_PAGES)
         return 0;
@@ -77,6 +80,13 @@ void *pages_reserve(unsigned count, unsigned alignment) {
         return (void *)(pool + (uintptr_t)i * PAGE_SIZE);
     }
     return 0;
+}
+
+void *pages_reserve(unsigned count, unsigned alignment) {
+    spin_lock(&lock);
+    void *pages = reserve(count, alignment);
+    spin_unlock(&lock);
+    return pages;
 }
 
 /* Zeroes whole pages through the pool's uncached alias. On ARM32 in 32-byte
@@ -123,11 +133,15 @@ bool pages_free(void *start, unsigned count) {
     uintptr_t address = (uintptr_t)start;
     if (!count || address < pool || (address - pool) % PAGE_SIZE) return false;
     uintptr_t index = (address - pool) / PAGE_SIZE;
-    if (index >= capacity || count > capacity - index || allocations[index] != count) return false;
-    for (unsigned n = 0; n < count; ++n) allocations[index + n] = 0;
-    if (index < first_free) first_free = (unsigned)index;
-    available += count;
-    return true;
+    spin_lock(&lock);
+    bool owned = index < capacity && count <= capacity - index && allocations[index] == count;
+    if (owned) {
+        for (unsigned n = 0; n < count; ++n) allocations[index + n] = 0;
+        if (index < first_free) first_free = (unsigned)index;
+        available += count;
+    }
+    spin_unlock(&lock);
+    return owned;
 }
 
 unsigned pages_available(void) { return available; }
@@ -135,39 +149,19 @@ unsigned pages_available(void) { return available; }
 void pages_zero(void *page) { zero_pages(page, PAGE_SIZE); }
 
 void *pages_reserve_run(unsigned count) {
-    if (!count || (count & (count - 1)) || count > available || count > capacity) return 0;
+    if (!count || (count & (count - 1))) return 0;
+    void *run = 0;
+    spin_lock(&lock);
     uintptr_t base = pool / PAGE_SIZE, top = (base + capacity) & ~(uintptr_t)(count - 1);
-    for (; top >= base + count; top -= count) {
+    for (; count <= available && top >= base + count; top -= count) {
         unsigned index = (unsigned)(top - count - base), n = count;
         while (n && !allocations[index + n - 1]) --n;
         if (n) continue;
         for (; n < count; ++n) mark(index + n, 1, 1);
         advance_first_free();
-        return (void *)(pool + (uintptr_t)index * PAGE_SIZE);
+        run = (void *)(pool + (uintptr_t)index * PAGE_SIZE);
+        break;
     }
-    return 0;
-}
-
-/* available plus promised pages are free, so while a promise is out a single
- * page can always be found for it. */
-bool pages_promise(unsigned count) {
-    if (count > available) return false;
-    available -= count;
-    promised += count;
-    return true;
-}
-
-void pages_unpromise(unsigned count) {
-    if (count > promised) panic("page promise accounting");
-    promised -= count;
-    available += count;
-}
-
-void *pages_alloc_promised(void) {
-    if (!promised) return 0;
-    --promised;
-    ++available;
-    void *page = pages_alloc(1, 1);
-    if (!page) panic("promised page missing");
-    return page;
+    spin_unlock(&lock);
+    return run;
 }

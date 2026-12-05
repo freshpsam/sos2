@@ -3,7 +3,7 @@ target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/http_parser.c
 target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/http2_session.cpp")
 target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_state.cpp" "${SOS2_ROOT}/programs/browser/web_storage.cpp")
 target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_workers.cpp")
-target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_browser.cpp" "${SOS2_ROOT}/programs/browser/web_compositor.cpp")
+target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_browser.cpp" "${SOS2_ROOT}/programs/browser/web_compositor.cpp" "${SOS2_ROOT}/programs/browser/web_bar.cpp")
 if (USE_MIMALLOC)
     # Replaces the C library's malloc family with mimalloc (see web_malloc.c).
     target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_malloc.c")

@@ -26,9 +26,9 @@ reboot.
    tap **Connect**. The header shows the time once the network gives it.
 3. Enter an address such as `https://example.com/` and tap **Open**.
 
-Hold the phone sideways, top on the left; the upper key on the right is then
-Back. If the CPU-jitter random generator fails its self-test, pages, Wi-Fi and
-HTTPS stay unavailable.
+Hold the phone sideways, top on the left; the middle key on the right is
+then Home. If the CPU-jitter random generator fails its self-test, pages,
+Wi-Fi and HTTPS stay unavailable.
 
 ## Wi-Fi
 
@@ -176,8 +176,9 @@ failure stops storage for the boot; writes are never retried.
   WCN3620 Wi-Fi; the eMMC; an optional Adreno 306; the [loudspeaker](#sound).
   All four cores start; one that does not is skipped.
 - **Keys:** Menu, Home and Back come through the touch controller below the
-  display; Menu is unused. Volume Up (GPIO 107) and Volume Down (the PM8916's
-  RESIN) set the volume, which the header shows in place of the clock for 2 s.
+  display; Menu and Back are unused. Volume Up (GPIO 107) and Volume Down
+  (the PM8916's RESIN) set the volume, which the header shows in place of
+  the clock for 2 s.
 - **Wi-Fi:** the stock
   [WT88047 kernel](https://github.com/LineageOS/android_kernel_wingtech_msm8916/tree/beb5692ed25808aebce7b57e318cf8bd33e645d8)
   (its WCNSS, prima/DXE and SCM sources) defines the board contract, and Linux

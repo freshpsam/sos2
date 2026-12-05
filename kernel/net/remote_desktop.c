@@ -543,7 +543,6 @@ static unsigned key_code(uint32_t keysym, int *shift) {
         case 0x1008ff11: return 114; /* volume down, up */
         case 0x1008ff13: return 115;
         case 0x1008ff18: return 172; /* Home page */
-        case 0x1008ff26: return 158; /* Back */
         default: return 0;
     }
 }

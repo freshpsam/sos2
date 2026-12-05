@@ -110,7 +110,8 @@ nothing, so SOS2 is restarted):
 | --- | --- | --- |
 | `html/semantics/embedded-content/the-area-element/area-processing.html` | Flaky | 12 or 14 of its 14 subtests pass |
 | Some WebSocket tests | Flaky | TIMEOUT or OK, failing either way |
-| `html/semantics/embedded-content/media-elements/event_canplaythrough_noautoplay.html` | Flaky | Crashed in the baseline run; alone or with its directory, 2 of 4 pass |
+| `html/semantics/embedded-content/media-elements/event_canplaythrough_noautoplay.html` | Flaky | Crashed in one full run; otherwise, as in the baseline, 2 of 4 pass |
+| `html/semantics/document-metadata/the-style-element/no-browsing-context-import.html` | Flaky | Passes in the baseline and alone; timed out in one full run, and times out or passes by the tests run before it in the same SOS2 |
 | Five `:has()` tests in `css/selectors/invalidation` | Flaky | Fail when the hook comes from the cache, pass when it is fetched |
 | The lazy-image tests in `html/semantics/embedded-content/the-img-element` | Flaky | Race their images' loads (lazy loading is on) |
 | `html/semantics/forms/the-select-element/options-length-too-large.html` | Stall | WebKit takes longer to place its 100,000 options than the watchdog waits |
@@ -124,7 +125,7 @@ nothing, so SOS2 is restarted):
 
 <!-- wpt-results: begin (tools/wpt.py run --update) -->
 
-2026-12-03, x64, WPT 742664426f10 (merge_pr_65919): 13042 tests, 12084 OK, 789 TIMEOUT, 164 ERROR, 5 CRASH; 347837 of 379735 subtests pass (91.6%).
+2026-12-05, x64, WPT 742664426f10 (merge_pr_65919): 13042 tests, 12085 OK, 789 TIMEOUT, 164 ERROR, 4 CRASH; 347845 of 379739 subtests pass (91.6%).
 
 | Area | Tests | Harness OK | Subtests passing |
 | --- | ---: | ---: | ---: |
@@ -134,27 +135,27 @@ nothing, so SOS2 is restarted):
 | custom-elements | 214 | 206 | 3495 / 4732 (73.9%) |
 | selection | 134 | 133 | 34208 / 34330 (99.6%) |
 | html/dom | 254 | 240 | 64276 / 66298 (97.0%) |
-| html/semantics | 2252 | 2015 | 13010 / 16728 (77.8%) |
+| html/semantics | 2252 | 2016 | 13012 / 16732 (77.8%) |
 | html/syntax | 406 | 403 | 8645 / 9004 (96.0%) |
 | html/webappapis | 352 | 336 | 3198 / 3349 (95.5%) |
 | html/cross-origin-opener-policy | 5 | 0 | 0 / 10 (0.0%) |
 | html/cross-origin-embedder-policy | 7 | 2 | 2 / 12 (16.7%) |
 | url | 79 | 79 | 12344 / 12549 (98.4%) |
 | encoding | 120 | 113 | 23116 / 23967 (96.4%) |
-| fetch/api | 404 | 400 | 5170 / 5753 (89.9%) |
+| fetch/api | 404 | 400 | 5177 / 5753 (90.0%) |
 | xhr | 439 | 432 | 1857 / 2300 (80.7%) |
 | streams | 234 | 229 | 4278 / 4379 (97.7%) |
 | FileAPI | 106 | 97 | 1388 / 1604 (86.5%) |
 | compression | 57 | 57 | 699 / 957 (73.0%) |
 | webstorage | 53 | 43 | 1271 / 1290 (98.5%) |
-| eventsource | 107 | 107 | 147 / 154 (95.5%) |
+| eventsource | 107 | 107 | 148 / 154 (96.1%) |
 | websockets | 555 | 292 | 767 / 1503 (51.0%) |
 | IndexedDB | 629 | 564 | 75 / 3590 (2.1%) |
 | beacon | 8 | 7 | 43 / 46 (93.5%) |
 | clear-site-data | 3 | 2 | 4 / 10 (40.0%) |
 | css/cssom | 275 | 275 | 4277 / 4470 (95.7%) |
 | css/selectors | 400 | 391 | 5818 / 5996 (97.0%) |
-| css/css-values | 297 | 296 | 6823 / 10481 (65.1%) |
+| css/css-values | 297 | 296 | 6821 / 10481 (65.1%) |
 | css/css-variables | 65 | 65 | 510 / 594 (85.9%) |
 | css/css-cascade | 107 | 107 | 1633 / 1672 (97.7%) |
 | css/css-color | 72 | 72 | 11802 / 12775 (92.4%) |
@@ -193,7 +194,7 @@ The web features with the most tests run ([web-features](https://github.com/web-
 | navigation | 498 | 147 / 555 (26.5%) |
 | xhr | 439 | 1857 / 2300 (80.7%) |
 | flexbox | 391 | 4683 / 4933 (94.9%) |
-| fetch | 386 | 4912 / 5438 (90.3%) |
+| fetch | 386 | 4919 / 5438 (90.5%) |
 | smil-svg-animations | 304 | 83 / 388 (21.4%) |
 | script | 299 | 1936 / 1978 (97.9%) |
 | trusted-types | 228 | 3485 / 3643 (95.7%) |
@@ -209,7 +210,7 @@ The web features with the most tests run ([web-features](https://github.com/web-
 | intersection-observer | 115 | 332 / 364 (91.2%) |
 | masonry | 114 | 2229 / 2962 (75.3%) |
 | selection-api | 114 | 33922 / 34002 (99.8%) |
-| server-sent-events | 107 | 147 / 154 (95.5%) |
+| server-sent-events | 107 | 148 / 154 (96.1%) |
 | transitions | 107 | 2607 / 2673 (97.5%) |
 | file | 106 | 1388 / 1604 (86.5%) |
 | postmessage | 105 | 169 / 172 (98.3%) |

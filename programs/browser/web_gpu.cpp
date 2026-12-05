@@ -26,7 +26,7 @@ namespace SOS2 {
 
 static constexpr uint64_t probeIntervalUs = 250000;
 
-std::unique_ptr<GPURaster> GPURaster::create(unsigned width, unsigned height) {
+std::unique_ptr<GPURaster> GPURaster::create(unsigned width, unsigned height, unsigned left) {
     // Any GPU the kernel offers: virgl, whose frames the kernel takes as they
     // are, or the Nexus 5's Adreno, whose frames are read back. Not the
     // Redmi 2's Adreno 306 (gpu_id 307): a long article scrolled at 16 to 20
@@ -72,18 +72,25 @@ std::unique_ptr<GPURaster> GPURaster::create(unsigned width, unsigned height) {
     if (!gpu->m_surface || !gpu->m_probe) return fail();
     gpu->m_surface->getCanvas()->clear(SK_ColorWHITE);
     if (!gpu->probe()) return fail();
-    gpu->m_resource = gpu->exportSurface();
+    gpu->m_left = int(left);
+    gpu->m_shown = SkSurfaces::RenderTarget(
+        gpu->m_skia.get(), skgpu::Budgeted::kNo,
+        SkImageInfo::Make(width + left, height, kBGRA_8888_SkColorType, kPremul_SkAlphaType), 0,
+        kTopLeft_GrSurfaceOrigin, &props);
+    gpu->m_resource = gpu->m_shown ? gpu->exportFrame() : 0;
+    if (!gpu->m_resource) gpu->m_shown.reset();
     return gpu;
 }
 
-// The surface's texture, exported through EGL as a dma-buf whose SYS_GPU
+// The frame's texture, exported through EGL as a dma-buf whose SYS_GPU
 // resource the shim knows. 0 when any step is missing: frames are then read back.
-int GPURaster::exportSurface() {
+int GPURaster::exportFrame() {
     auto *display = static_cast<EGLDisplay>(m_display);
     const char *extensions = eglQueryString(display, EGL_EXTENSIONS);
     if (!extensions || !strstr(extensions, "EGL_KHR_gl_texture_2D_image") ||
         !strstr(extensions, "EGL_MESA_image_dma_buf_export"))
         return 0;
+    m_shown->getCanvas()->clear(SK_ColorWHITE);
     auto createImage =
         reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
     auto destroyImage =
@@ -92,7 +99,7 @@ int GPURaster::exportSurface() {
         eglGetProcAddress("eglExportDMABUFImageMESA"));
     GrGLTextureInfo texture;
     auto backend =
-        SkSurfaces::GetBackendTexture(m_surface.get(), SkSurfaces::BackendHandleAccess::kFlushRead);
+        SkSurfaces::GetBackendTexture(m_shown.get(), SkSurfaces::BackendHandleAccess::kFlushRead);
     if (!createImage || !destroyImage || !exportImage || !backend.isValid() ||
         !GrBackendTextures::GetGLTextureInfo(backend, &texture))
         return 0;
@@ -116,6 +123,7 @@ GPURaster::~GPURaster() {
     // The display and context stay: WebKit owns them.
     makeCurrent();
     m_surface.reset();
+    m_shown.reset();
     m_probe.reset();
     m_skia.reset();
 }
@@ -213,25 +221,42 @@ bool GPURaster::check(uint64_t now) {
     return true;
 }
 
-bool GPURaster::present(std::span<const WebCore::IntRect> rectangles) {
+SkCanvas &GPURaster::frameCanvas() { return *m_shown->getCanvas(); }
+
+bool GPURaster::present(const WebCore::IntRect &changed, bool leftChanged) {
     if (m_lost || !m_resource) return false;
     makeCurrent();
     auto started = microseconds();
+    int width = m_surface->width(), height = m_surface->height();
+    if (!changed.isEmpty()) {
+        // The changed rectangle goes into the frame, beside its left columns.
+        // The surface's snapshot shares its texture and is gone before the
+        // page paints again, so nothing but the rectangle is copied.
+        auto *canvas = m_shown->getCanvas();
+        SkPaint copy;
+        copy.setBlendMode(SkBlendMode::kSrc);
+        canvas->save();
+        canvas->clipIRect(SkIRect::MakeXYWH(changed.x() + m_left, changed.y(), changed.width(),
+                                            changed.height()));
+        m_surface->draw(canvas, m_left, 0, SkSamplingOptions(), &copy);
+        canvas->restore();
+    }
     // Skia calls glFlush only when it must; Mesa then keeps the frame in its
     // command buffer, and the compositor would copy the previous frame.
     m_skia->flushAndSubmit();
     glFlush();
     user_gpu_present frame{uint32_t(m_resource), 0, {}};
-    WebCore::IntRect bounds;
-    for (const auto &rect : rectangles) bounds.unite(rect);
-    auto add = [&](const WebCore::IntRect &rect) {
-        if (!rect.isEmpty())
-            frame.damage[frame.count++] = {unsigned(rect.x()), unsigned(rect.y()),
-                                           unsigned(rect.width()), unsigned(rect.height())};
+    auto add = [&](int x, int y, int w, int h) {
+        frame.damage[frame.count++] = {unsigned(x), unsigned(y), unsigned(w), unsigned(h)};
     };
-    if (rectangles.size() > USER_FRAME_RECTS) add(bounds);
+    // In the frame's coordinates. With the left columns, a change of the
+    // whole surface is the whole frame, as the first must be.
+    if (leftChanged && changed == WebCore::IntRect(0, 0, width, height))
+        add(0, 0, width + m_left, height);
     else {
-        for (const auto &rect : rectangles) add(rect);
+        if (leftChanged) add(0, 0, m_left, height);
+        if (!changed.isEmpty())
+            add(changed.x() + m_left, changed.y(), changed.width(), changed.height());
     }
     int result = frame.count ? sos2_gpu(USER_GPU_PRESENT, uintptr_t(&frame), sizeof(frame)) : 0;
     if (result < 0) {

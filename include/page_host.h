@@ -12,12 +12,6 @@ void page_host_init(struct framebuffer *screen);
 void page_host_open_at_boot(const char *bootargs);
 bool page_host_input(const struct pointer_event *event);
 void page_host_keyboard(const struct user_input_event *event);
-/* The phone's Back key, which never returns to the desktop: a page or app
- * that asked for it gets key 158; otherwise a page goes back in its history,
- * if it has any, and an app is left as it is. On the Wi-Fi screen a
- * network's page returns to the list (desktop_wifi.h); nothing else happens
- * on the desktop. */
-void page_host_back(void);
 /* The phone's Home key: the desktop, from a page, an app or the Wi-Fi
  * screen; pages keep running. */
 void page_host_home(void);
@@ -49,8 +43,9 @@ uint32_t page_host_display_latency_us(void);
 unsigned page_host_surface_width(void);
 /* The desktop's measures, its Wi-Fi screen's too: 16-pixel margins at the
  * sides; buttons and text fields 36 pixels tall, a button 104 wide (a
- * password's eight characters at the labels' size) or as wide as two with
- * their gap; 6 pixels between the buttons, fields or cards of one group and
+ * password's eight characters at the labels' size), as wide as two with
+ * their gap, or, for a pair that takes a row (the Wi-Fi screen's), half the
+ * width between the margins each, 12 apart; 6 pixels between the buttons, fields or cards of one group and
  * 12 between groups, the top bar being one, with 6 above and below its
  * buttons. Text starts at the margin, and 8 pixels inside a field or card. */
 enum {
@@ -93,9 +88,6 @@ void page_host_card(struct framebuffer *, unsigned x, unsigned y, unsigned width
 void page_host_screen_active(bool active);
 bool page_host_next(unsigned slot, struct user_input_event *event);
 int32_t page_host_input_method(unsigned slot, unsigned enabled);
-/* SYS_BACK_KEY: 1 sends the slot the Back key as key 158; 0 (the default)
- * leaves Back to the desktop. */
-int32_t page_host_back_key(unsigned slot, unsigned enabled);
 /* SYS_HAPTIC_TAP: a buzz for each press the slot was sent (four at most wait),
  * until 250 ms after the latest; USER_EAGAIN without one, or with the screen
  * off. */

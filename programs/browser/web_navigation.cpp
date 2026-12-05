@@ -1,6 +1,7 @@
 #include "config.h"
 #include "web_content.h"
 #include "web_browser.h"
+#include "web_bar.h"
 #include <WebCore/Document.h>
 #include <WebCore/DocumentView.h>
 #include <WebCore/DocumentLoader.h>
@@ -137,7 +138,7 @@ public:
 
     void transitionToCommittedForNewPage(InitializingIframe) final {
         auto size = frame.view() ? frame.view()->size()
-                                 : IntSize(int(sos2_surface_width()), int(WEB_HEIGHT));
+                                 : IntSize(int(viewWidth()), int(WEB_HEIGHT));
         frame.createView(size, std::nullopt, IntSize());
     }
 

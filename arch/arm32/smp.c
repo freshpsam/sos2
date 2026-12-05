@@ -3,6 +3,7 @@
 #include "arm_cache.h"
 #include "boot_progress.h"
 #include "platform.h"
+#include "spinlock.h"
 #include <stddef.h>
 #ifdef SOS2_BOARD_REDMI2
 #include "redmi2_smp.h"
@@ -26,6 +27,7 @@
 #endif
 
 struct cpu_record cpu_records[CPU_MAX];
+struct cpu_slice cpu_slices[CPU_MAX] __attribute__((section(".cpu_private")));
 unsigned char cpu_stacks[CPU_MAX - 1][CPU_STACK_BYTES] __attribute__((aligned(4096)));
 
 struct cpu_boot_record arm_cpu_boot[CPU_MAX];
@@ -60,75 +62,57 @@ static void publish(uint32_t *p, uint32_t value) {
 
 unsigned smp_online(void) { return online_mask; }
 
-bool cpu_idle(unsigned cpu) {
-    return cpu < CPU_MAX && (online_mask & (1u << cpu)) &&
-           load(&cpu_records[cpu].state) == CPU_IDLE;
-}
-
 bool cpu_failed(unsigned cpu) {
     return cpu < CPU_MAX && (online_mask & (1u << cpu)) &&
            load(&cpu_records[cpu].state) == CPU_FAILED;
 }
 
-const struct cpu_record *cpu_result(unsigned cpu) {
-    return cpu < CPU_MAX && load(&cpu_records[cpu].state) == CPU_DONE ? &cpu_records[cpu] : 0;
+void cpu_nudge(unsigned cpu) {
+    if (cpu && cpu < CPU_MAX) publish(&cpu_records[cpu].nudged, 1);
 }
 
-/* A just-collected slice or a warm boot can finish during standby. */
-static void publish_resting_state(struct cpu_record *cpu) {
-#ifdef SOS2_CPU_SLEEP
-    if (load(&sleep_request) && (sleepers & (1u << cpu->index))) {
-        publish(&cpu->state, CPU_ASLEEP);
-        return;
-    }
-#endif
-    publish(&cpu->state, CPU_IDLE);
-}
-
-void cpu_release(unsigned cpu) {
-    if (!cpu_result(cpu)) panic("CPU result released before completion");
-    publish_resting_state(&cpu_records[cpu]);
-}
 /* Each CPU's last user space and the mapping epoch it ran at. */
 static const struct vm_space *last_space[CPU_MAX];
 static uint64_t last_epoch[CPU_MAX];
 
-static void execute(struct cpu_record *cpu) {
-    unsigned id = (unsigned)(cpu - cpu_records);
-    uint64_t epoch = vm_epoch();
-    /* Code can be replaced after a Close, or made executable by mprotect on
-     * another core (both advance the epoch). Re-entering the same space at the
-     * same epoch keeps its TLB entries, I-cache and branch history; anything
-     * else flushes them, which also separates pages' branch predictor state. */
-    bool flush = cpu->space != last_space[id] || epoch != last_epoch[id];
-    vm_enter(cpu->space, flush);
-    if (flush) arm_instruction_sync();
-    user_runtime_restore(&cpu->runtime);
-    timer_arm_us(cpu->budget);
-    uint64_t start = time_us();
-    cpu->active = true;
-    arm_user_run(&cpu->context);
-    cpu->active = false;
-    cpu->elapsed = time_us() - start;
-    vm_leave();
-    last_space[id] = cpu->space;
-    last_epoch[id] = epoch;
-    /* DONE is also the acknowledgement that this CPU no longer uses the
-     * process root. Only then may the boot CPU unmap or reclaim its pages. */
-    publish(&cpu->state, CPU_DONE);
+/* Runs the CPU's slice, then what the scheduler makes of each trap: the
+ * same thread again, still in its space, or another's slice. The scheduler
+ * leaves the space (vm_leave) before it gives the thread up, so that a CPU
+ * no longer counted as running a process never uses its root: only then may
+ * CPU 0 unmap or reclaim its pages. */
+static void run(struct cpu_record *cpu, bool chain) {
+    unsigned id = cpu->index;
+    struct cpu_slice *slice = CPU_SLICE(cpu);
+    for (enum cpu_next next = CPU_NEXT_THREAD; next == CPU_NEXT_THREAD;) {
+        const struct vm_space *space = slice->space;
+        uint64_t epoch = vm_epoch();
+        /* Code can be replaced after a Close, or made executable by mprotect
+         * on another core (both advance the epoch). Re-entering the same
+         * space at the same epoch keeps its TLB entries, I-cache and branch
+         * history; anything else flushes them, which also separates pages'
+         * branch predictor state. */
+        bool flush = space != last_space[id] || epoch != last_epoch[id];
+        vm_enter(space, flush);
+        if (flush) arm_instruction_sync();
+        last_space[id] = space;
+        last_epoch[id] = epoch;
+        struct user_context *context = &slice->context;
+        do {
+            user_runtime_restore(&slice->runtime);
+            timer_arm_us(slice->budget);
+            uint64_t start = time_us();
+            slice->active = true;
+            arm_user_run(context);
+            slice->active = false;
+            slice->elapsed = time_us() - start;
+            next = process_slice_end(id, slice, chain);
+            context = &slice->trap.context;
+        } while (next == CPU_NEXT_SAME);
+    }
 }
 
-void cpu_submit(unsigned id, const struct vm_space *space, const struct user_context *context,
-                const struct user_runtime *runtime, unsigned budget) {
-    if (!cpu_idle(id) || !space || !space->root || !budget || budget > 5000)
-        panic("invalid CPU dispatch");
-    struct cpu_record *cpu = &cpu_records[id];
-    cpu->space = space;
-    cpu->context = *context;
-    cpu->runtime = *runtime;
-    cpu->budget = budget;
-    publish(&cpu->state, CPU_BUSY);
-    if (!id) execute(cpu);
+void cpu_run_local(void) {
+    if (process_slice_begin(0, CPU_SLICE(&cpu_records[0]))) run(&cpu_records[0], false);
 }
 
 #ifndef __aarch64__
@@ -162,9 +146,10 @@ static const char *kernel_trap_text(const struct cpu_trap *trap) {
 
 void arm_trap_dispatch(struct cpu_trap *trap) {
     struct cpu_record *cpu = arch_cpu_local();
-    if (!cpu || !cpu->active || !arch_trap_from_user(trap)) {
+    struct cpu_slice *slice = cpu ? CPU_SLICE(cpu) : 0;
+    if (!slice || !slice->active || !arch_trap_from_user(trap)) {
         if (cpu && cpu->index) {
-            cpu->trap = *trap;
+            slice->trap = *trap;
             publish(&cpu->state, CPU_FAILED);
             for (;;) __asm__ volatile("wfe");
         }
@@ -175,11 +160,13 @@ void arm_trap_dispatch(struct cpu_trap *trap) {
 #endif
     }
     timer_stop(trap->vector == 6);
-    user_runtime_save(&cpu->runtime);
-    cpu->trap = *trap;
+    user_runtime_save(&slice->runtime);
+    slice->trap = *trap;
 }
 #ifdef SOS2_CPU_SLEEP
-/* Standby for idle secondary CPUs. Krait clock-gates in WFI with its
+/* Standby for the secondary CPUs: asked to (sleep_request), each goes to
+ * sleep once it has no thread to run, which the scheduler sees to (no
+ * process, or process_freeze). Krait clock-gates in WFI with its
  * context and local timer retained. Elsewhere, a CPU the firmware keeps on
  * waits instead; either way it is ASLEEP meanwhile, STARTING while it
  * restarts and IDLE once awake. On the Redmi 2 the wake re-sends SGI 0 to CPUs
@@ -210,14 +197,13 @@ static void cpu_sleep(struct cpu_record *cpu) {
     publish(&cpu->state, CPU_IDLE);
 }
 
+/* The request's event wakes resting CPUs (rest); one running a thread sees
+ * it when it next rests. Each marks itself ASLEEP, then reads the request
+ * again before it powers down (cpu_sleep), and arm_smp_wake withdraws the
+ * request before it looks for sleepers: one of the two sees the other. */
 void arm_smp_sleep(void) {
     if (!sleepers || load(&sleep_request)) return;
     publish(&sleep_request, 1);
-    /* CPU 0 assigns both work and sleep. A worker accepts its assigned state
-     * and cannot overwrite a dispatch with a late decision to sleep. A busy
-     * worker gets its sleep request in cpu_release after its slice ends. */
-    for (unsigned i = 1; i < CPU_MAX; ++i)
-        if ((sleepers & (1u << i)) && cpu_idle(i)) publish(&cpu_records[i].state, CPU_ASLEEP);
 }
 
 static unsigned in_state(uint32_t a, uint32_t b) {
@@ -277,6 +263,23 @@ void arm_smp_wake(void) {
     }
 }
 #endif
+/* A CPU with no thread to run waits for cpu_nudge's event, or a request to
+ * sleep. A nudge sent while it slept is still there afterwards. */
+static void rest(struct cpu_record *cpu) {
+    while (!load(&cpu->nudged)) {
+#ifdef SOS2_CPU_SLEEP
+        if (load(&sleep_request) && (sleepers & (1u << cpu->index))) {
+            publish(&cpu->state, CPU_ASLEEP);
+            cpu_sleep(cpu);
+            continue;
+        }
+#endif
+        __asm__ volatile("wfe" ::: "memory");
+    }
+    __atomic_store_n(&cpu->nudged, 0, __ATOMIC_RELAXED);
+    __asm__ volatile("dmb ish" ::: "memory");
+}
+
 _Noreturn void arm_cpu_secondary(struct cpu_record *cpu) {
     /* Also the warm entry after a standby power-down. A failed restart then
      * leaves the CPU asleep, out of service, rather than failing the system. */
@@ -301,14 +304,10 @@ _Noreturn void arm_cpu_secondary(struct cpu_record *cpu) {
     /* TLBs, caches and branch history start empty after power-up. */
     last_space[cpu->index] = 0;
     user_runtime_init();
-    publish_resting_state(cpu);
+    publish(&cpu->state, CPU_IDLE);
     for (;;) {
-        uint32_t state = load(&cpu->state);
-        if (state == CPU_BUSY) execute(cpu);
-#ifdef SOS2_CPU_SLEEP
-        else if (state == CPU_ASLEEP) cpu_sleep(cpu);
-#endif
-        else __asm__ volatile("wfe" ::: "memory");
+        if (process_slice_begin(cpu->index, CPU_SLICE(cpu))) run(cpu, true);
+        rest(cpu);
     }
 park:
     for (;;) __asm__ volatile("wfe");
@@ -341,6 +340,7 @@ void smp_init(const struct platform_devices *devices) {
 #endif
         uintptr_t stack = (uintptr_t)cpu_stacks[next - 1];
         arm_cpu_boot[next] = CPU_BOOT_RECORD(id, cpu, stack);
+        spinlocks_enable();
         barrier();
         int32_t result;
 #ifdef native_prepare

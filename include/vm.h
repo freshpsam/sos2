@@ -4,21 +4,35 @@
 #include "page_alloc.h"
 #include "user_abi.h"
 #include "arch/cpu.h"
+#include "spinlock.h"
 
 enum vm_permission { VM_READ = 1, VM_WRITE = 2, VM_EXEC = 4 };
 
+/* A process's address space. Private memory is lazy: mapping it only marks
+ * its entries, and a page is committed, zeroed, by its first touch: the
+ * thread's own, as a fault taken on the CPU that runs it (vm_fault), or the
+ * kernel's (vm_resolve). So memory a process maps and never touches costs no
+ * RAM, and no mapping fails for want of it; the page pool or the process's
+ * quota running out stops the thread that touches one page too many.
+ * mapped_pages counts the committed pages.
+ * lock covers the entries and mapped_pages wherever threads of the process
+ * may be running; ranges, taken first, keeps apart the calls that place
+ * ranges (the process's memory calls, which any CPU makes, and ARM32's
+ * device mappings). What takes memory away (vm_protect, vm_clear,
+ * vm_release, vm_unmap_*) needs the space quiescent instead: no thread of
+ * the process on any CPU. */
 struct vm_space {
     pte_t *root;
-    unsigned mapped_pages; /* Private pages only; shared pages are not owned. */
-    unsigned promised;     /* Pages promised to reserved ranges, not mapped yet. */
-    pte_t *folded;         /* ARM32: the page tables that private sections stand for. */
+    unsigned mapped_pages; /* Private pages committed; shared pages are not owned. */
+    pte_t *tables;         /* ARM32: each megabyte's table, also under a section. */
     bool shared;           /* Maps the shared read-only block (one reference). */
+    struct spinlock ranges, lock;
 };
 
 bool vm_init(const struct platform_devices *devices, uintptr_t dtb);
 bool vm_secondary_init(void);
-/* Supervisor-only, cached CPU buffers. Never hand these pages to DMA. Allocate
- * and release on the boot CPU; the caller must quiesce all users before free. */
+/* Supervisor-only, cached CPU buffers. Never hand these pages to DMA. The
+ * caller must quiesce all users before free. */
 void *vm_cpu_alloc(unsigned count);
 void vm_cpu_free(void *buffer, unsigned count);
 /* One immutable block of read-only pages shared by every address space that
@@ -39,14 +53,28 @@ unsigned vm_map_shared(struct vm_space *space, user_ptr address, unsigned page, 
                        unsigned permissions);
 bool vm_create(struct vm_space *space);
 void vm_destroy(struct vm_space *space);
+/* One page, committed at once: a program's image and what else is loaded
+ * before the process runs. */
 bool vm_map(struct vm_space *space, user_ptr address, unsigned permissions);
+/* Mapped: committed, or lazy. */
 bool vm_mapped(const struct vm_space *space, user_ptr address);
 bool vm_protect(struct vm_space *space, user_ptr address, unsigned permissions);
+/* Discards a page's contents: it is lazy again, its memory back in the pool
+ * (ARM32 zeroes a page under a section in place). */
 bool vm_clear(struct vm_space *space, user_ptr address);
+/* A translation fault at address, on any CPU: commits a lazy page (on ARM32
+ * a whole megabyte as a section, when one lies lazy and memory allows).
+ * True if the address is mapped now and the access may be tried again. */
+bool vm_fault(struct vm_space *space, user_ptr address);
+/* Whether the process may access address so, without committing it. */
+bool vm_allows(const struct vm_space *space, user_ptr address, unsigned permissions);
+/* The kernel's pointer to a byte the process may access so, its lazy page
+ * committed; 0 if it may not, or no page is left. Any CPU. */
 void *vm_resolve(const struct vm_space *space, user_ptr address, unsigned permissions);
 
-/* Validate the complete range before an operation consumes or modifies it.
- * The caller must prevent its address space from changing until it finishes. */
+/* Validate the complete range before an operation consumes or modifies it,
+ * committing its pages. The caller must prevent its address space from
+ * changing until it finishes. */
 static inline bool vm_accessible(const struct vm_space *space, user_ptr address, size_t size,
                                  unsigned permissions) {
     if (size && size - 1 > (user_ptr)-1 - address) return false;
@@ -60,28 +88,23 @@ static inline bool vm_accessible(const struct vm_space *space, user_ptr address,
 
 bool vm_copy_from_user(const struct vm_space *space, void *out, user_ptr address, size_t size);
 bool vm_copy_to_user(const struct vm_space *space, user_ptr address, const void *data, size_t size);
-/* Anonymous, zero-filled pages in the heap or the JIT window, with permissions
- * (0: none, kernel-only), starting at a multiple of alignment pages (a power
- * of two): the first such run in [lower, upper). vm_release unmaps count pages
- * there, all mapped and the process's own, and advances the epoch once. */
-user_ptr vm_allocate_range(struct vm_space *space, unsigned count, unsigned alignment,
-                           user_ptr lower, user_ptr upper, unsigned permissions);
-bool vm_release(struct vm_space *space, user_ptr address, unsigned count);
-/* A big mapping or unmapping in steps, a slice of pages per kernel loop turn
- * (kernel/protection/process.c). Reserving claims the range at once, with
- * entries that fault but keep other mappings out, counts its pages mapped and
- * promises them (page_alloc.h), so filling it cannot fail. ARM32 fills whole
- * aligned megabytes of it as sections when memory has such runs, until a
- * change within one splits it.
- * vm_unmap_begin, with the space quiescent, replaces the entries with ones
- * that fault and keep their pages' addresses, and advances the epoch;
- * vm_unmap_page then frees each page, and vm_unmap_end, quiescent again
- * since CPUs may hold walks through them, the emptied tables. */
+/* vm_reserve maps count lazy pages at address, all free, with permissions
+ * (0: none), without a thread's quiescence; vm_reserve_range places them at
+ * the first free run in [lower, upper), in the heap or the JIT window, that
+ * starts at a multiple of alignment pages (a power of two). vm_release
+ * unmaps count pages of the heap or the JIT window, all mapped and the
+ * process's own, and advances the epoch once.
+ * A big unmapping goes in steps, a slice of pages per kernel loop turn
+ * (kernel/protection/process.c): vm_unmap_begin, with the space quiescent,
+ * replaces the entries with ones that fault and keep their pages'
+ * addresses, and advances the epoch; vm_unmap_page then frees each page,
+ * and vm_unmap_end, quiescent again since CPUs may hold walks through them,
+ * the emptied tables. */
 bool vm_occupied(const struct vm_space *space, user_ptr address);
 bool vm_reserve(struct vm_space *space, user_ptr address, unsigned count, unsigned permissions);
 user_ptr vm_reserve_range(struct vm_space *space, unsigned count, unsigned alignment,
                           user_ptr lower, user_ptr upper, unsigned permissions);
-void vm_fill_reserved(struct vm_space *space, user_ptr address, unsigned permissions);
+bool vm_release(struct vm_space *space, user_ptr address, unsigned count);
 /* ARM32: count physically contiguous pages from physical, a GPU buffer
  * (kernel/protection/gpu_adreno.c), read-write, and the page guard after
  * them, read-only, mapped uncached at a free run of the heap, which is

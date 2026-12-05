@@ -62,6 +62,13 @@ static inline unsigned arch_trap_vector(const struct cpu_trap *trap) {
     return (unsigned)(trap->status >> 32);
 }
 
+/* Whether a page fault (vector 3 or 4) found no present entry: its error
+ * code's P and RSVD bits clear. A lazy page's first touch is one
+ * (include/vm.h). */
+static inline int arch_trap_unmapped(const struct cpu_trap *trap) {
+    return (trap->vector == 3 || trap->vector == 4) && !(trap->status & 9);
+}
+
 /* A stack the user left non-canonical faults in user mode, not at IRETQ. */
 static inline void arch_user_stack_check(struct user_context *context) {
     if (context->sp >> 47) context->sp = 0;

@@ -142,7 +142,6 @@ void board_input(struct pointer_event *event) {
     if (phone_input_poll(event, &source)) {
         if (source == PHONE_INPUT_KEY_PRESS) haptics_tap();
         else if (source == PHONE_INPUT_HOME) page_host_home();
-        else if (source == PHONE_INPUT_BACK) page_host_back();
         else page_host_input(event);
     }
     usb_desktop_poll();

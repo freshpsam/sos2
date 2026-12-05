@@ -8,8 +8,8 @@
 
 /* The desktop seen and used from another computer on the same network: a VNC
  * server (RFB 3.8, RFC 6143) on TCP port 5900. It starts automatically
- * with the device's password on the desktop's top bar. The same button turns
- * it off or back on. A viewer that knows the password can take the place of
+ * with the device's password on the Wi-Fi screen's REMOTE button. The same
+ * button turns it off or back on. A viewer that knows the password can take the place of
  * the last.
  *
  * VNC's password check is DES, and nothing after it is encrypted: for a

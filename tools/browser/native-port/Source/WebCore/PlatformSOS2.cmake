@@ -82,6 +82,7 @@ list(APPEND WebCore_SOURCES
 )
 list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
     platform/sos2/PlatformDisplaySOS2.h
+    platform/sos2/PlatformScreenSOS2.h
     platform/network/sos2/CertificateInfo.h
     platform/network/sos2/AuthenticationChallenge.h
     platform/network/sos2/ResourceRequest.h

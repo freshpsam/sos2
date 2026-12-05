@@ -1,0 +1,53 @@
+#pragma once
+// A web page's side bar: the left columns of the page's surface, the top
+// bar's dark band turned on its side, with two square buttons from the top,
+// Back and Refresh. Back is dim while the page has no earlier address
+// (web_browser.h). The bar is this program's own: it draws it into every
+// frame's surface, takes the taps on it, and lays the page out in the
+// columns to its right, the page's view. The kernel knows none of it; it
+// shows the surface's rows above the touch keyboard, which keeps both
+// buttons in view.
+#include <user_input.h>
+
+class SkCanvas;
+
+namespace WebCore {
+class Page;
+}
+
+namespace SOS2 {
+// The top bar's measures: a 36-pixel control, 6 pixels from the band's edges
+// and from the next control.
+constexpr int barWidth = 48, barButton = 36, barGap = 6;
+
+// The view's width: the surface's without the bar.
+unsigned viewWidth();
+
+class SideBar {
+public:
+    // Makes an event of the surface the view's: its place, or the size it
+    // tells, moves left by the bar's width. False for an event the page
+    // must not see. A press on the bar ends any gesture in the page (the
+    // page gets it as a cancelled pointer) and belongs to the bar until it
+    // is released; the button acts when the release is still on it, as the
+    // top bar's buttons do, and its taps count up to half the gap around it
+    // and across the bar's width. Anything else that crosses the bar's
+    // columns, a drag that began in the page or a mouse on its way, stays
+    // the page's.
+    bool route(user_input_event &, WebCore::Page &);
+
+    // Whether the bar no longer looks as it was last drawn.
+    bool stale() const;
+    // Draws the bar's columns, `height` rows of them, in the surface's own
+    // coordinates.
+    void draw(SkCanvas &, int height);
+
+private:
+    enum class Button { None, Back, Refresh };
+    static Button buttonAt(int x, int y);
+
+    bool m_held = false; // a press that began on the bar
+    Button m_press = Button::None;
+    bool m_drawn = false, m_back = false; // Back as drawn
+};
+}

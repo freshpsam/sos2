@@ -23,6 +23,7 @@
 #include <WebCore/Region.h>
 #include <WebCore/RenderLayer.h>
 #include <WebCore/RenderLayerCompositor.h>
+#include <WebCore/PlatformScreenSOS2.h>
 #include <WebCore/RenderView.h>
 #include <WebCore/Scrollbar.h>
 #include <pal/SessionID.h>
@@ -53,6 +54,7 @@
 #include "web_gpu.h"
 #include "web_gpu_compositor.h"
 #include "http_client.h"
+#include "web_bar.h"
 
 namespace SOS2 {
 void installPlatformStrategies();
@@ -63,8 +65,22 @@ void configureNetwork(WebCore::PageConfiguration &);
 using namespace WebCore;
 using namespace WTF;
 using SOS2::microseconds;
-// The page's surface: as wide as the screen (SYS_SURFACE_WIDTH), WEB_HEIGHT tall.
-static const unsigned pageWidth = sos2_surface_width(), pageHeight = WEB_HEIGHT;
+// The page's surface: as wide as the screen (SYS_SURFACE_WIDTH), WEB_HEIGHT
+// tall. The side bar (web_bar.h) has its left columns and the page's view the
+// rest, pageWidth of them: the view's pixels lie in the surface's rows, which
+// are surfaceWidth apart, so everything below works in the view's own
+// coordinates and only presenting adds the bar's width.
+static const unsigned surfaceWidth = sos2_surface_width(), pageWidth = SOS2::viewWidth(),
+                      pageHeight = WEB_HEIGHT;
+
+// Presents rectangles of the view from its pixels, as sos2_present_frame does
+// the surface's.
+static int presentView(const uint32_t *pixels, user_pixel_scroll scroll, user_pixel_rect *rects,
+                       unsigned count) {
+    if (scroll.rect.width) scroll.rect.x += SOS2::barWidth;
+    for (unsigned i = 0; i < count; ++i) rects[i].x += SOS2::barWidth;
+    return sos2_present_frame(pixels - SOS2::barWidth, &scroll, rects, count);
+}
 
 // The page's compositors: WebKit's when the page paints on the GPU, else the
 // CPU one. The choice is made once, before WebCore creates any layer.
@@ -223,8 +239,9 @@ struct FrameSchedule {
         if (!gpuPresents()) surface->notifyContentWillChange(SkSurface::kRetain_ContentChangeMode);
         auto copied = gpuPresents() ? SOS2::scrollDestination(pageWidth, pageHeight, area,
                                                               delta.width(), delta.height())
-                                    : SOS2::scrollPixels(pixels, pageWidth, pageHeight, area,
-                                                         delta.width(), delta.height());
+                                    : SOS2::scrollPixels(pixels, surfaceWidth, pageWidth,
+                                                         pageHeight, area, delta.width(),
+                                                         delta.height());
         if (!copied.width) {
             invalidate(rect);
             return;
@@ -327,7 +344,7 @@ private:
             image->height() != p.frameSize.height())
             return playing;
         m_surface.notifyContentWillChange(SkSurface::kRetain_ContentChangeMode);
-        auto canvas = SkCanvas::MakeRasterDirect(m_surface.imageInfo(), m_pixels, pageWidth * 4);
+        auto canvas = SkCanvas::MakeRasterDirect(m_surface.imageInfo(), m_pixels, surfaceWidth * 4);
         if (!canvas) return playing;
         auto &rect = p.rect;
         canvas->clipIRect(SkIRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height()));
@@ -338,17 +355,16 @@ private:
             canvas->drawImage(
                 SkImages::RasterFromPixmap(m_compositor.overlay().pixmap(), nullptr, nullptr), 0,
                 0);
-        user_pixel_scroll scroll{};
         user_pixel_rect damage{unsigned(rect.x()), unsigned(rect.y()), unsigned(rect.width()),
                                unsigned(rect.height())};
-        if (sos2_present_frame(m_pixels, &scroll, &damage, 1)) {
+        if (presentView(m_pixels, {}, &damage, 1)) {
             // The next composite draws the frame again and presents it.
             p.valid = false;
             return playing;
         }
         for (int y = rect.y(); y < rect.maxY(); ++y)
-            std::memcpy(m_presented + y * pageWidth + rect.x(), m_pixels + y * pageWidth + rect.x(),
-                        rect.width() * 4);
+            std::memcpy(m_presented + y * surfaceWidth + rect.x(),
+                        m_pixels + y * surfaceWidth + rect.x(), rect.width() * 4);
         p.shown = WTF::move(frame);
         return playing;
     }
@@ -590,6 +606,8 @@ int main() {
     std::get<PageConfiguration::LocalMainFrameCreationParameters>(
         configuration.mainFrameCreationParameters)
         .effectiveSandboxFlags = {};
+    // Pages see the view as their screen (PlatformScreenSOS2.cpp).
+    setScreenWidthSOS2(pageWidth);
     auto page = Page::create(WTF::move(configuration));
     auto &settings = page->settings();
     SOS2::applySettings(settings);
@@ -600,22 +618,32 @@ int main() {
     // wheel scrolling and makes controls below the initial viewport unreachable.
     auto url = SOS2::initialBrowserURL();
     frame->loader().load(FrameLoadRequest(*frame, ResourceRequest(URL(url))));
-    std::vector<uint32_t> pixels(pageWidth * pageHeight);
-    std::vector<uint32_t> presentedPixels(pageWidth * pageHeight);
+    // The surface's pixels, and those the kernel was last given; of each, the
+    // view's.
+    std::vector<uint32_t> surfacePixels(surfaceWidth * pageHeight);
+    std::vector<uint32_t> presentedSurface(surfaceWidth * pageHeight);
+    uint32_t *const pixels = surfacePixels.data() + SOS2::barWidth;
+    uint32_t *const presentedPixels = presentedSurface.data() + SOS2::barWidth;
     bool hasPresented = false;
+    // The side bar. The first frame carries it; later it goes alone.
+    SOS2::SideBar bar;
+    auto barCanvas = SkCanvas::MakeRasterDirect(
+        SkImageInfo::Make(SOS2::barWidth, pageHeight, kBGRA_8888_SkColorType, kPremul_SkAlphaType),
+        surfacePixels.data(), surfaceWidth * 4);
+    if (!barCanvas) return 3;
     // Every surface draws text as WebKit's own layer tiles do (contrast and
     // gamma from FontRenderOptions), so text keeps its weight across paths.
     auto surfaceProps = FontRenderOptions::singleton().createSurfaceProps();
     auto surface = SkSurfaces::WrapPixels(
         SkImageInfo::Make(pageWidth, pageHeight, kBGRA_8888_SkColorType, kPremul_SkAlphaType),
-        pixels.data(), pageWidth * 4, &surfaceProps);
+        pixels, surfaceWidth * 4, &surfaceProps);
     if (!surface) return 3;
-    schedule.pixels = pixels.data();
+    schedule.pixels = pixels;
     schedule.surface = surface.get();
     std::unique_ptr<SOS2::GPURaster> gpu;
     // Skia's GPU backend when the kernel offers a GPU (web_gpu.h), and with it
     // WebKit's compositor (web_gpu_compositor.h).
-    gpu = SOS2::GPURaster::create(pageWidth, pageHeight);
+    gpu = SOS2::GPURaster::create(pageWidth, pageHeight, SOS2::barWidth);
     schedule.gpu = gpu.get();
     // No layer exists yet: the first compositing update uses this compositor.
     if (gpu && (compositors.gpu = SOS2::GPUCompositor::create(pageWidth, pageHeight))) {
@@ -628,7 +656,7 @@ int main() {
         compositors.current = compositors.gpu.get();
     }
     auto &presenter =
-        *new VideoPresenter(compositors.cpu, *surface, pixels.data(), presentedPixels.data());
+        *new VideoPresenter(compositors.cpu, *surface, pixels, presentedPixels);
 
     // Returning from here destroys what the presenter draws into, and in
     // this order: first keep it from drawing again.
@@ -672,7 +700,7 @@ int main() {
             int received = sos2_next_event(&event);
             if (received < 0) return 5;
             if (!received) break;
-            input.handle(event);
+            if (bar.route(event, page.get())) input.handle(event);
         }
         auto surfaceState = sos2_surface_state();
         bool visible = surfaceState & USER_SURFACE_VISIBLE;
@@ -821,9 +849,12 @@ int main() {
                 // otherwise GPU painting is read back into the pixel buffer.
                 bool gpuFrame = schedule.gpuPresents();
                 IntRect shown = hasPresented ? presentation : IntRect(0, 0, pageWidth, pageHeight);
+                // The first frame is the whole surface, the side bar with it.
+                bool first = !hasPresented;
+                if (first) bar.draw(gpuFrame ? gpu->frameCanvas() : *barCanvas, pageHeight);
                 if (gpu &&
-                    !(gpuFrame ? gpu->present(std::span<const IntRect>(&shown, 1))
-                               : gpu->readBack(rectangles.span(), pixels.data(), pageWidth))) {
+                    !(gpuFrame ? gpu->present(shown, first)
+                               : gpu->readBack(rectangles.span(), pixels, surfaceWidth))) {
                     loseGPU();
                     continue;
                 }
@@ -841,7 +872,7 @@ int main() {
                     // from far down its results, goes as patches instead.
                     if (scroll.rect.width &&
                         !SOS2::scrollPixels(
-                             presentedPixels.data(), pageWidth, pageHeight,
+                             presentedPixels, surfaceWidth, pageWidth, pageHeight,
                              {scroll.rect.x, scroll.rect.y, scroll.rect.width, scroll.rect.height},
                              scroll.dx, scroll.dy)
                              .width)
@@ -863,12 +894,12 @@ int main() {
                         // between them.
                         for (const auto &rect : rectangles)
                             SOS2::appendChangedRegions(
-                                patches, pixels.data(), presentedPixels.data(), pageWidth,
+                                patches, pixels, presentedPixels, surfaceWidth,
                                 {unsigned(rect.x()), unsigned(rect.y()), unsigned(rect.width()),
                                  unsigned(rect.height())});
                     } else
-                        patches = SOS2::changedRegions(pixels.data(), presentedPixels.data(),
-                                                       pageWidth, bounds);
+                        patches =
+                            SOS2::changedRegions(pixels, presentedPixels, surfaceWidth, bounds);
                     static_assert(SOS2::PixelDamageList::limit == USER_FRAME_RECTS);
                     if (patches.count || scroll.rect.width) {
                         user_pixel_rect damageRects[USER_FRAME_RECTS];
@@ -876,18 +907,36 @@ int main() {
                             auto r = patches.rects[i];
                             damageRects[i] = {r.x, r.y, r.width, r.height};
                         }
-                        if (sos2_present_frame(pixels.data(), &scroll, damageRects, patches.count))
+                        user_pixel_rect whole{0, 0, surfaceWidth, pageHeight};
+                        if (first ? sos2_present_frame(surfacePixels.data(), &scroll, &whole, 1)
+                                  : presentView(pixels, scroll, damageRects, patches.count))
                             return 4;
                         for (unsigned i = 0; i < patches.count; ++i) {
                             auto r = patches.rects[i];
                             for (unsigned y = r.y; y < r.y + r.height; ++y)
-                                std::memcpy(presentedPixels.data() + y * pageWidth + r.x,
-                                            pixels.data() + y * pageWidth + r.x, r.width * 4);
+                                std::memcpy(presentedPixels + y * surfaceWidth + r.x,
+                                            pixels + y * surfaceWidth + r.x, r.width * 4);
                         }
                         hasPresented = true;
                     }
                 }
             }
+        }
+        // Back gained or lost an address to go to: the bar alone is drawn
+        // again and presented.
+        if (hasPresented && bar.stale()) {
+            std::lock_guard surfaceGuard(SOS2::surfaceLock());
+            bool gpuFrame = schedule.gpuPresents();
+            if (gpuFrame) gpu->makeCurrent();
+            bar.draw(gpuFrame ? gpu->frameCanvas() : *barCanvas, pageHeight);
+            user_pixel_rect columns{0, 0, SOS2::barWidth, pageHeight};
+            user_pixel_scroll none{};
+            if (gpuFrame) {
+                if (!gpu->present({}, true)) {
+                    loseGPU();
+                    continue;
+                }
+            } else if (sos2_present_frame(surfacePixels.data(), &none, &columns, 1)) return 4;
         }
         SOS2::publishBrowserState(page.get());
         if (!painted && !frame->loader().isLoading() &&

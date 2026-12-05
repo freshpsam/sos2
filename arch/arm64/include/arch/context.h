@@ -46,6 +46,13 @@ _Static_assert(sizeof(struct user_runtime) == 528, "assembly runtime size");
 /* A user entry point: an instruction's word. */
 static inline int arch_user_entry_valid(user_reg entry) { return !(entry & 3); }
 
+/* Whether an abort (vector 3 or 4) found no translation: ESR_EL1's fault
+ * status 0b0001xx, at any level. A lazy page's first touch is one
+ * (include/vm.h). */
+static inline int arch_trap_unmapped(const struct cpu_trap *trap) {
+    return (trap->vector == 3 || trap->vector == 4) && (trap->status & 0x3c) == 4;
+}
+
 /* Whether the trap interrupted EL0 in AArch64 (EL0t). */
 static inline int arch_trap_from_user(const struct cpu_trap *trap) {
     return (trap->context.pstate & 0x1f) == 0;

@@ -22,6 +22,15 @@ static uint64_t wall_base, monotonic_base, last_sample, next_poll, next_checkpoi
 static uint64_t requested_us, requested_at;
 static uint32_t last_counter;
 static bool ready, storage, tracking, have_record, working, requested;
+/* Any CPU reads the time (system_clock_read) while CPU 0 keeps it: odd
+ * while apply or invalidate changes what a reader takes. */
+static uint32_t sequence;
+
+static void change(void) {
+    arch_memory_barrier();
+    __atomic_store_n(&sequence, sequence + 1, __ATOMIC_RELAXED);
+    arch_memory_barrier();
+}
 
 static bool in_range(uint64_t us) {
     return us >= SYSTEM_CLOCK_MIN_SECONDS * 1000000 && us < SYSTEM_CLOCK_END_SECONDS * 1000000;
@@ -63,17 +72,21 @@ static bool restored_time(const struct calibration *value, uint32_t counter, uin
 static void publish(void) { page_host_clock_status(); }
 
 static void apply(uint64_t us, uint64_t sample, uint32_t counter, bool monitor) {
+    change();
     wall_base = us;
     monotonic_base = last_sample = sample;
+    ready = true;
+    change();
     last_counter = counter;
     next_poll = time_us() + POLL_US;
     next_checkpoint = time_us() + CHECKPOINT_US;
     tracking = monitor;
-    ready = true;
 }
 
 static void invalidate(void) {
+    change();
     ready = tracking = false;
+    change();
     publish();
     /* Persist invalidation so the RTC's assumed Unix epoch does not silently
      * restore time after a reset or frozen counter. */
@@ -123,12 +136,24 @@ done:
 bool system_clock_ready(void) { return ready; }
 
 bool system_clock_read(uint64_t *us) {
-    if (!us || !ready) return false;
+    if (!us) return false;
+    uint64_t wall, monotonic;
+    bool known;
+    for (;;) {
+        uint32_t before = __atomic_load_n(&sequence, __ATOMIC_RELAXED);
+        arch_memory_barrier();
+        known = ready;
+        wall = wall_base;
+        monotonic = monotonic_base;
+        arch_memory_barrier();
+        if (!(before & 1) && __atomic_load_n(&sequence, __ATOMIC_RELAXED) == before) break;
+        arch_yield();
+    }
     uint64_t now = time_us();
-    if (now < monotonic_base ||
-        now - monotonic_base >= SYSTEM_CLOCK_END_SECONDS * 1000000 - wall_base)
+    if (!known || now < monotonic ||
+        now - monotonic >= SYSTEM_CLOCK_END_SECONDS * 1000000 - wall)
         return false;
-    *us = wall_base + (now - monotonic_base);
+    *us = wall + (now - monotonic);
     return true;
 }
 
