@@ -1,6 +1,7 @@
 #ifndef SOS2_PROCESS_H
 #define SOS2_PROCESS_H
 #include "fdt.h"
+#include "user_abi.h"
 #include "arch/context.h"
 
 void user_runtime_init(void);
@@ -11,6 +12,10 @@ void arm_user_run(struct user_context *context);
  * and the timer's interrupt acknowledged. */
 void arm_trap_dispatch(struct cpu_trap *trap);
 bool process_init(struct platform_devices *devices, uintptr_t dtb);
+/* Room a GPU buffer's removal (vm_unmap_device) gave back at address in a
+ * process's space: placing finds it again, as after an unmapping. */
+struct vm_space;
+void process_room_freed(struct vm_space *space, user_ptr address);
 /* The scheduler's side of a CPU's loop (include/smp.h), on that CPU.
  * process_slice_begin gives it a ready thread's slice, or none: then a
  * nudge will tell it when to ask again. process_slice_end takes the slice's

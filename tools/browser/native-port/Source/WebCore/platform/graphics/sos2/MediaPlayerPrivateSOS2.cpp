@@ -165,12 +165,17 @@ void MediaPlayerPrivateSOS2::play()
 {
     m_playing = true;
     m_ended = false;
+    m_pausedAtEnd = false;
     updateRendererClock();
     m_timer.startRepeating(frameInterval);
 }
 
+// WebCore pauses the player itself once it reads the time at the end, as
+// the media source's ready state drops there, which can come before tick()
+// sees the end: the next tick reports it all the same, or ended never fires.
 void MediaPlayerPrivateSOS2::pause()
 {
+    m_pausedAtEnd = m_playing && reachedEnd();
     m_playing = false;
     updateRendererClock();
 }
@@ -228,6 +233,7 @@ Ref<MediaTimePromise> MediaPlayerPrivateSOS2::seekToTarget(const SeekTarget& tar
         return MediaTimePromise::createAndReject(PlatformMediaError::Cancelled);
     m_pendingSeek = target;
     m_ended = false;
+    m_pausedAtEnd = false;
     updateRendererClock();
     unsigned seek = ++m_seeks;
     m_seekPromise.emplace(PlatformMediaError::Cancelled);
@@ -290,6 +296,10 @@ void MediaPlayerPrivateSOS2::readyStateFromMediaSourceChanged()
 
 void MediaPlayerPrivateSOS2::characteristicsFromMediaSourceChanged()
 {
+    // Video that arrives after loading or seeking (with its init segment) has
+    // a first frame for tick() to show, even while paused.
+    if (m_waitingForFrame && hasVideo() && !m_timer.isActive())
+        m_timer.startRepeating(frameInterval);
     if (RefPtr player = m_player.get())
         player->characteristicChanged();
 }
@@ -374,7 +384,7 @@ void MediaPlayerPrivateSOS2::setNetworkState(MediaPlayer::NetworkState state)
         player->networkStateChanged();
 }
 
-// At each display frame while playing, or until the first frame after
+// At each display frame while playing, or until a video's first frame after
 // loading or seeking shows.
 void MediaPlayerPrivateSOS2::tick()
 {
@@ -392,17 +402,25 @@ void MediaPlayerPrivateSOS2::tick()
         m_naturalSize = size;
         player->sizeChanged();
     }
-    // Not while seeking: the renderer's clock is still where the seek left.
-    if (m_playing && !m_ended && !m_pendingSeek && m_mediaSource && m_mediaSource->isEnded()) {
-        auto duration = this->duration();
-        if (duration.isValid() && m_renderer->currentTime() >= duration) {
-            m_ended = true;
-            updateRendererClock();
-            player->timeChanged();
-        }
+    bool pausedAtEnd = std::exchange(m_pausedAtEnd, false);
+    if ((m_playing || pausedAtEnd) && reachedEnd()) {
+        m_ended = true;
+        updateRendererClock();
+        player->timeChanged();
     }
-    if ((!m_playing || m_ended) && !m_waitingForFrame)
+    // A source without video has no frame to wait for.
+    if ((!m_playing || m_ended) && !(m_waitingForFrame && hasVideo()))
         m_timer.stop();
+}
+
+// The clock at the duration of a source that ended. Not while seeking: the
+// renderer's clock is still where the seek left.
+bool MediaPlayerPrivateSOS2::reachedEnd() const
+{
+    if (m_ended || m_pendingSeek || !m_mediaSource || !m_mediaSource->isEnded())
+        return false;
+    auto duration = this->duration();
+    return duration.isValid() && m_renderer->currentTime() >= duration;
 }
 
 } // namespace WebCore

@@ -127,7 +127,13 @@ static void count(const struct battery_view *reading, uint64_t now) {
         gauge.at = gauge.kept_at = now;
         gauge.kept_uah = gauge.charge_uah;
     }
+    uint64_t span = now - gauge.at;
+    uint64_t asleep = gauge.standby_us < span ? gauge.standby_us : span;
     if (gauge.starting) {
+        /* Standby inside the start (the screen turned off as it boots) took
+         * its charge too: the highest reading counts from what is left. */
+        gauge.charge_uah -= (int64_t)cell->standby_ma * 1000 * (int64_t)asleep / 3600000000;
+        if (gauge.charge_uah < 0) gauge.charge_uah = 0;
         int32_t load_ma = reading->charging  ? -(int32_t)cell->charge_ma
                           : reading->charger ? 0
                                              : (int32_t)cell->light_ma;
@@ -140,8 +146,6 @@ static void count(const struct battery_view *reading, uint64_t now) {
         current = (int64_t)load_ma * 1000;
         gauge.starting = now < gauge.start_until;
     } else {
-        uint64_t span = now - gauge.at;
-        uint64_t asleep = gauge.standby_us < span ? gauge.standby_us : span;
         current = (ocv_at(gauge.charge_uah) - millivolts) * 1000000 / cell->resistance_mohm;
         if (current > DRAW_MAX_MA * 1000) current = DRAW_MAX_MA * 1000;
         if (current < -CHARGE_MAX_MA * 1000) current = -CHARGE_MAX_MA * 1000;

@@ -198,7 +198,9 @@ codec, whose class-D driver drives the speaker (`boards/nexus5/audio.c`, with
   plays the stock "speaker" path.
 - **Buffering:** the DSP takes 16-bit mono at 48 kHz from a ring in uncached
   RAM, in 20 ms periods, and holds 240 ms, which media playback's clock
-  subtracts (SYS_AUDIO's latency). The speaker and stream shut down 3 s after
+  subtracts (SYS_AUDIO's latency) up to the last period with the streams'
+  frames: the silence that follows does not hold the clock back once a stream
+  has ended. The speaker and stream shut down 3 s after
   the last frame. A failure powers down what came up and is retried 10 s later, three
   times at most.
 - **Tried:** a YouTube music video and its ads at full video rate, the DSP
@@ -331,8 +333,11 @@ the stock sources they follow.
   sector at a time (CMD24, about 0.5 MB/s). The card and controller clocks
   stop between bursts of I/O. The card stays selected and retains bus power.
 - **Randomness** (`kernel/protection/jitter_entropy.c`): jitterentropy seeds an
-  HMAC_DRBG. Its 1 MiB of noise memory is uncached, since the 2 MiB L2 would
-  hold it all; a collection gets 8 s, since standby's 300 MHz slows it.
+  HMAC_DRBG. It times with the CPU's cycle counter (PMCCNTR): on the 19.2 MHz
+  generic timer the collector's startup tests failed on 3 of 6 boots
+  (December 6, 2026), on the cycle counter on none of 6. Its 1 MiB of noise
+  memory is uncached, since the 2 MiB L2 would hold it all; a collection gets
+  8 s, since standby's 300 MHz slows it.
 
 ## Battery benchmark
 

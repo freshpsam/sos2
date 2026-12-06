@@ -352,6 +352,8 @@ struct Client::Impl {
     size_t decodedBytes = 0;
     z_stream inflater{};
     bool encodingReady = false, inflateActive = false, inflateFinished = false, gzip = false;
+    // Bytes after the compressed data are discarded, and all that follow them.
+    bool discarding = false;
     bool reused = false, retried = false, retrySafe = false;
     std::string failure;
 
@@ -367,8 +369,8 @@ struct Client::Impl {
             return;
         }
         std::string wire = request.method + " " + request.target +
-                           " HTTP/1.1\r\nHost: " + request.host + ":" +
-                           std::to_string(request.port) + "\r\nAccept-Encoding: gzip, deflate\r\n";
+                           " HTTP/1.1\r\nHost: " + authority(request) +
+                           "\r\nAccept-Encoding: gzip, deflate\r\n";
         Headers forwarded;
         for (const auto &header : request.headers) {
             if (!validToken(header.first) || !validText(header.second)) {
@@ -424,9 +426,13 @@ struct Client::Impl {
                 fail("HTTPS needs a valid clock and trusted root store", -2);
                 return;
             }
+            // SNI and the certificate check take a fully qualified name
+            // without its trailing dot (RFC 6066 section 3).
+            auto name = request.host;
+            if (name.ends_with('.')) name.pop_back();
             if (psa_crypto_init() != PSA_SUCCESS ||
                 mbedtls_ssl_setup(&connection->ssl, &tls().config) ||
-                mbedtls_ssl_set_hostname(&connection->ssl, request.host.c_str())) {
+                mbedtls_ssl_set_hostname(&connection->ssl, name.c_str())) {
                 fail("Unable to initialize verified TLS", -2);
                 return;
             }
@@ -471,13 +477,18 @@ struct Client::Impl {
 
     bool retry(bool unprocessedHTTP2 = false) {
         // A server can close an idle keep-alive socket between the status check
-        // and write. Retry once, only for bodyless GET/HEAD before any response.
-        if ((!reused && !unprocessedHTTP2) || retried || !retrySafe || headersReady()) return false;
+        // and write. Retry once, before any response: for bodyless GET/HEAD, or
+        // for any request an HTTP/2 server left unprocessed (RFC 9113 8.7).
+        if (retried || headersReady() || (!unprocessedHTTP2 && (!reused || !retrySafe)))
+            return false;
         retried = true;
         reused = false;
         close();
         sent = 0;
         parser = Parser(request.method == "HEAD");
+        // submit() moved the body into the stream. Over HTTP/1.1, outgoing
+        // still holds it.
+        if (h2Stream) request.body = std::move(h2Stream->upload);
         h2Stream.reset();
         h2Activity = 0;
         state = Connecting;
@@ -498,47 +509,67 @@ struct Client::Impl {
         state = Finished;
     }
 
-    void decode() {
-        if (!headersReady() || state == Failed) return;
+    // Decodes what the body holds. True while it keeps a lone byte until the
+    // next one comes, so reading must go on: two tell zlib data from raw
+    // DEFLATE, or another gzip member from other bytes.
+    bool decode() {
+        if (!headersReady() || state == Failed) return false;
         auto &input = response().body;
         if (!encodingReady) {
-            encodingReady = true;
             auto encoding = lower(response().header("content-encoding"));
             bool hasBody =
                 request.method != "HEAD" && response().status != 204 && response().status != 304;
             if (hasBody && !encoding.empty() && encoding != "identity") {
-                if (encoding != "gzip" && encoding != "deflate") {
+                // x-gzip is gzip (RFC 9110 8.4.1.3).
+                gzip = encoding == "gzip" || encoding == "x-gzip";
+                if (!gzip && encoding != "deflate") {
                     fail("Unsupported HTTP content encoding", -3);
-                    return;
+                    return false;
                 }
-                gzip = encoding == "gzip";
-                if (inflateInit2(&inflater, gzip ? 31 : 15) != Z_OK) {
+                // deflate means zlib data (RFC 9110 8.4.1.2), but some servers
+                // send raw DEFLATE, which other browsers take too. The zlib
+                // header, two bytes, tells them apart.
+                if (!gzip && input.size() < 2 && !complete()) return true;
+                bool zlib = input.size() >= 2 && (input[0] & 0x0f) == 8 && input[0] >> 4 <= 7 &&
+                            (input[0] << 8 | input[1]) % 31 == 0;
+                if (inflateInit2(&inflater, gzip ? 31 : zlib ? 15 : -15) != Z_OK) {
                     fail("Unable to initialize decompression", -3);
-                    return;
+                    return false;
                 }
                 inflateActive = true;
             }
+            encodingReady = true;
         }
         if (!inflateActive) {
             // As the inflate path below: while WebCore is behind, an HTTP/2
             // stream's bytes stay unconsumed, so its window, not this
             // buffer, holds the server back.
-            if (h2Stream && !complete() && decoded.size() >= 256 * 1024) return;
+            if (h2Stream && !complete() && decoded.size() >= 256 * 1024) return false;
             decodedBytes += input.size();
             if (h2Stream) connection->h2->consume(h2Stream, input.size());
             decoded.insert(decoded.end(), input.begin(), input.end());
             input.clear();
             if (complete()) finish();
-            return;
+            return false;
         }
         // A gzip representation may contain consecutive gzip members. A
         // later member can start in this buffer or arrive on a later poll.
-        if (inflateFinished && !input.empty()) {
-            if (!gzip || inflateReset(&inflater) != Z_OK) {
-                fail("Data after compressed response", -3);
-                return;
+        if (inflateFinished && gzip && !discarding && !input.empty()) {
+            if (input.size() < 2 && !complete()) return true;
+            if (input.size() >= 2 && input[0] == 0x1f && input[1] == 0x8b) {
+                if (inflateReset(&inflater) != Z_OK) {
+                    fail("Unable to initialize decompression", -3);
+                    return false;
+                }
+                inflateFinished = false;
             }
-            inflateFinished = false;
+        }
+        // Other bytes after the compressed data, such as a stray newline, are
+        // discarded as other browsers do, with all that follows them.
+        if (inflateFinished && !input.empty()) {
+            discarding = true;
+            if (h2Stream) connection->h2->consume(h2Stream, input.size());
+            input.clear();
         }
         // Bound both output storage and CPU work per poll, including compressed
         // bombs. Keep encoded input until its output has been drained by WebCore.
@@ -557,14 +588,14 @@ struct Client::Impl {
             size_t count = capacity - inflater.avail_out;
             if (count > maximumBody - decodedBytes) {
                 fail("Decoded HTTP body exceeds resource limit", -3);
-                return;
+                return false;
             }
             decodedBytes += count;
             decoded.insert(decoded.end(), buffer.data(), buffer.data() + count);
             if (result == Z_STREAM_END) inflateFinished = true;
             else if (result != Z_OK && result != Z_BUF_ERROR) {
                 fail("Invalid compressed response", -3);
-                return;
+                return false;
             }
             if (before == inflater.avail_in && !count) {
                 if (complete()) {
@@ -575,7 +606,7 @@ struct Client::Impl {
                         break;
                     }
                     fail("Truncated compressed response", -3);
-                    return;
+                    return false;
                 }
                 break;
             }
@@ -584,6 +615,7 @@ struct Client::Impl {
         if (h2Stream) connection->h2->consume(h2Stream, consumed);
         input.erase(input.begin(), input.begin() + consumed);
         if (complete() && inflateFinished && input.empty()) finish();
+        return false;
     }
 
     void poll() {
@@ -611,9 +643,9 @@ struct Client::Impl {
             return;
         }
         if (state == Receiving) {
-            decode();
+            bool waiting = decode();
             if (state == Finished || state == Failed || decoded.size() >= 65536 ||
-                !parser.response.body.empty())
+                (!parser.response.body.empty() && !waiting))
                 return;
         }
         if (state == Connecting) {
@@ -725,9 +757,9 @@ struct Client::Impl {
                     fail(parser.error().c_str(), -3);
                     return;
                 }
-                decode();
+                bool waiting = decode();
                 if (state == Finished || state == Failed || decoded.size() >= 65536 ||
-                    !parser.response.body.empty())
+                    (!parser.response.body.empty() && !waiting))
                     return;
             } else return;
         }

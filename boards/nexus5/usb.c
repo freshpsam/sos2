@@ -232,7 +232,13 @@ static void setup(void) {
         configure(value == 1);
         (void)control_ack();
     } else if (type == 0x02 && request == 1 && !value) { /* CLEAR_FEATURE(HALT) */
-        if ((s[4] & 15) == 1) configure(configured);
+        /* The named direction's stall and data toggle only (USB 2.0 9.4.5):
+         * the other direction and a transfer already primed stay as they are. */
+        if (configured && (s[4] & 15) == 1) {
+            bool in = s[4] & 0x80;
+            set(ENDPTCTRL1, (reg(ENDPTCTRL1) & ~(in ? CTRL_TXS : CTRL_RXS)) |
+                                (in ? CTRL_TXR : CTRL_RXR));
+        }
         (void)control_ack();
     } else {
         stall();

@@ -68,7 +68,8 @@ connects, so **Forget** survives a reboot. Keep it and images with it private.
 
 ## Installing
 
-`make redmi2` also writes the installed system to `build/redmi2-install`.
+`make redmi2` (with `STORAGE=ram`, the default) also writes the installed
+system to `build/redmi2-install`.
 `make publish` puts it on [GitHub Pages](https://freshpsam.github.io/sos2/)
 with every other device built (`PUBLISH=redmi2` publishes the phone alone).
 
@@ -148,7 +149,8 @@ After **CHECK FOR UPDATES** the updater lists every published or installed app.
   the kernel's 255 bytes of `sos2.*` arguments hold. The phone runs
   JavaScriptCore's interpreter (WebKit 2.54 turned its ARMv7 JIT off).
 - `STORAGE=persistent`: builds `build/redmi2-browser/boot.img`, which keeps
-  data on a [dedicated partition](#persistent-storage).
+  data on a [dedicated partition](#persistent-storage), and no installed
+  system.
 
 ## Persistent storage
 
@@ -191,7 +193,8 @@ failure stops storage for the boot; writes are never retried.
 - **CPU clock** (`boards/redmi2/cpu_clock.c`): while pages work, the cluster
   rises from lk2nd's 800 MHz to the fastest rate the speed-bin and PVS fuses
   allow, up to 1209.6 MHz at CPR's TURBO corner. It drops back a second later,
-  and to 200 MHz in standby. Rising waits for Wi-Fi's start-up RPM votes (MX
+  and to 200 MHz in standby; a wake-up whose rate the clock mux does not
+  confirm stays at 200 MHz and tries again every 250 ms. Rising waits for Wi-Fi's start-up RPM votes (MX
   at SUPER_TURBO, CX at NORMAL or above), which the Wi-Fi driver keeps. From
   75 C the rate drops a step every 250 ms, rising again below 65 C; without
   readings for a second it falls to 800 MHz. Only TSENS's TM half is read,

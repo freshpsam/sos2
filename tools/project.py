@@ -18,7 +18,7 @@ HELP = """SOS2 (README.md)
   make fetch      download the engine's pinned sources and the Adreno firmware
   make engine     build the engine bundle: runtime, WebKit, updater and apps
   make run        start SOS2 in QEMU
-  make redmi2     the Redmi 2's boot image, installed system and apps
+  make redmi2     the Redmi 2's boot image, installed system (STORAGE=ram) and apps
   make nexus5     the Nexus 5's RAM boot image, installed system and apps
   make gta7lite   the Galaxy Tab A7 Lite's images and installed system
   make x64        a PC's USB stick, installed system and apps

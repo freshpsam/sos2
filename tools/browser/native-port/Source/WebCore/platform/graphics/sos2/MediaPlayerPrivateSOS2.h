@@ -79,6 +79,7 @@ private:
     std::optional<VideoPlaybackQualityMetrics> videoPlaybackQualityMetrics() final;
 
     void tick();
+    bool reachedEnd() const;
     void updateRendererClock();
     void setNetworkState(MediaPlayer::NetworkState);
 
@@ -95,6 +96,7 @@ private:
     mutable MediaTime m_bufferedEnd;
     bool m_playing { false };
     bool m_ended { false };
+    bool m_pausedAtEnd { false }; // by WebCore, before tick() saw the end
     bool m_rendererRunning { false }; // as updateRendererClock last set it
     bool m_waitingForFrame { true }; // no frame shown since loading or seeking
     unsigned m_shownFrames { 0 }; // the renderer's count as tick() last saw it

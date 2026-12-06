@@ -11,11 +11,27 @@ std::string lower(std::string_view text) {
     return value;
 }
 
-static std::string_view trim(std::string_view value) {
+std::string_view trim(std::string_view value) {
     while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
         value.remove_prefix(1);
     while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.remove_suffix(1);
     return value;
+}
+
+// The trimmed items of a comma-separated field value, empty ones included.
+static std::vector<std::string_view> items(std::string_view value) {
+    std::vector<std::string_view> result;
+    for (;;) {
+        size_t comma = value.find(',');
+        result.push_back(trim(value.substr(0, comma)));
+        if (comma == std::string_view::npos) return result;
+        value.remove_prefix(comma + 1);
+    }
+}
+
+// The fields that frame the body, which must never be guessed at.
+static bool framing(std::string_view name) {
+    return name == "content-length" || name == "transfer-encoding";
 }
 
 static bool token(std::string_view text) {
@@ -71,6 +87,9 @@ void Parser::headers() {
     response.reason = status.size() > 12 ? std::string(status.substr(13)) : "";
     bool bodyless = head || response.status == 204 || response.status == 304;
     bool lengthSeen = false, transferSeen = false;
+    uint64_t length = 0;
+    // Whether the last line was a field, which an obs-fold line continues.
+    bool continuable = false;
     for (size_t at = end + 2; at + 2 < pending.size();) {
         end = pending.find("\r\n", at);
         if (end == std::string::npos) {
@@ -79,43 +98,74 @@ void Parser::headers() {
         }
         auto line = std::string_view(pending).substr(at, end - at);
         at = end + 2;
+        for (unsigned char c : line)
+            if ((c < 32 && c != '\t') || c == 127) {
+                fail("Invalid HTTP header");
+                return;
+            }
+        // An obs-fold line goes on with the last field's value after a space
+        // (RFC 9112 5.2), or is skipped with the line it continues. Folded
+        // framing would be ambiguous.
+        if (line.starts_with(' ') || line.starts_with('\t')) {
+            if (!continuable) continue;
+            auto &[name, value] = response.headers.back();
+            if (framing(name)) {
+                fail("Folded HTTP framing header");
+                return;
+            }
+            if (auto more = trim(line); !more.empty()) {
+                if (!value.empty()) value += ' ';
+                value += more;
+            }
+            continue;
+        }
+        // Skip a line that is no field and trim a space before the colon, as
+        // other browsers do, but fail rather than guess at the body's framing.
         auto colon = line.find(':');
-        if (colon == std::string_view::npos || !token(line.substr(0, colon))) {
+        auto name = lower(trim(line.substr(0, colon)));
+        bool field = colon != std::string_view::npos && token(name);
+        if (framing(name) && (!field || name.size() != colon)) {
             fail("Invalid HTTP header name");
             return;
         }
+        if (!field) {
+            continuable = false;
+            continue;
+        }
         auto value = trim(line.substr(colon + 1));
-        for (unsigned char c : value)
-            if ((c < 32 && c != '\t') || c == 127) {
-                fail("Invalid HTTP header value");
-                return;
-            }
-        auto name = lower(line.substr(0, colon));
         if (name == "content-length") {
-            if (lengthSeen || value.empty()) {
-                fail("Duplicate or invalid Content-Length");
-                return;
+            // One length repeated, in a list or in several fields, is that
+            // length (RFC 9112 6.3); different ones are ambiguous framing.
+            for (auto item : items(value)) {
+                uint64_t declared = 0;
+                auto result = std::from_chars(item.data(), item.data() + item.size(), declared);
+                if (result.ec != std::errc() || result.ptr != item.data() + item.size() ||
+                    (lengthSeen && declared != length)) {
+                    fail("Duplicate or invalid Content-Length");
+                    return;
+                }
+                length = declared;
+                lengthSeen = true;
             }
-            uint64_t declared = 0;
-            auto result = std::from_chars(value.data(), value.data() + value.size(), declared);
-            if (result.ec != std::errc() || result.ptr != value.data() + value.size() ||
-                (!bodyless && declared > maximumBody)) {
+            if (!bodyless && length > maximumBody) {
                 fail("Invalid or excessive Content-Length");
                 return;
             }
             // Representation metadata can exceed size_t on ARM32. No body
             // bytes are expected for HEAD/204/304, so never narrow that value.
-            remaining = bodyless ? 0 : static_cast<size_t>(declared);
-            lengthSeen = true;
+            remaining = bodyless ? 0 : static_cast<size_t>(length);
         }
         if (name == "transfer-encoding") {
-            if (transferSeen || lower(value) != "chunked") {
-                fail("Unsupported Transfer-Encoding");
-                return;
-            }
+            // Only chunked, though some servers repeat it.
+            for (auto item : items(value))
+                if (lower(item) != "chunked") {
+                    fail("Unsupported Transfer-Encoding");
+                    return;
+                }
             transferSeen = true;
         }
         response.headers.emplace_back(std::move(name), value);
+        continuable = true;
     }
     if (transferSeen && lengthSeen) {
         fail("Ambiguous HTTP response framing");
@@ -138,14 +188,9 @@ void Parser::headers() {
     finalHeaders = true;
     bool close = false, keepAlive = false;
     auto connection = lower(response.header("connection"));
-    std::string_view tokens(connection);
-    while (!tokens.empty()) {
-        size_t comma = tokens.find(',');
-        auto name = trim(tokens.substr(0, comma));
+    for (auto name : items(connection)) {
         close |= name == "close";
         keepAlive |= name == "keep-alive";
-        if (comma == std::string_view::npos) break;
-        tokens.remove_prefix(comma + 1);
     }
     response.persistent = state != UntilClose && !close && (http11 || keepAlive);
 }
@@ -153,7 +198,11 @@ void Parser::headers() {
 void Parser::feed(const uint8_t *data, size_t length) {
     while (length && state != Failed) {
         if (state == Done) {
-            fail("Data after HTTP response");
+            // Bytes past the end of the response, such as a body for HEAD, 204
+            // or 304 or a CRLF after the last chunk, are discarded (RFC 9112
+            // 6.3). They are out of the socket, where reusable() would see
+            // them, so the connection must not be reused.
+            response.persistent = false;
             return;
         }
         if (state == Fixed || state == ChunkBody || state == UntilClose) {
@@ -227,6 +276,9 @@ void Parser::feed(const uint8_t *data, size_t length) {
         } else {
             auto semi = line.find(';');
             auto size = line.substr(0, semi);
+            // Whitespace may follow the size, before any extension (RFC 9112 7.1.1).
+            while (!size.empty() && (size.back() == ' ' || size.back() == '\t'))
+                size.remove_suffix(1);
             if (size.empty() || size.size() > 8) {
                 fail("Invalid HTTP chunk size");
                 return;
@@ -238,7 +290,7 @@ void Parser::feed(const uint8_t *data, size_t length) {
                 return;
             }
             for (unsigned char byte : line)
-                if (byte < 32 || byte == 127) {
+                if ((byte < 32 && byte != '\t') || byte == 127) {
                     fail("Invalid HTTP chunk extension");
                     return;
                 }

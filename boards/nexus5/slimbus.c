@@ -64,6 +64,8 @@ enum {
     SAT_SUCCESS = 0x20
 };
 
+/* The bus's registers while the DSP powers it; 0 before a start and after a
+ * stop, so a cleanup after a failed start or a stop touches nothing. */
 static uintptr_t ngd;
 static bool selected;
 static uint8_t next_tid;
@@ -90,7 +92,7 @@ static bool power(bool active) {
 /* A message out: its words written from the first, then sent (or refused). */
 static bool send(const uint8_t *message, unsigned length) {
     uint32_t words[10] = {0};
-    if (!length || length > sizeof(words)) return false;
+    if (!ngd || !length || length > sizeof(words)) return false;
     memcpy(words, message, length);
     set(INT_CLR, TX_MSG_SENT | TX_ERRORS);
     for (unsigned i = 0; i < (length + 3) / 4; ++i) set(TX_MSG + 4 * i, words[i]);
@@ -111,7 +113,7 @@ static bool send(const uint8_t *message, unsigned length) {
 
 /* A message in, if one arrived: its length, else 0. */
 static unsigned receive(uint8_t *out) {
-    if (!(reg(INT_STAT) & RX_MSG_RCVD)) return 0;
+    if (!ngd || !(reg(INT_STAT) & RX_MSG_RCVD)) return 0;
     uint32_t words[10] = {0};
     words[0] = reg(RX_MSG);
     unsigned length = words[0] & 0x1f;
@@ -243,4 +245,7 @@ bool nexus5_slimbus_remove(uint8_t la, uint8_t channel) {
     return manager(MC_CHAN_CTRL, p, sizeof(p), 1) && manager(MC_RECONFIG_NOW, now, 2, 0);
 }
 
-bool nexus5_slimbus_stop(void) { return power(false); }
+bool nexus5_slimbus_stop(void) {
+    ngd = 0;
+    return power(false);
+}

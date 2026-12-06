@@ -241,11 +241,12 @@ static int present(struct gpu_client *client, const struct vm_space *space, unsi
         (r->format != 1 && r->format != 2) ||
         (r->bind & (RENDER_TARGET | SAMPLER_VIEW)) != (RENDER_TARGET | SAMPLER_VIEW))
         return USER_EINVAL;
-    int result = page_host_gpu_frame_check(slot, g.damage, g.count);
+    uint32_t lifetime = 0;
+    int result = page_host_gpu_frame_check(slot, g.damage, g.count, &lifetime);
     if (!result)
         result = virtio_gpu_frame_present(index_of(client), slot, context_of(client), r->id,
                                           r->format, g.damage, g.count);
-    if (!result) page_host_gpu_frame(slot, g.damage, g.count);
+    if (!result) page_host_gpu_frame(slot, lifetime, g.damage, g.count);
     return result;
 }
 

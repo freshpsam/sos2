@@ -35,8 +35,14 @@ def prepare():
     # The port's patches touch separate files, so their order does not matter.
     patches=sorted(PATCHES.glob('wpe-'+RECORD['version']+'-*.patch'))
     if not patches:raise RuntimeError('No WebKit patches for '+RECORD['version']+' in '+str(PATCHES))
-    for patch in patches:
-        name=patch.stem.removeprefix('wpe-'+RECORD['version']+'-')
+    names={patch.stem.removeprefix('wpe-'+RECORD['version']+'-'):patch for patch in patches}
+    # A patch removed or renamed since it was applied stays in the tree.
+    for marker in sorted(SOURCE.glob('.sos2-*-port')):
+        name=marker.name.removeprefix('.sos2-').removesuffix('-port')
+        if name not in names:
+            raise RuntimeError('WebKit '+name+' patch is gone but still applied in '+str(SOURCE)+': revert it '
+                               '(patch -R with the old patch from git) and delete '+str(marker)+', or remove the tree')
+    for name,patch in names.items():
         apply_patch(SOURCE,patch,'.sos2-'+name+'-port','WebKit '+name)
     overlay=ROOT/'tools/browser/native-port'
     for path in overlay.rglob('*'):

@@ -13,8 +13,8 @@ void redmi2_cpu_clock_poll(uint64_t user_us);
  * Linux's msm8916 CPU table), from 800 MHz with the CPU rail as lk2nd left
  * it; waking restores the divider lk2nd chose (GPLL0 / 1, 800 MHz), and the
  * next polls the faster clock. A pending change or a source other than GPLL0
- * keeps its rate, and waking keeps 200 MHz if the mux does not confirm the
- * restore. */
+ * keeps its rate; a restore the mux does not confirm keeps 200 MHz until a
+ * poll's retry, every 250 ms, takes. */
 void redmi2_cpu_clock_standby(bool slow);
 /* Whether the cluster may still run from the A53 PLL: a step down that did
  * not take, which the polls retry. Chip sleep must not cut its supplies. */

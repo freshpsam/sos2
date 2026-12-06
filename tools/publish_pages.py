@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Publish each device's installed system, its update and its apps on GitHub Pages.
 
-make redmi2 writes build/redmi2-install and build/apps-arm32 (ARM32), make gta7lite
-build/gta7lite-install and build/apps-arm64 (AArch64), make nexus5
-build/nexus5-install and build/apps-arm32 (the Redmi 2's ARM32 apps), make x64
+make redmi2 (with STORAGE=ram, the default) writes build/redmi2-install and
+build/apps-arm32 (ARM32), make gta7lite build/gta7lite-install and
+build/apps-arm64 (AArch64), make nexus5 build/nexus5-install and
+build/apps-arm32 (the Redmi 2's ARM32 apps), make x64
 build/x64-install and build/apps-x64, and make x86 build/x86-install (v86's
 files) and build/apps-x86; this pushes those of the devices built to the
 gh-pages branch of origin as a single commit, so the branch never keeps old

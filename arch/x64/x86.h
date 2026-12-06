@@ -82,8 +82,9 @@ uint32_t x86_apic_id(void);
 #define X86_IPI_INIT          0x4500u
 #define X86_IPI_STARTUP(page) (0x4600u | (page))
 void x86_send_ipi(uint32_t apic_id, uint32_t command);
-/* smp.c: a secondary CPU's kernel fault, recorded for CPU 0, which panics. */
-_Noreturn void x86_cpu_failed(struct cpu_record *cpu);
+/* smp.c: a secondary CPU's kernel fault, recorded with its failure text
+ * for CPU 0, which panics; or its start that failed, with none. */
+_Noreturn void x86_cpu_failed(struct cpu_record *cpu, const char *failure);
 /* mmu.c: the kernel's translation root (x86's pointer table), for the
  * trampoline; and the trampoline's page, writable while smp.c copies it, then
  * executable. */

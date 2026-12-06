@@ -172,6 +172,8 @@ int sos2_trylock(struct sos2_lock *lock) {
 void sos2_lock(struct sos2_lock *lock) {
     if (sos2_trylock(lock)) return;
     __atomic_add_fetch(&lock->waiters, 1, __ATOMIC_ACQ_REL);
+    /* Pairs with sos2_unlock's fence: the count is seen before the owner. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     while (!sos2_trylock(lock)) {
         unsigned owner = sos2_load(&lock->owner);
         if (owner) sos2_wait(&lock->owner, owner, USER_WAIT_FOREVER);
@@ -180,10 +182,15 @@ void sos2_lock(struct sos2_lock *lock) {
 }
 
 void sos2_unlock(struct sos2_lock *lock) {
-    if (sos2_load(&lock->owner) != self_id() || !lock->depth) abort();
+    /* Only the owner finds its own id there, and sees its own store. */
+    if (__atomic_load_n(&lock->owner, __ATOMIC_RELAXED) != self_id() || !lock->depth) abort();
     if (!--lock->depth) {
         sos2_store(&lock->owner, 0);
-        if (sos2_load(&lock->waiters)) sos2_wake(&lock->owner, 1);
+        /* The store before the load, which the fence orders: else a waiter
+         * counted just now may miss both the free owner and the wake (ARM32,
+         * x86 and x64 reorder). */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&lock->waiters, __ATOMIC_RELAXED)) sos2_wake(&lock->owner, 1);
     }
 }
 
@@ -259,8 +266,11 @@ void sos2_threads_init(void) {
     struct sos2_thread *main = &threads[0];
     main->used = 1;
     main->tid = call(SYS_THREAD_ID, 0, 0);
+    /* Cleared by the kernel as the thread ends, as a created thread's. */
+    main->completion = main->tid;
     if (init_tls(main)) finish(120);
-    if (call(SYS_THREAD_TLS, sos2_ptr(tls_pointer(main)), 0)) finish(121);
+    if (call(SYS_THREAD_TLS, sos2_ptr(tls_pointer(main)), sos2_ptr(&main->completion)))
+        finish(121);
 }
 
 /* A thread's own ID never changes while it runs, so a plain load: every lock
@@ -689,7 +699,7 @@ static uint64_t wait_end(const struct timespec *deadline, int *kind, uint64_t *n
         *kind = 0;
         *now = sos2_clock(0);
     }
-    return (uint64_t)deadline->tv_sec * 1000000 + (deadline->tv_nsec + 999) / 1000;
+    return sos2_timespec_us(deadline);
 }
 
 int pthread_mutex_timedlock(pthread_mutex_t *handle, const struct timespec *deadline) {
@@ -706,7 +716,10 @@ int pthread_mutex_timedlock(pthread_mutex_t *handle, const struct timespec *dead
     uint64_t now, end = wait_end(deadline, &kind, &now);
     int r = 0;
     uint32_t *word = place ? handle : &m->lock.owner;
-    if (m) __atomic_add_fetch(&m->lock.waiters, 1, __ATOMIC_ACQ_REL);
+    if (m) {
+        __atomic_add_fetch(&m->lock.waiters, 1, __ATOMIC_ACQ_REL);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST); /* as in sos2_lock */
+    }
     while (place ? !take_in_place(handle) : !sos2_trylock(&m->lock)) {
         if (now >= end) {
             r = ETIMEDOUT;
@@ -1011,8 +1024,9 @@ int pthread_barrier_init(pthread_barrier_t *handle, const pthread_barrierattr_t 
     for (unsigned i = 0; i < BARRIERS; ++i)
         if (sos2_cas(&barriers[i].used, 0, 1)) {
             barriers[i].count = count;
+            /* The generation carries on from a destroyed barrier here: a
+             * waiter of its last round still to see the change must. */
             sos2_store(&barriers[i].arrived, 0);
-            sos2_store(&barriers[i].generation, 0);
             sos2_store(handle, i + 1);
             return 0;
         }

@@ -109,6 +109,9 @@ static bool wait8(uintptr_t at, uint8_t mask, uint8_t value) {
  * INTCTL stays clear) cleared after it, without which QEMU's controller
  * sends no more. */
 static bool verb(unsigned node, uint32_t command, uint32_t *response) {
+    /* From the latest response: one that came after its verb gave up would
+     * otherwise answer this verb, and every later one the verb before. */
+    rirb_rp = mmio_read16(base + RIRBWP) & 0xff;
     corb_wp = (corb_wp + 1) % 256;
     corb[corb_wp] = (uint32_t)codec << 28 | (uint32_t)node << 20 | command;
     barrier();
@@ -336,6 +339,8 @@ static bool setup(void) {
     for (uint64_t deadline = time_us() + 10000; !(mmio_read16(base + CORBRP) & 0x8000);)
         if (time_us() > deadline) break; /* some controllers never show it */
     mmio_write16(base + CORBRP, 0);
+    for (uint64_t deadline = time_us() + 1000; mmio_read16(base + CORBRP) & 0x8000;)
+        if (time_us() > deadline) break; /* nor clear it */
     mmio_write16(base + CORBWP, 0);
     mmio_write16(base + RIRBWP, 0x8000);
     mmio_write16(base + RINTCNT, 1);

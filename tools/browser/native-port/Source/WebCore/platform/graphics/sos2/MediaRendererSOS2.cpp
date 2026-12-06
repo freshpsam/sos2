@@ -182,6 +182,12 @@ void MediaRendererSOS2::pause()
 void MediaRendererSOS2::seek(const MediaTime& time)
 {
     Locker locker { m_lock };
+    // Until the source buffers flush the tracks, a decoder thread could still
+    // write a sample from before the seek and anchor the clock there.
+    for (auto& track : m_tracks) {
+        Locker trackLocker { track->m_lock };
+        track->invalidate();
+    }
     m_anchorTime = time;
     m_audioAnchored = false;
     m_audioDrained = false;
@@ -518,12 +524,7 @@ void MediaRendererSOS2::Track::flush()
 {
     {
         Locker locker { m_lock };
-        ++m_generation;
-        m_queue.clear();
-        m_endOfStream = false;
-        m_firstShownTime = INT64_MAX;
-        m_condition.notifyAll();
-        notifyReady();
+        invalidate();
     }
     RefPtr renderer = m_renderer;
     if (!m_active || !renderer)
@@ -532,6 +533,18 @@ void MediaRendererSOS2::Track::flush()
         renderer->flushVideo();
     else
         renderer->flushAudio();
+}
+
+// The queue goes too: a sample takes the generation current when the decoder
+// thread takes it.
+void MediaRendererSOS2::Track::invalidate()
+{
+    ++m_generation;
+    m_queue.clear();
+    m_endOfStream = false;
+    m_firstShownTime = INT64_MAX;
+    m_condition.notifyAll();
+    notifyReady();
 }
 
 void MediaRendererSOS2::Track::endOfStream()
@@ -577,7 +590,7 @@ bool MediaRendererSOS2::Track::current(unsigned generation)
 bool MediaRendererSOS2::Track::openDecoder(std::span<const uint8_t> configuration)
 {
     avcodec_free_context(&m_context);
-    swr_free(&m_resampler);
+    freeResampler();
     m_configuration = Vector<uint8_t>(configuration);
     const AVCodec* codec = avcodec_find_decoder(isVideo() ? AV_CODEC_ID_H264 : AV_CODEC_ID_AAC);
     m_context = codec ? avcodec_alloc_context3(codec) : nullptr;
@@ -639,7 +652,7 @@ void MediaRendererSOS2::Track::run()
         if (generation != m_decoderGeneration || (m_drained && sample)) {
             avcodec_flush_buffers(m_context);
             if (generation != m_decoderGeneration)
-                swr_free(&m_resampler);
+                freeResampler();
             m_decoderGeneration = generation;
             m_drained = false;
         }
@@ -655,7 +668,7 @@ void MediaRendererSOS2::Track::run()
     av_frame_free(&m_frame);
     sws_freeContext(std::exchange(m_converter, nullptr));
     av_freep(&m_planes[0]);
-    swr_free(&m_resampler);
+    freeResampler();
 }
 
 // One sample, or with none the decoder's remaining frames at the end of
@@ -779,13 +792,24 @@ void MediaRendererSOS2::Track::outputAudio(unsigned generation)
     RefPtr renderer = m_renderer;
     if (!renderer)
         return;
+    // AAC changes channels or rate within one configuration (an ADTS header,
+    // an in-band PCE): a resampler made for other input would read planes the
+    // frame does not have, or play it at the wrong speed.
+    if (m_resampler && (av_channel_layout_compare(&m_resamplerLayout, &m_frame->ch_layout)
+        || m_resamplerRate != m_frame->sample_rate || m_resamplerFormat != m_frame->format))
+        freeResampler();
     if (!m_resampler) {
         AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
-        if (swr_alloc_set_opts2(&m_resampler, &stereo, AV_SAMPLE_FMT_S16, USER_AUDIO_RATE, &m_frame->ch_layout,
-            static_cast<AVSampleFormat>(m_frame->format), m_frame->sample_rate, 0, nullptr) < 0 || swr_init(m_resampler) < 0) {
-            swr_free(&m_resampler);
+        auto format = static_cast<AVSampleFormat>(m_frame->format);
+        if (swr_alloc_set_opts2(&m_resampler, &stereo, AV_SAMPLE_FMT_S16, USER_AUDIO_RATE,
+            &m_frame->ch_layout, format, m_frame->sample_rate, 0, nullptr) < 0
+            || swr_init(m_resampler) < 0
+            || av_channel_layout_copy(&m_resamplerLayout, &m_frame->ch_layout) < 0) {
+            freeResampler();
             return;
         }
+        m_resamplerRate = m_frame->sample_rate;
+        m_resamplerFormat = m_frame->format;
     }
     int capacity = swr_get_out_samples(m_resampler, m_frame->nb_samples);
     if (capacity <= 0)
@@ -802,6 +826,13 @@ void MediaRendererSOS2::Track::outputAudio(unsigned generation)
             value = static_cast<int16_t>(value * volume);
     }
     renderer->writeAudio(*this, generation, time, pcm);
+}
+
+// The layout's copy may hold a channel map of its own.
+void MediaRendererSOS2::Track::freeResampler()
+{
+    swr_free(&m_resampler);
+    av_channel_layout_uninit(&m_resamplerLayout);
 }
 
 } // namespace WebCore

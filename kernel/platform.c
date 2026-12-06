@@ -3,6 +3,7 @@
 #include "graphics.h"
 #include "display.h"
 #include "haptics.h"
+#include "smp.h"
 #include "spinlock.h"
 #ifdef SOS2_BOARD_GTA7LITE
 #include "gta7lite.h"
@@ -14,12 +15,31 @@
 #endif
 
 static struct framebuffer *panic_screen;
+static uint32_t panicking; /* CPU 0 has begun to stop the system. */
 
 bool spinlocks_live SPINLOCK_DATA;
 
 void spinlocks_enable(void) {
     spinlocks_live = true;
     barrier();
+}
+
+void smp_stop_on_failure(void) {
+    for (unsigned cpu = 1; cpu < CPU_MAX; ++cpu) {
+        const char *failure = cpu_failure(cpu);
+        if (failure) panic(failure);
+    }
+}
+
+/* A lock another CPU holds. A CPU that failed holding it never lets go, so
+ * CPU 0 looks for failed CPUs every 1024 tries, as its loop's turn would. */
+void spin_lock_slow(struct spinlock *lock) {
+    for (unsigned tries = 1;; ++tries) {
+        if (!__atomic_load_n(&lock->held, __ATOMIC_RELAXED) && spin_try(lock)) return;
+        arch_yield();
+        if (!(tries % 1024) && !arch_cpu_affinity() && !__atomic_load_n(&panicking, __ATOMIC_ACQUIRE))
+            smp_stop_on_failure();
+    }
 }
 
 void platform_set_framebuffer(struct framebuffer *fb) { panic_screen = fb; }
@@ -109,6 +129,18 @@ _Noreturn void panic(const char *message) {
     /* No loop is left to end a buzz. Only CPU 0 drives the vibrator, and its
      * SPMI wait reads the timer, whose zero frequency is itself a panic. */
     uint32_t affinity = arch_cpu_affinity(), frequency = arch_counter_frequency();
+    if (affinity) {
+        /* Another CPU leaves the report to CPU 0, which owns the display:
+         * CPU 0 finds the failure on its loop's next turn, or while it waits
+         * for a lock this CPU holds. Should it not take the report up within
+         * 2 s, this CPU shows the message itself. */
+        cpu_mark_failed(message);
+        for (uint64_t at = arch_counter(); frequency && arch_counter() - at < 2ull * frequency;)
+            if (__atomic_load_n(&panicking, __ATOMIC_ACQUIRE))
+                for (;;) arch_wait_event();
+    } else {
+        __atomic_store_n(&panicking, 1, __ATOMIC_RELEASE);
+    }
     if (!affinity && frequency) haptics_panic();
     if (panic_screen) {
         static const char stopped[] = "Boot stopped. Restart the device.";

@@ -10,13 +10,19 @@
 
 /* Secure randomness on the Redmi 2, the Nexus 5 and the Galaxy Tab A7 Lite,
  * which have no virtio RNG: jitterentropy's CPU timing jitter, measured with the generic
- * timer's count, seeds an HMAC_DRBG with SHA-256 (NIST SP 800-90A), which
+ * timer's count (the Nexus 5's with the CPU's cycle counter, below), seeds an
+ * HMAC_DRBG with SHA-256 (NIST SP 800-90A), which
  * serves every request. A jitter collection takes tens of milliseconds per
  * 32 bytes, so the generator is seeded from 48 bytes of it on the first
  * request and reseeded the same way every 10 minutes or 1 MiB; requests in
  * between take microseconds and never wait for the service worker.
  * Private, supervisor-only memory, including all temporary self-test state.
- * No user mapping, device PRNG credit, deterministic seed or timer fallback. */
+ * No user mapping, device PRNG credit, deterministic seed or timer fallback.
+ * Every collector passes the library's startup tests: startup runs up to
+ * three times when the library gives its collector up, and a collection
+ * that fails an intermittent health test gets a new collector, three times
+ * a boot. Other failures, timeouts included, turn randomness off until
+ * restart. */
 enum {
     UNIT = 4096,
     STATE_UNITS = 16,
@@ -25,7 +31,9 @@ enum {
     CHUNK = 32,
     SEED = 48,
     RESEED_BYTES = 1 << 20,
-    RESEED_US = 600000000
+    RESEED_US = 600000000,
+    STARTS = 3,
+    RECOVERIES = 3
 };
 
 /* Two arenas. jitterentropy times accesses to its noise memory (1 MiB, and
@@ -35,7 +43,10 @@ enum {
  * and the collector's startup health tests failed on some boots. The
  * collectors' other state stays cached. The noise arena holds two: after a
  * health test fails during startup, the collector is replaced by one with
- * twice the noise memory before the first is freed. */
+ * twice the noise memory before the first is freed. If that one fails too,
+ * its own replacement (4 MiB) does not fit: the library gives up and frees
+ * everything, and start() begins again in empty arenas. A collector that
+ * fails a collection is freed before its replacement starts. */
 static unsigned char noise_memory[UNIT * NOISE_UNITS] __attribute__((aligned(4096)));
 static unsigned char state_memory[UNIT * STATE_UNITS]
     __attribute__((aligned(4096), section(".cpu_private")));
@@ -51,6 +62,7 @@ static struct rand_data *collector;
 static jmp_buf escape;
 static uint64_t started, budget;
 static uint32_t hz, samples;
+static unsigned recoveries;
 static bool attempted, ready, active;
 static const char *failure = "Not initialized";
 
@@ -71,6 +83,62 @@ const char *entropy_error(void) { return failure; }
 static uint32_t frequency(void) { return arch_counter_frequency(); }
 
 static uint64_t counter(void) { return arch_counter_synchronized(); }
+
+#ifdef SOS2_BOARD_NEXUS5
+/* The Nexus 5's samples are the CPU's cycles (PMCCNTR, 32 bits, extended
+ * here). Its generic timer ticks every 78th cycle of the same crystal at the
+ * startup clock, which gave the collector's SHA-3 startup phase (about
+ * 216,000 cycles each time) two to five distinct deltas: its lag test failed
+ * on some boots (2026-12-05). Deadlines stay on the generic timer. A guarded
+ * operation runs on one CPU and turns that CPU's counter on first; one that
+ * does not count at startup leaves the generic timer's ticks. */
+static bool cycles;
+
+static void cycles_start(void) {
+    uint32_t control;
+    __asm__ volatile("mrc p15, 0, %0, c9, c12, 0" : "=r"(control));
+    /* PMCR: the counters on (E), counting every cycle (D clear); PMCNTENSET:
+     * the cycle counter. */
+    control = (control | 1u) & ~8u;
+    __asm__ volatile("mcr p15, 0, %0, c9, c12, 0\n mcr p15, 0, %1, c9, c12, 1\n isb"
+                     :
+                     : "r"(control), "r"(1u << 31)
+                     : "memory");
+}
+
+static uint32_t cycles_read(void) {
+    uint32_t value;
+    __asm__ volatile("isb\n mrc p15, 0, %0, c9, c13, 0" : "=r"(value));
+    return value;
+}
+
+static void sample_source(void) {
+    cycles_start();
+    uint32_t first = cycles_read();
+    delay_us(10);
+    cycles = cycles_read() - first >= 1000; /* 10 us at 100 MHz */
+}
+
+static void sample_prepare(void) {
+    if (cycles) cycles_start();
+}
+
+static uint64_t sample(uint64_t ticks) {
+    static uint32_t last;
+    static uint64_t wraps;
+    if (!cycles) return ticks;
+    uint32_t now = cycles_read();
+    if (now < last) wraps += 1ull << 32;
+    last = now;
+    return wraps | now;
+}
+#else
+static void sample_source(void) {}
+
+static void sample_prepare(void) {}
+
+static uint64_t sample(uint64_t ticks) { return ticks; }
+#endif
 
 void jent_memset_secure(void *p, size_t n) {
     volatile unsigned char *s = p;
@@ -111,8 +179,9 @@ void jent_zfree(void *p, size_t size) {
 
 void jent_get_nstime(uint64_t *out) {
     uint64_t now = counter();
-    /* A sample cap also terminates a stuck architectural counter. No aborted
-     * collector is reused: all its allocations are wiped by disable(). */
+    /* A sample cap also terminates a stuck architectural counter. An escape
+     * is final: it leaves the library halfway through a call, so nothing is
+     * tried again, and disable() wipes all the allocations. */
     if (!active) panic("entropy sampling outside guarded call");
 #ifdef SOS2_BOARD_GTA7LITE
     /* LK's watchdog keeps running through the startup tests, which may take
@@ -126,7 +195,7 @@ void jent_get_nstime(uint64_t *out) {
                   : phase == COLLECTOR ? "Collector startup timed out"
                                        : "Random collection timed out";
     else {
-        *out = now;
+        *out = sample(now);
         return;
     } /* Raw ticks preserve every bit of counter resolution. */
     longjmp(escape, 1);
@@ -161,6 +230,54 @@ static const char *startup_error(int code) {
     }
 }
 
+/* Each guarded library operation gets its own deadline. A successful
+ * startup test must not consume the collector's entire time allowance. */
+static void guard(enum entropy_phase next, uint64_t ticks) {
+    sample_prepare();
+    phase = next;
+    started = counter();
+    budget = ticks;
+    samples = 0;
+    active = true;
+}
+
+/* One startup: the library's startup test, then a collector through its
+ * startup health tests. 1 with the collector; 0 when the library gave it up,
+ * having freed all it took; -1 for any other failure. */
+static int start_once(void) {
+    guard(STARTUP, (uint64_t)hz * 10);
+    if (setjmp(escape)) return -1;
+    /* 1 MiB initial noise memory, allowed to grow inside its 4 MiB arena.
+     * Upstream enforces its minimum oversampling rate even when zero is used. */
+    unsigned flags = JENT_DISABLE_INTERNAL_TIMER | JENT_FORCE_FIPS | JENT_MAX_MEMSIZE_1MB;
+    int error = jent_entropy_init_ex(0, flags);
+    if (error) {
+        failure = startup_error(error);
+        return -1;
+    }
+    guard(COLLECTOR, (uint64_t)hz * 10);
+    if (!(collector = jent_entropy_collector_alloc(0, flags))) {
+        failure = "Collector startup failed";
+        return 0;
+    }
+    return 1;
+}
+
+/* A timer coarse for the CPU can make the SHA-3 startup phase too regular
+ * for the lag test in a collector and its replacement alike (the Nexus 5's
+ * generic timer did on 2 of 3 boots on 2026-12-05), so startup gets three
+ * attempts, each held to the same tests. */
+static bool start(void) {
+    int result = 0;
+    for (unsigned i = 0; i < STARTS && !result; ++i) result = start_once();
+    if (result < 1) {
+        disable();
+        return false;
+    }
+    failure = 0;
+    return true;
+}
+
 bool entropy_init(const struct platform_devices *devices) {
     (void)devices;
     if (attempted) return ready;
@@ -171,61 +288,44 @@ bool entropy_init(const struct platform_devices *devices) {
         disable();
         return false;
     }
-    started = counter();
-    budget = (uint64_t)hz * 10;
-    samples = 0;
-    active = true;
-    phase = STARTUP;
-    if (setjmp(escape)) {
-        disable();
-        return false;
-    }
-    /* 1 MiB initial noise memory, allowed to grow inside its 4 MiB arena.
-     * Upstream enforces its minimum oversampling rate even when zero is used. */
-    unsigned flags = JENT_DISABLE_INTERNAL_TIMER | JENT_FORCE_FIPS | JENT_MAX_MEMSIZE_1MB;
-    int error = jent_entropy_init_ex(0, flags);
-    if (error) {
-        failure = startup_error(error);
-        disable();
-        return false;
-    }
-    /* Each guarded library operation gets its own deadline. A successful
-     * startup test must not consume the collector's entire time allowance. */
-    phase = COLLECTOR;
-    started = counter();
-    budget = (uint64_t)hz * 10;
-    samples = 0;
-    if (!(collector = jent_entropy_collector_alloc(0, flags))) {
-        failure = "Collector startup failed";
-        disable();
-        return false;
-    }
+    sample_source();
+    if (!start()) return false;
     active = false;
     ready = true;
-    failure = 0;
     return true;
 }
 
-static bool collect(void *out, size_t size) {
-    started = counter();
+/* The read's size, the library's error, or 0 after an escape. */
+static ssize_t read_once(void *out, size_t size) {
 #ifdef SOS2_BOARD_NEXUS5
     /* The Nexus 5 collects slowly: 32 bytes took about 1.2 s at the 960 MHz
      * its bootloader leaves (2026-11-20), so about 4 s once standby parks
      * CPU 0 and the L2 at 300 MHz (boards/nexus5/cpu_clock.c), which a
      * collection already running then meets. */
-    budget = (uint64_t)hz * 8;
+    guard(READ, (uint64_t)hz * 8);
 #else
-    budget = hz;
+    guard(READ, hz);
 #endif
-    samples = 0;
-    active = true;
-    phase = READ;
-    if (setjmp(escape)) {
-        disable();
-        return false;
+    if (setjmp(escape)) return 0;
+    return jent_read_entropy(collector, out, size);
+}
+
+static bool collect(void *out, size_t size) {
+    ssize_t result = read_once(out, size);
+    /* An intermittent failure (RCT, APT, lag, RCT with memory) stays with
+     * its collector, so a new one passes the startup tests and the read is
+     * tried once more. Other results, the permanent failures among them,
+     * and timeouts are final. */
+    if ((result == -2 || result == -3 || result == -5 || result == -9) &&
+        recoveries < RECOVERIES) {
+        ++recoveries;
+        jent_entropy_collector_free(collector);
+        collector = 0;
+        if (!start()) return false;
+        result = read_once(out, size);
     }
-    if (jent_read_entropy(collector, out, size) != (ssize_t)size) {
-        failure = "Continuous health test failed";
+    if (result != (ssize_t)size) {
+        if (result) failure = "Continuous health test failed";
         disable();
         return false;
     }

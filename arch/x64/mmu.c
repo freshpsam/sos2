@@ -817,6 +817,7 @@ bool vm_copy_to_user(const struct vm_space *s, user_ptr address, const void *dat
     const unsigned char *source = data;
     while (size) {
         void *destination = vm_resolve(s, address, VM_WRITE);
+        if (!destination) return false;
         size_t n = PAGE_SIZE - (address & (PAGE_SIZE - 1));
         if (n > size) n = size;
         memcpy(destination, source, n);

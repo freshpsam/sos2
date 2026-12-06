@@ -20,6 +20,13 @@ struct Request {
     std::vector<uint8_t> body;
 };
 
+// The request's Host header and HTTP/2 :authority: the port only when it is
+// not the scheme's own, as the URL has it (RFC 9110 4.2.3).
+inline std::string authority(const Request &request) {
+    if (request.port == (request.tls ? 443u : 80u)) return request.host;
+    return request.host + ":" + std::to_string(request.port);
+}
+
 struct Response {
     unsigned status = 0;
     std::string reason;
@@ -124,4 +131,6 @@ private:
 };
 
 std::string lower(std::string_view);
+// A field value without the spaces and tabs around it.
+std::string_view trim(std::string_view);
 }

@@ -21,11 +21,17 @@
 enum {
     SESSIONS = FILE_SERVER_SESSIONS,
     PATH_BYTES = USER_PATH_MAX + 1,
-    /* The control connection's received bytes, more than a segment, so
-     * that one always fits once the lines before it are taken; and its
+    /* The control connection's received bytes: lwIP may deliver many
+     * segments at once (those that came after a lost one), and what has no
+     * room waits (held) until the lines before it are taken. And its
      * longest line. */
     COMMAND_BYTES = 4096,
     LINE_MAX = 512,
+    /* Commands wait while lwIP's send queue has less room than this, in
+     * segments and bytes, so that the longest reply (MLST's) and a
+     * transfer's last after it fit: one refused ends the session. */
+    REPLY_SEGMENTS = 4,
+    REPLY_BYTES = 512,
     RING_BYTES = TCP_WND,
     RING_PAGES = (RING_BYTES + PAGE_SIZE - 1) / PAGE_SIZE,
     /* A step reads, writes or lists at most this; a read waits for this
@@ -44,7 +50,7 @@ enum {
 
 _Static_assert(STEP_BYTES <= USER_FILE_READ_MAX && STEP_LEAST <= RING_BYTES,
                "a step is one file call");
-_Static_assert(COMMAND_BYTES > TCP_MSS + LINE_MAX, "a segment fits beside a partial line");
+_Static_assert(COMMAND_BYTES > LINE_MAX, "a whole line and its end fit");
 _Static_assert(MEMP_NUM_TCP_PCB_LISTEN >= 2 + SESSIONS,
                "the remote desktop's listener, the server's and a session's each");
 
@@ -58,18 +64,21 @@ enum transfer { NO_TRANSFER, RETRIEVE, LIST, NAMES, FACTS, STORE };
 enum request {
     NO_REQUEST, INFO, MAKE, REMOVE_FILE, REMOVE_DIRECTORY, RENAME, OPEN_FILE, CLOSE_FILE
 };
-enum step { NO_STEP, REQUEST, READ, WRITE };
+enum step { NO_STEP, REQUEST, TRUNCATE, READ, WRITE };
 
 struct session {
     struct tcp_pcb *control, *listener, *data;
     enum phase phase;
-    bool failed;       /* closed, lost, timed out or quit: the poll ends it */
+    bool failed;       /* lost, timed out, quit or closed: the poll ends it */
+    bool closing;      /* the client's FIN: its lines are answered first */
     uint64_t deadline; /* the login's, then idleness's */
     ip4_addr_t peer;
-    /* The control connection's received bytes, and the line to act on. */
+    /* The control connection's received bytes, and the line to act on;
+     * not told to TCP (tcp_recved) until taken. */
     uint8_t received[COMMAND_BYTES];
     unsigned head, count;
-    bool overlong; /* the rest of a line too long is passed over */
+    struct pbuf *held; /* a delivery's bytes that received had no room for */
+    bool overlong;     /* the rest of a line too long is passed over */
     bool line_ready;
     char line[LINE_MAX + 1];
     char cwd[PATH_BYTES], path[PATH_BYTES], from[PATH_BYTES];
@@ -83,6 +92,7 @@ struct session {
     const char *ending; /* the transfer's last reply, once its file is closed */
     int32_t error;      /* a read's or write's failure */
     uint32_t handle;    /* the transfer's file or directory, until its end */
+    bool truncate;      /* a STOR's file, emptied once its data comes */
     /* The transfer's bytes; written: taken from the ring and not yet told
      * to TCP (tcp_recved). */
     uint8_t *ring;
@@ -112,6 +122,12 @@ static void reply(struct session *s, const char *text) {
     if (tcp_write(s->control, text, (u16_t)strlen(text), TCP_WRITE_FLAG_COPY) != ERR_OK)
         s->failed = true;
     else (void)tcp_output(s->control);
+}
+
+/* Room in lwIP's send queue for replies (REPLY_SEGMENTS). */
+static bool can_reply(const struct session *s) {
+    return s->control && tcp_sndqueuelen(s->control) <= TCP_SND_QUEUELEN - REPLY_SEGMENTS &&
+           tcp_sndbuf(s->control) >= REPLY_BYTES;
 }
 
 static bool same(const char *a, const char *b) { return !strcmp(a, b); }
@@ -228,6 +244,12 @@ static void acknowledge(struct session *s, unsigned length) {
         tcp_recved(s->data, (u16_t)(length > 0xffff ? 0xffff : length));
 }
 
+/* The ring emptied, its bytes told to TCP as taken. */
+static void ring_clear(struct session *s) {
+    acknowledge(s, s->ring_count + s->written);
+    s->ring_head = s->ring_count = s->written = 0;
+}
+
 /* The worker's steps. */
 
 static user_ptr pointer(const void *p) { return (user_ptr)(uintptr_t)p; }
@@ -270,10 +292,12 @@ static unsigned list_entry(struct session *s, const struct user_dir_entry *entry
 static int32_t open_transfer(struct session *s) {
     int32_t handle, result = 0;
     if (s->transfer == STORE) {
-        unsigned flags = FILE_WRITE | FILE_CREATE |
-                         (s->append ? FILE_APPEND : s->offset ? 0 : FILE_TRUNCATE);
+        /* Its file is emptied once the upload's data comes (step_wanted):
+         * one whose data connection fails leaves the file as it was. */
+        unsigned flags = FILE_WRITE | FILE_CREATE | (s->append ? FILE_APPEND : 0);
         if ((handle = path_call(SYS_FILE_OPEN, s->path, flags, 0)) < 0) return handle;
         s->handle = (uint32_t)handle;
+        s->truncate = !s->append && !s->offset;
         if (s->offset && !s->append) {
             /* REST: a resumed upload goes on from at most the file's end. */
             int32_t size = file_call(SYS_FILE_SIZE, s->handle, 0, 0, 0);
@@ -359,10 +383,22 @@ static void write_step(struct session *s) {
     s->written += (unsigned)count;
 }
 
+/* An upload's file emptied, as its STOR asks, before its first bytes. */
+static void truncate_step(struct session *s) {
+    int32_t result = file_call(SYS_FILE_TRUNCATE, s->handle, 0, 0, 0);
+    if (result < 0) s->error = result;
+    s->truncate = false;
+}
+
 static enum step step_wanted(const struct session *s) {
     if (s->phase == FREE || s->running) return NO_STEP;
     if (s->request) return s->done ? NO_STEP : REQUEST;
     if (!s->handle || s->error || s->ending) return NO_STEP;
+    if (s->transfer == STORE && s->truncate) {
+        /* Once the data connection has brought bytes, or its end. */
+        bool begun = s->data_state == OPEN && !s->data_lost && (s->ring_count || s->data_ended);
+        return begun ? TRUNCATE : NO_STEP;
+    }
     if (s->transfer == STORE)
         return s->ring_count && (s->ring_count >= STEP_LEAST || s->data_ended) ? WRITE : NO_STEP;
     return ring_room(s) >= STEP_LEAST ? READ : NO_STEP;
@@ -384,7 +420,8 @@ void file_server_service(void) {
         if (step == REQUEST) {
             s->result = request(s);
             s->done = true;
-        } else if (step == READ) read_step(s);
+        } else if (step == TRUNCATE) truncate_step(s);
+        else if (step == READ) read_step(s);
         else write_step(s);
         s->running = false;
         return;
@@ -454,7 +491,8 @@ static err_t data_accepted(void *argument, struct tcp_pcb *pcb, err_t error) {
 
 /* Graceful, a close sends what is queued, then FIN; false while lwIP has no
  * room for it, to try again. Any received bytes not yet taken would make it
- * a reset instead. */
+ * a reset instead. Bytes it brought ahead of a STOR that never came, or was
+ * refused, go with it. */
 static bool data_close(struct session *s, bool graceful) {
     if (s->listener) {
         (void)tcp_close(s->listener);
@@ -475,6 +513,7 @@ static bool data_close(struct session *s, bool graceful) {
     }
     s->data_state = NO_DATA;
     s->data_ended = s->data_lost = false;
+    if (!s->transfer) ring_clear(s);
     return true;
 }
 
@@ -501,16 +540,11 @@ static void data_connect(struct session *s) {
 
 /* Transfers. */
 
-/* The ring emptied, its bytes told to TCP as taken. */
-static void ring_clear(struct session *s) {
-    acknowledge(s, s->ring_count + s->written);
-    s->ring_head = s->ring_count = s->written = 0;
-}
-
 static void transfer_reset(struct session *s) {
     s->transfer = NO_TRANSFER;
     s->ending = 0;
     s->error = 0;
+    s->truncate = false;
     ring_clear(s);
 }
 
@@ -560,7 +594,8 @@ static void transfer_step(struct session *s) {
         if (s->written) s->deadline = loop_time_us() + IDLE_US;
         acknowledge(s, s->written);
         s->written = 0;
-        if (s->data_ended && !s->ring_count && !s->running)
+        /* An empty upload empties its file too. */
+        if (s->data_ended && !s->ring_count && !s->running && !s->truncate)
             transfer_end(s, "226 Transfer complete\r\n", true);
         return;
     }
@@ -856,25 +891,39 @@ static void execute(struct session *s, const char *verb, const char *argument) {
     else reply(s, "502 Command not implemented\r\n");
 }
 
+/* As many of the held bytes as received has room for. */
+static void take_held(struct session *s) {
+    if (!s->held || s->count == COMMAND_BYTES) return;
+    unsigned length = network_ring_put(s->received, COMMAND_BYTES, s->head, s->count, s->held);
+    s->count += length;
+    if (length < s->held->tot_len) s->held = pbuf_free_header(s->held, (u16_t)length);
+    else {
+        pbuf_free(s->held);
+        s->held = 0;
+    }
+}
+
+/* Bytes taken, told to TCP, and held ones moved into their room. */
 static void consume(struct session *s, unsigned length) {
     s->head = (s->head + length) % COMMAND_BYTES;
     s->count -= length;
     if (s->control) tcp_recved(s->control, (u16_t)length);
+    take_held(s);
 }
 
 /* The next whole line into s->line, Telnet's commands (IAC and the byte
- * after it, as clients send them before ABOR) and its CR left out. */
+ * after it, as clients send them before ABOR) and its CR left out. A line
+ * passed over is answered, so each waits for room (can_reply). */
 static bool next_line(struct session *s) {
-    for (;;) {
+    while (can_reply(s)) {
         unsigned end = 0;
         while (end < s->count && s->received[(s->head + end) % COMMAND_BYTES] != '\n') ++end;
         if (end == s->count) {
-            if (s->count >= LINE_MAX) {
-                if (!s->overlong) reply(s, "500 Line too long\r\n");
-                s->overlong = true;
-                consume(s, s->count);
-            }
-            return false;
+            if (s->count < LINE_MAX) return false;
+            if (!s->overlong) reply(s, "500 Line too long\r\n");
+            s->overlong = true;
+            consume(s, s->count);
+            continue;
         }
         if (s->overlong || end > LINE_MAX) {
             if (!s->overlong) reply(s, "500 Line too long\r\n");
@@ -902,17 +951,26 @@ static bool next_line(struct session *s) {
         s->line_ready = true;
         return true;
     }
+    return false;
 }
 
 static void commands(struct session *s) {
-    for (unsigned n = 0; n < COMMANDS_PER_POLL && !s->failed; ++n) {
+    /* Each waits for room for its reply: a client that sends many at once
+     * is slowed by TCP's window, its lines kept. */
+    for (unsigned n = 0; n < COMMANDS_PER_POLL && !s->failed && can_reply(s); ++n) {
         if (s->request) {
             if (!s->done) return;
             s->request = NO_REQUEST;
             s->then(s);
             continue;
         }
-        if (!s->line_ready && !next_line(s)) return;
+        if (!s->line_ready && !next_line(s)) {
+            /* After the client's FIN, the session ends once its last line
+             * is answered (can_reply: none waits for room) and no transfer
+             * runs. */
+            if (s->closing && !s->transfer && can_reply(s)) s->failed = true;
+            return;
+        }
         char verb[5];
         unsigned length = 0;
         while (length < 4 && s->line[length] && s->line[length] != ' ') {
@@ -923,9 +981,9 @@ static void commands(struct session *s) {
         const char *argument = s->line + length;
         if (*argument == ' ') ++argument;
         /* During a transfer only these, and none while its last reply
-         * waits; the rest wait for its end. */
-        if (s->transfer && (s->ending || (!same(verb, "ABOR") && !same(verb, "QUIT") &&
-                                          !same(verb, "STAT") && !same(verb, "NOOP"))))
+         * waits; the rest, QUIT too, wait for its end and that reply. */
+        if (s->transfer &&
+            (s->ending || (!same(verb, "ABOR") && !same(verb, "STAT") && !same(verb, "NOOP"))))
             return;
         /* After a wrong password the next waits its turn. */
         if (same(verb, "PASS") && s->phase == PASS && remote_desktop_refusing()) return;
@@ -942,22 +1000,20 @@ static void commands(struct session *s) {
 static err_t control_received(void *argument, struct tcp_pcb *pcb, struct pbuf *p, err_t error) {
     (void)pcb;
     struct session *s = argument;
-    if (!p || error != ERR_OK) { /* closed by the client */
+    if (error != ERR_OK) {
         if (p) pbuf_free(p);
         s->failed = true;
         return ERR_OK;
     }
-    /* lwIP keeps what does not fit and offers it again, once the lines
-     * before it are taken; what never could fits no session. */
-    if (p->tot_len > COMMAND_BYTES) {
-        pbuf_free(p);
-        s->failed = true;
+    if (!p) { /* the client's FIN */
+        s->closing = true;
         return ERR_OK;
     }
-    if (p->tot_len > COMMAND_BYTES - s->count) return ERR_MEM;
-    network_ring_put(s->received, COMMAND_BYTES, s->head, s->count, p);
-    s->count += p->tot_len;
-    pbuf_free(p);
+    /* What received has no room for is held, taken as lines before it are;
+     * while some is, lwIP keeps the next delivery and offers it again. */
+    if (s->held) return ERR_MEM;
+    s->held = p;
+    take_held(s);
     return ERR_OK;
 }
 
@@ -1003,8 +1059,10 @@ static void session_end(struct session *s) {
         /* Unread bytes would make the close a reset, which may beat the
          * last reply. */
         if (s->count) tcp_recved(s->control, (u16_t)s->count);
+        if (s->held) tcp_recved(s->control, s->held->tot_len);
         network_close(s->control);
     }
+    if (s->held) pbuf_free(s->held);
     if (s->ring) vm_cpu_free(s->ring, RING_PAGES);
     memset(s, 0, sizeof(*s));
     --state.open;

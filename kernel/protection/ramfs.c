@@ -28,6 +28,10 @@ struct node {
     uint16_t parent, child, sibling;
     uint8_t type, linked;
     uint32_t refs, size;
+    /* Above every sibling linked before it, so a directory's children (the
+     * newest first) fall in serial: a listing goes on below the last one it
+     * gave, whatever was linked or unlinked since. */
+    uint64_t serial;
     uint16_t index[INDEXES];
     char name[RAMFS_NAME_MAX + 1];
 };
@@ -36,6 +40,7 @@ static unsigned char *base;
 static struct node *nodes;
 static uint32_t page_count, node_pages, free_count;
 static uint16_t free_head;
+static uint64_t serials;
 
 static void *page_at(uint16_t page) { return base + (size_t)page * PAGE; }
 
@@ -123,6 +128,7 @@ static unsigned node_take(unsigned type, const char *name, size_t length) {
 }
 
 static void link_node(unsigned dir, unsigned id) {
+    nodes[id].serial = ++serials;
     nodes[id].parent = (uint16_t)dir;
     nodes[id].sibling = nodes[dir].child;
     nodes[dir].child = (uint16_t)id;
@@ -276,7 +282,7 @@ static void describe(unsigned id, const char *name, struct ramfs_entry *e) {
     memcpy(e->name, name, length + 1);
 }
 
-int ramfs_read_dir(unsigned node, unsigned *position, struct ramfs_entry *e) {
+int ramfs_read_dir(unsigned node, uint64_t *position, struct ramfs_entry *e) {
     if (nodes[node].type != RAMFS_DIR) return USER_ENOTDIR;
     if (*position < 2) {
         describe(node, *position ? ".." : ".", e);
@@ -284,11 +290,14 @@ int ramfs_read_dir(unsigned node, unsigned *position, struct ramfs_entry *e) {
         ++*position;
         return 1;
     }
+    /* Past 2, the position is 2 plus the serial of the child given last: the
+     * next is the first older one. */
     unsigned id = nodes[node].child;
-    for (unsigned i = 2; id != NONE && i < *position; ++i) id = nodes[id].sibling;
+    if (*position > 2)
+        while (id != NONE && nodes[id].serial >= *position - 2) id = nodes[id].sibling;
     if (id == NONE) return 0;
     describe(id, nodes[id].name, e);
-    ++*position;
+    *position = nodes[id].serial + 2;
     return 1;
 }
 

@@ -51,8 +51,9 @@ struct HTTP2Session::Impl {
             size > maximumHeaders - value->metadata - nameSize - 32)
             return reject(*value, "HTTP/2 headers exceed resource limit");
         value->metadata += nameSize + size + 32;
+        // Whitespace around a value is not part of it, as over HTTP/1 (see Impl()).
         std::string key(reinterpret_cast<const char *>(name), nameSize),
-            text(reinterpret_cast<const char *>(data), size);
+            text(trim({reinterpret_cast<const char *>(data), size}));
         if (key == ":status") {
             auto parsed = std::from_chars(text.data(), text.data() + text.size(), value->status);
             if (value->headersReady || text.size() != 3 || parsed.ec != std::errc() ||
@@ -204,6 +205,10 @@ struct HTTP2Session::Impl {
             }
         });
         nghttp2_option_set_no_auto_window_update(options, 1);
+        // RFC 9113 8.2.1 makes a value with spaces or tabs around it fail its
+        // stream, which other browsers do not; header() trims them instead.
+        // Controls and bad names still reach invalidHeader().
+        nghttp2_option_set_no_rfc9113_leading_and_trailing_ws_validation(options, 1);
         nghttp2_option_set_max_continuations(options, 4);
         nghttp2_option_set_max_send_header_block_length(options, maximumHeaders);
         nghttp2_option_set_max_outbound_ack(options, 8);
@@ -245,7 +250,7 @@ std::shared_ptr<HTTP2Stream> HTTP2Session::submit(Request &request) {
     }
     Headers headers = {{":method", request.method},
                        {":scheme", "https"},
-                       {":authority", request.host + ":" + std::to_string(request.port)},
+                       {":authority", authority(request)},
                        {":path", request.target},
                        {"accept-encoding", "gzip, deflate"}};
     for (auto &header : request.headers) headers.emplace_back(lower(header.first), header.second);

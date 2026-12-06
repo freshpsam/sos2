@@ -30,6 +30,9 @@ struct stick {
     struct usb_endpoint in, out;
     uint8_t slot, interface;
     bool used;
+    /* A new one each time the stick goes: a command on it stops there,
+     * before its device number can reach the next device given it. */
+    uint32_t generation;
 };
 
 static struct stick sticks[STICKS];
@@ -50,7 +53,8 @@ bool usb_storage_attach(unsigned slot, unsigned interface, const struct usb_endp
                         const struct usb_endpoint *out) {
     for (unsigned i = 0; i < STICKS; ++i)
         if (!sticks[i].used) {
-            sticks[i] = (struct stick){*in, *out, (uint8_t)slot, (uint8_t)interface, true};
+            sticks[i] = (struct stick){*in,   *out, (uint8_t)slot, (uint8_t)interface,
+                                       true, sticks[i].generation};
             checked[i] = false;
             return true;
         }
@@ -61,6 +65,7 @@ void usb_storage_detach(unsigned slot) {
     for (unsigned i = 0; i < STICKS; ++i)
         if (sticks[i].used && sticks[i].slot == slot) {
             sticks[i].used = false;
+            ++sticks[i].generation;
             if (card == &sticks[i]) failed = true;
         }
 }
@@ -80,20 +85,39 @@ static uint32_t be32(const uint8_t *p) {
     return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3];
 }
 
+/* Whether the stick a command began on is still there: every request waits,
+ * and the stick may go meanwhile. */
+static bool here(const struct stick *s, uint32_t generation) {
+    return s->used && s->generation == generation;
+}
+
+/* A bulk transfer, and an endpoint's halt cleared, on the stick of
+ * generation only. */
+static bool bulk(const struct stick *s, uint32_t generation, const struct usb_endpoint *e,
+                 void *data, uint32_t length, uint32_t *done, uint32_t timeout_us) {
+    return here(s, generation) && usb_bulk(e, data, length, done, timeout_us);
+}
+
+static void clear_halt(const struct stick *s, uint32_t generation, const struct usb_endpoint *e) {
+    if (here(s, generation)) (void)usb_clear_halt(e);
+}
+
 /* Bulk-only mass storage reset, then both endpoints' halts cleared, on the
  * device and the controller (5.3.4). */
-static void reset_recovery(const struct stick *s) {
-    (void)usb_control(s->slot, 0x21, 0xff, 0, s->interface, 0, 0, 500000);
-    (void)usb_clear_halt(&s->in);
-    (void)usb_clear_halt(&s->out);
+static void reset_recovery(const struct stick *s, uint32_t generation) {
+    if (here(s, generation))
+        (void)usb_control(s->slot, 0x21, 0xff, 0, s->interface, 0, 0, 500000);
+    clear_halt(s, generation, &s->in);
+    clear_halt(s, generation, &s->out);
 }
 
 /* One command: its wrapper, the data in or out of data, and the status
  * wrapper, which a command without data (SYNCHRONIZE CACHE) sends once it
  * is done, so it waits as long as the command may; true when the device
  * reports it passed. */
-static bool command(const struct stick *s, const uint8_t *cdb, unsigned cdb_length, void *data,
-                    uint32_t length, bool in, uint32_t timeout_us) {
+static bool command(const struct stick *s, uint32_t generation, const uint8_t *cdb,
+                    unsigned cdb_length, void *data, uint32_t length, bool in,
+                    uint32_t timeout_us) {
     memset(wrapper, 0, 31);
     put32(wrapper, 0x43425355); /* "USBC" */
     put32(wrapper + 4, ++tag);
@@ -102,22 +126,23 @@ static bool command(const struct stick *s, const uint8_t *cdb, unsigned cdb_leng
     wrapper[14] = (uint8_t)cdb_length;
     memcpy(wrapper + 15, cdb, cdb_length);
     uint32_t done = 0;
-    if (!usb_bulk(&s->out, wrapper, 31, &done, TIMEOUT_US) || done != 31) {
-        reset_recovery(s);
+    if (!bulk(s, generation, &s->out, wrapper, 31, &done, TIMEOUT_US) || done != 31) {
+        reset_recovery(s, generation);
         return false;
     }
-    if (length && !usb_bulk(in ? &s->in : &s->out, data, length, &done, timeout_us))
-        (void)usb_clear_halt(in ? &s->in : &s->out);
-    if (!usb_bulk(&s->in, wrapper, 13, &done, timeout_us)) {
-        (void)usb_clear_halt(&s->in);
-        if (!usb_bulk(&s->in, wrapper, 13, &done, timeout_us)) {
-            reset_recovery(s);
+    const struct usb_endpoint *e = in ? &s->in : &s->out;
+    if (length && !bulk(s, generation, e, data, length, &done, timeout_us))
+        clear_halt(s, generation, e);
+    if (!bulk(s, generation, &s->in, wrapper, 13, &done, timeout_us)) {
+        clear_halt(s, generation, &s->in);
+        if (!bulk(s, generation, &s->in, wrapper, 13, &done, timeout_us)) {
+            reset_recovery(s, generation);
             return false;
         }
     }
     if (done != 13 || get32(wrapper) != 0x53425355 || get32(wrapper + 4) != tag ||
         wrapper[12] > 1) {
-        reset_recovery(s);
+        reset_recovery(s, generation);
         return false;
     }
     return !wrapper[12] && !get32(wrapper + 8);
@@ -130,11 +155,13 @@ static bool command(const struct stick *s, const uint8_t *cdb, unsigned cdb_leng
 static bool scsi(const struct stick *s, const uint8_t *cdb, unsigned cdb_length, uint32_t length,
                  bool in, uint32_t timeout_us) {
     sense_key = sense_code = sense_qualifier = 0;
-    for (unsigned attempt = 0; attempt < 4; ++attempt) {
-        if (command(s, cdb, cdb_length, transfer_buffer, length, in, timeout_us)) return true;
+    uint32_t generation = s->generation;
+    for (unsigned attempt = 0; attempt < 4 && here(s, generation); ++attempt) {
+        if (command(s, generation, cdb, cdb_length, transfer_buffer, length, in, timeout_us))
+            return true;
         static const uint8_t request[6] = {0x03, 0, 0, 0, 18, 0};
         memset(sense_data, 0, 18);
-        (void)command(s, request, sizeof(request), sense_data, 18, true, TIMEOUT_US);
+        (void)command(s, generation, request, sizeof(request), sense_data, 18, true, TIMEOUT_US);
         unsigned format = sense_data[0] & 0x7f; /* fixed (70h, 71h) or descriptor (72h, 73h) */
         if (format == 0x70 || format == 0x71) {
             sense_key = sense_data[2] & 15;

@@ -118,7 +118,10 @@ def sdk():
         output=build/(filename+'.o');objects.append(str(output))
         run([arch.tool('gcc'),*sdk_flags(),'-Wall','-Wextra','-Werror=implicit-function-declaration',
              '-c',str(ROOT/'sdk/runtime'/filename),'-o',str(output)],build,'sdk-'+filename)
-    run([arch.tool('ar'),'rcs',str(build/'libsos2.a'),*objects],build,'sdk-archive')
+    # A fresh archive: ar rcs keeps the members of sources no longer listed,
+    # and every program links all of libsos2.
+    archive=build/'libsos2.a';archive.unlink(missing_ok=True)
+    run([arch.tool('ar'),'rcs',str(archive),*objects],build,'sdk-archive')
     console()
 
 

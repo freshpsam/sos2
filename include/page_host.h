@@ -32,9 +32,13 @@ int32_t page_host_present_damage(unsigned slot, const struct vm_space *,
 int32_t page_host_present_frame(unsigned slot, const struct vm_space *,
                                 const struct user_present_frame *);
 /* USER_GPU_PRESENT: check the damage, then, once the GPU copied it, record the
- * frame (from the service worker). */
-int32_t page_host_gpu_frame_check(unsigned slot, const struct user_pixel_rect *, unsigned count);
-void page_host_gpu_frame(unsigned slot, const struct user_pixel_rect *, unsigned count);
+ * frame (from the service worker). The check gives the page's process
+ * lifetime, which the frame names: one that changed while the present
+ * yielded is dropped. */
+int32_t page_host_gpu_frame_check(unsigned slot, const struct user_pixel_rect *, unsigned count,
+                                  uint32_t *lifetime);
+void page_host_gpu_frame(unsigned slot, uint32_t lifetime, const struct user_pixel_rect *,
+                         unsigned count);
 unsigned page_host_surface_state(unsigned slot);
 /* About how long, in microseconds, a frame the shown page presents takes to
  * reach the screen (user_audio_status.display_us); 0 before one has. */

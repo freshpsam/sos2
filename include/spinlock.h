@@ -8,7 +8,8 @@
  * runs with interrupts masked and never sleeps, so a holder always runs on;
  * hold one for microseconds, never across kernel_io_wait, and take them in
  * one order: the scheduler's, then a process's memory, then an address
- * space's, then the page pool's.
+ * space's, then the page pool's. A CPU that fails while it holds one never
+ * lets go: CPU 0, waiting for it, stops the system instead (spin_lock_slow).
  * On ARM a lock's word must lie in cached memory: exclusive instructions
  * are not guaranteed to work on the non-cacheable memory that holds the rest
  * of the kernel's data, nor before translation is on. So a static lock is
@@ -23,37 +24,40 @@ struct spinlock {
 
 extern bool spinlocks_live;
 void spinlocks_enable(void);
+/* Waits for a lock that spin_try found held (kernel/platform.c). */
+void spin_lock_slow(struct spinlock *lock);
 
-static inline void spin_lock(struct spinlock *lock) {
-    if (!spinlocks_live) return;
+/* One attempt: whether the lock is now this CPU's. */
+static inline bool spin_try(struct spinlock *lock) {
 #if defined(__aarch64__)
-    uint32_t value, failed;
-    __asm__ volatile("1: ldaxr %w0, [%2]\n"
-                     "cbnz %w0, 2f\n"
+    uint32_t value, failed = 1;
+    __asm__ volatile("ldaxr %w0, [%2]\n"
+                     "cbnz %w0, 1f\n"
                      "stxr %w1, %w3, [%2]\n"
-                     "cbz %w1, 3f\n"
-                     "b 1b\n"
-                     "2: yield\n"
-                     "b 1b\n"
-                     "3:"
-                     : "=&r"(value), "=&r"(failed)
+                     "1:"
+                     : "=&r"(value), "+&r"(failed)
                      : "r"(&lock->held), "r"(1)
                      : "memory");
+    return !failed;
 #elif defined(__arm__)
     uint32_t value;
-    __asm__ volatile("1: ldrex %0, [%1]\n"
+    __asm__ volatile("ldrex %0, [%1]\n"
                      "cmp %0, #0\n"
-                     "strexeq %0, %2, [%1]\n"
-                     "cmpeq %0, #0\n"
-                     "bne 1b\n"
-                     "dmb ish"
+                     "strexeq %0, %2, [%1]"
                      : "=&r"(value)
                      : "r"(&lock->held), "r"(1)
                      : "cc", "memory");
+    if (value) return false;
+    __asm__ volatile("dmb ish" ::: "memory");
+    return true;
 #else
-    while (__atomic_exchange_n(&lock->held, 1, __ATOMIC_ACQUIRE))
-        while (__atomic_load_n(&lock->held, __ATOMIC_RELAXED)) __asm__ volatile("pause");
+    return !__atomic_exchange_n(&lock->held, 1, __ATOMIC_ACQUIRE);
 #endif
+}
+
+static inline void spin_lock(struct spinlock *lock) {
+    if (!spinlocks_live) return;
+    if (!spin_try(lock)) spin_lock_slow(lock);
 }
 
 static inline void spin_unlock(struct spinlock *lock) {

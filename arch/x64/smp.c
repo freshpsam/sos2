@@ -36,9 +36,18 @@ static void publish(uint32_t *p, uint32_t value) { __atomic_store_n(p, value, __
 
 unsigned smp_online(void) { return online_mask; }
 
-bool cpu_failed(unsigned cpu) {
-    return cpu < CPU_MAX && (online_mask & (1u << cpu)) &&
-           load(&cpu_records[cpu].state) == CPU_FAILED;
+const char *cpu_failure(unsigned cpu) {
+    if (cpu >= CPU_MAX) return 0;
+    struct cpu_record *record = &cpu_records[cpu];
+    if (!load(&record->serving) || load(&record->state) != CPU_FAILED) return 0;
+    return record->failure ? record->failure : "secondary CPU kernel exception";
+}
+
+void cpu_mark_failed(const char *message) {
+    if (!arch_cpu_affinity()) return;
+    struct cpu_record *cpu = arch_cpu_local();
+    cpu->failure = message;
+    publish(&cpu->state, CPU_FAILED);
 }
 
 /* The flag, then halted[]: a CPU either sees the nudge before it halts, or
@@ -106,15 +115,16 @@ void x86_trap_dispatch(struct cpu_trap *trap) {
     unsigned vector = arch_trap_vector(trap);
     if (!cpu->slice.active || !arch_trap_from_user(trap) ||
         (vector >= 32 && vector != X86_TIMER_VECTOR)) {
-        if (cpu->index) x86_cpu_failed(cpu);
         static char text[48];
         *decimal(stpcpy(text, "unexpected trap, vector "), vector) = 0;
+        if (cpu->index) x86_cpu_failed(cpu, text);
         panic(text);
     }
     if (vector == X86_TIMER_VECTOR) timer_stop(true);
 }
 
-_Noreturn void x86_cpu_failed(struct cpu_record *cpu) {
+_Noreturn void x86_cpu_failed(struct cpu_record *cpu, const char *failure) {
+    cpu->failure = failure;
     publish(&cpu->state, CPU_FAILED);
     for (;;) __asm__ volatile("cli\n hlt");
 }
@@ -139,12 +149,13 @@ static void rest(struct cpu_record *cpu) {
 /* A secondary CPU, from boot.S on its own stack and the kernel's tables. */
 _Noreturn void x86_cpu_secondary(struct cpu_record *cpu) {
     x86_cpu_setup(cpu);
-    if (!vm_secondary_init()) x86_cpu_failed(cpu);
+    if (!vm_secondary_init()) x86_cpu_failed(cpu, 0);
     cpu->mmu_enabled = true;
-    if (!timer_secondary_init()) x86_cpu_failed(cpu);
+    if (!timer_secondary_init()) x86_cpu_failed(cpu, 0);
     last_space[cpu->index] = 0;
     user_runtime_init();
     publish(&cpu->state, CPU_IDLE);
+    publish(&cpu->serving, 1);
     for (;;) {
         if (process_slice_begin(cpu->index, &cpu->slice)) run(cpu, true);
         rest(cpu);

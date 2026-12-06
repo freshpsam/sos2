@@ -5,7 +5,7 @@
 static bool usb_interrupt_in(const struct usb_endpoint *e, void *data, uint32_t length);
 
 /* The class drivers reach the xHCI controllers through this. */
-const struct usb_host xhci_usb_host = {usb_control, usb_interrupt_in, 0, 0};
+const struct usb_host xhci_usb_host = {.control = usb_control, .interrupt_in = usb_interrupt_in};
 
 /* USB on a PC's xHCI controllers, polled: each controller taken from the
  * firmware and reset, with one command ring and one event ring, and devices
@@ -360,12 +360,17 @@ static bool command(struct controller *c, uint64_t parameter, uint32_t control, 
     return c->command_code == COMPLETION_SUCCESS;
 }
 
-/* A transfer's completion, while the device its number named is there. */
-static bool wait_transfer(unsigned id, struct transfer *t, uint32_t timeout_us) {
-    uint32_t generation = devices[id].generation;
+/* Whether the number still names the device it did at generation. */
+static bool same_device(unsigned id, uint32_t generation) {
+    return devices[id].used && devices[id].generation == generation;
+}
+
+/* A transfer's completion, while the number names the device of generation. */
+static bool wait_transfer(unsigned id, uint32_t generation, struct transfer *t,
+                          uint32_t timeout_us) {
     for (uint64_t deadline = time_us() + timeout_us; !t->done;) {
         xhci_poll();
-        if (!devices[id].used || devices[id].generation != generation) return false;
+        if (!same_device(id, generation)) return false;
         if (!t->done && expired(deadline)) return false;
     }
     return t->code == COMPLETION_SUCCESS || t->code == COMPLETION_SHORT;
@@ -379,10 +384,12 @@ static unsigned endpoint_state(const struct device *d, unsigned dci) {
  * stopped if still running with a transfer queued, then its ring started
  * again at the next TRB, past whatever was queued (4.6.8 to 4.6.10). With
  * toggle it is instead dropped and added again, which also starts its data
- * toggle afresh, as the device's does at CLEAR_FEATURE(ENDPOINT_HALT). */
-static bool endpoint_restart(unsigned id, struct transfer *t, bool toggle) {
+ * toggle afresh, as the device's does at CLEAR_FEATURE(ENDPOINT_HALT). Only
+ * while the number names the device of generation: t is the number's, so a
+ * device enumerated since in its place would have its own transfer stopped. */
+static bool endpoint_restart(unsigned id, uint32_t generation, struct transfer *t, bool toggle) {
     struct device *d = &devices[id];
-    if (!d->used) return false;
+    if (!same_device(id, generation)) return false;
     struct controller *c = d->host;
     uint32_t target = (uint32_t)t->dci << 16 | (uint32_t)d->slot << 24;
     for (unsigned attempt = 0; attempt < 3 && endpoint_state(d, t->dci) != ENDPOINT_STOPPED;
@@ -392,7 +399,7 @@ static bool endpoint_restart(unsigned id, struct transfer *t, bool toggle) {
         else if (state == ENDPOINT_RUNNING)
             (void)command(c, 0, TRB_TYPE(TRB_STOP_ENDPOINT) | target, 0);
         else return false;
-        if (!d->used) return false;
+        if (!same_device(id, generation)) return false;
     }
     if (endpoint_state(d, t->dci) != ENDPOINT_STOPPED) return false;
     t->done = false;
@@ -416,6 +423,7 @@ bool usb_control(unsigned id, uint8_t type, uint8_t request, uint16_t value, uin
     struct transfer *t = transfer_for(id, 1);
     if (!t) return false;
     const struct device *d = &devices[id];
+    uint32_t generation = d->generation;
     bool in = type & 0x80;
     uint64_t setup = type | (uint64_t)request << 8 | (uint64_t)value << 16 | (uint64_t)index << 32 |
                      (uint64_t)length << 48;
@@ -430,10 +438,10 @@ bool usb_control(unsigned id, uint8_t type, uint8_t request, uint16_t value, uin
         ring_push(&t->ring, (uintptr_t)data, length, TRB_TYPE(TRB_DATA) | (in ? TRB_IN : 0));
     ring_push(&t->ring, 0, 0, TRB_TYPE(TRB_STATUS) | TRB_IOC | (length && in ? 0 : TRB_IN));
     ring_doorbell(d->host, d->slot, 1);
-    if (wait_transfer(id, t, timeout_us)) return true;
+    if (wait_transfer(id, generation, t, timeout_us)) return true;
     /* A request refused (STALL) or failed halts endpoint 0, and one timed
      * out leaves it queued: either way it starts again past the request. */
-    (void)endpoint_restart(id, t, false);
+    (void)endpoint_restart(id, generation, t, false);
     return false;
 }
 
@@ -442,13 +450,14 @@ bool usb_bulk(const struct usb_endpoint *e, void *data, uint32_t length, uint32_
     struct transfer *t = transfer_for(e->slot, e->dci);
     if (!t || length > 0x10000) return false;
     const struct device *d = &devices[e->slot];
+    uint32_t generation = d->generation;
     t->done = false;
     ring_push(&t->ring, (uintptr_t)data, length, TRB_TYPE(TRB_NORMAL) | TRB_IOC | TRB_ISP);
     ring_doorbell(d->host, d->slot, e->dci);
-    bool ok = wait_transfer(e->slot, t, timeout_us);
+    bool ok = wait_transfer(e->slot, generation, t, timeout_us);
     if (done) *done = t->done ? length - (t->residual < length ? t->residual : length) : 0;
     /* One that halted, or is still queued, is left behind. */
-    if (!ok) (void)endpoint_restart(e->slot, t, false);
+    if (!ok) (void)endpoint_restart(e->slot, generation, t, false);
     return ok;
 }
 
@@ -467,9 +476,10 @@ static bool usb_interrupt_in(const struct usb_endpoint *e, void *data, uint32_t 
 bool usb_clear_halt(const struct usb_endpoint *e) {
     struct transfer *t = transfer_for(e->slot, e->dci);
     if (!t) return false;
+    uint32_t generation = devices[e->slot].generation;
     uint8_t address = (uint8_t)((e->dci / 2) | (e->dci & 1 ? 0x80 : 0));
     bool cleared = usb_control(e->slot, 0x02, 1, 0, address, 0, 0, 500000);
-    return endpoint_restart(e->slot, t, true) && cleared;
+    return endpoint_restart(e->slot, generation, t, true) && cleared;
 }
 
 static void release(unsigned id) {

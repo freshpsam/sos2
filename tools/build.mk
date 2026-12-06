@@ -274,13 +274,17 @@ build/nexus5/boot.dtb: boards/nexus5/boot.dts tools/dtc.py
 	@mkdir -p $(@D)
 	$(PYTHON) tools/dtc.py -I dts -O dtb -o $@ $<
 
-build/host/mkfs: tools/mkfs.c third_party/littlefs/lfs.c third_party/littlefs/lfs.h include/sos2_lfs_config.h
+# The host tools, each compiled in one step: a preprocessing pass writes their headers'
+# rules (-MMD would keep only the last source's), so $^ holds headers too.
+build/host/mkfs: HOST_TOOL_FLAGS := -Iinclude -Ithird_party/littlefs -DLFS_CONFIG=sos2_lfs_config.h -DSOS2_LFS_HOST
+build/host/mkfs: tools/mkfs.c third_party/littlefs/lfs.c
+build/host/fs-image: HOST_TOOL_FLAGS := -Iinclude -Iarch/x64/include -Ithird_party/littlefs -DLFS_CONFIG=sos2_lfs_config.h -DSOS2_LFS_HOST -DSOS2_BOARD_PC
+build/host/fs-image: tools/fs_image.c kernel/protection/disk_partition.c kernel/protection/sha256.c third_party/littlefs/lfs.c
+build/host/mkfs build/host/fs-image:
 	@mkdir -p $(@D)
-	$(HOST_CC) $(HOST_CFLAGS) -Iinclude -Ithird_party/littlefs -DLFS_CONFIG=sos2_lfs_config.h -DSOS2_LFS_HOST tools/mkfs.c third_party/littlefs/lfs.c -o $@
-build/host/fs-image: tools/fs_image.c kernel/protection/disk_partition.c kernel/protection/sha256.c include/disk_partition.h include/sha256.h include/wire.h include/system_store.h include/apps.h include/runtime_files.h third_party/littlefs/lfs.c third_party/littlefs/lfs.h include/sos2_lfs_config.h
-	@mkdir -p $(@D)
-	$(HOST_CC) $(HOST_CFLAGS) -Iinclude -Iarch/x64/include -Ithird_party/littlefs -DLFS_CONFIG=sos2_lfs_config.h -DSOS2_LFS_HOST -DSOS2_BOARD_PC $(filter %.c,$^) -o $@
+	$(HOST_CC) $(HOST_CFLAGS) $(HOST_TOOL_FLAGS) -MM -MP -MT $@ $(filter %.c,$^) > $@.d
+	$(HOST_CC) $(HOST_CFLAGS) $(HOST_TOOL_FLAGS) $(filter %.c,$^) -o $@
 
 -include $(QEMU_OBJECTS:.o=.d) $(PHONE_OBJECTS:.o=.d) $(ARM64_OBJECTS:.o=.d) $(X64_OBJECTS:.o=.d) \
     $(GTA7LITE_OBJECTS:.o=.d) $(NEXUS5_OBJECTS:.o=.d) $(PC_OBJECTS:.o=.d) $(PC_X86_OBJECTS:.o=.d) \
-    $(UEFI_OBJECTS:.o=.d)
+    $(UEFI_OBJECTS:.o=.d) build/host/mkfs.d build/host/fs-image.d

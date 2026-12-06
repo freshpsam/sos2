@@ -34,6 +34,9 @@ struct page {
      * screen. */
     bool parked;
     uint64_t shown;
+    /* Counts the slot's process lifetimes and parks: a GPU present that
+     * yielded across either is not this page's frame. */
+    uint32_t lifetime;
     struct user_input_event events[EVENT_COUNT];
     struct user_browser_state browser;
     struct user_browser_command command;
@@ -937,9 +940,10 @@ static void page_damage(struct user_pixel_rect r) {
 }
 
 int32_t page_host_gpu_frame_check(unsigned slot, const struct user_pixel_rect *rects,
-                                  unsigned count) {
+                                  unsigned count, uint32_t *lifetime) {
     struct page *p = page(slot);
     if (!display || !p || !count || count > USER_FRAME_RECTS) return USER_EINVAL;
+    *lifetime = p->lifetime;
     for (unsigned i = 0; i < count; ++i)
         if (!pixel_rect_valid(rects[i], screen_width)) return USER_EINVAL;
     if (!p->ready && (count != 1 || rects[0].x || rects[0].y || rects[0].width != screen_width ||
@@ -948,10 +952,12 @@ int32_t page_host_gpu_frame_check(unsigned slot, const struct user_pixel_rect *r
     return 0;
 }
 
-void page_host_gpu_frame(unsigned slot, const struct user_pixel_rect *rects, unsigned count) {
+void page_host_gpu_frame(unsigned slot, uint32_t lifetime, const struct user_pixel_rect *rects,
+                         unsigned count) {
     struct page *p = page(slot);
-    /* A present that yielded may finish after its page was parked. */
-    if (!p || p->parked) return;
+    /* A present that yielded may finish after its page was parked, or
+     * parked and opened again: its snapshot goes with the old process. */
+    if (!p || p->parked || p->lifetime != lifetime) return;
     p->ready = true;
     p->gpu_frames = true;
     for (unsigned i = 0; i < count; ++i) {
@@ -1094,6 +1100,7 @@ static void park_for_memory(void) {
     if (pointer_owner == (int)slot) pointer_owner = -1;
     oldest->parked = true;
     oldest->ready = false;
+    ++oldest->lifetime;
     dirty = true;
 }
 
@@ -1115,6 +1122,7 @@ bool page_host_opened(unsigned slot, const struct app *app) {
     p->app = app;
     p->viewport = WEB_HEIGHT; /* the focus event tells the new process */
     p->ready = p->parked = p->gpu_frames = false;
+    ++p->lifetime;
     p->shown = loop_time_us();
     p->head = p->count = 0;
     p->keyboard_wanted = false;

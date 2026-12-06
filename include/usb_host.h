@@ -26,10 +26,12 @@ struct usb_host {
      * which reaches the class driver's report hook. */
     bool (*interrupt_in)(const struct usb_endpoint *e, void *data, uint32_t length);
     /* For usb_enumerate: the address and endpoint 0's packet size the
-     * device now answers with, and an interface's interrupt IN endpoint
-     * readied for interrupt_in. */
+     * device now answers with, an interface's interrupt IN endpoint readied
+     * for interrupt_in, and that endpoint let go again when its interface
+     * does not attach. */
     void (*addressed)(unsigned slot, uint8_t address, uint16_t packet);
     bool (*open_in)(unsigned slot, uint8_t dci, uint16_t max_packet, uint8_t interval);
+    void (*close_in)(unsigned slot, uint8_t dci);
 };
 
 enum { USB_CLASS_HID = 3, USB_CLASS_STORAGE = 8 };

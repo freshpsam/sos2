@@ -32,6 +32,9 @@ enum {
     MAX_DEPTH = 5,
     TYPE = 0xf000,
     DIRECTORY = 0x4000,
+    /* Far past any /system directory's; a size beyond it is corrupt, and
+     * walking it would read block after block. */
+    DIRECTORY_MAX = 4 * 1024 * 1024,
     REGULAR = 0x8000,
     NAME_MAX = 255,
     PATH_DEPTH = 40 /* components in a path */
@@ -160,14 +163,14 @@ static bool map(struct ext4_volume *v, const struct ext4_file *f, uint32_t logic
 /* The inode of name in a directory, by a linear walk of its entries. */
 static bool lookup(struct ext4_volume *v, const struct ext4_file *dir, const char *name,
                    size_t length, uint32_t *found) {
-    if ((dir->mode & TYPE) != DIRECTORY || dir->size / v->block_size > UINT32_MAX) return false;
+    if ((dir->mode & TYPE) != DIRECTORY || dir->size > DIRECTORY_MAX) return false;
     uint32_t blocks = (uint32_t)((dir->size + v->block_size - 1) / v->block_size);
     for (uint32_t b = 0; b < blocks; ++b) {
         uint64_t physical;
         uint32_t run;
         bool hole;
-        if (!map(v, dir, b, &physical, &run, &hole)) return false;
-        if (hole) continue;
+        /* A directory has no holes: one is a corrupt size or extent tree. */
+        if (!map(v, dir, b, &physical, &run, &hole) || hole) return false;
         if (!read_blocks(v, physical, 1, block)) return false;
         for (uint32_t at = 0; at + 8 <= v->block_size;) {
             const uint8_t *e = block + at;

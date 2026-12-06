@@ -99,7 +99,9 @@ static void control(const uint8_t *body, unsigned size, uint32_t source_node) {
 
 /* One packet from the DSP, if one waits: false when none does. */
 static bool receive(void) {
-    static uint8_t packet[PACKET_MAX] __attribute__((aligned(4)));
+    /* Room for any packet SMD carries: smd_receive leaves one that does not
+     * fit in the FIFO, which would stop the link for good. */
+    static uint8_t packet[SMD_PACKET_MAX] __attribute__((aligned(4)));
     unsigned size = 0;
     if (smd_receive(&link, packet, sizeof(packet), &size, time_us()) != SMD_OK) return false;
     if (size < HEADER || le32(packet) != ROUTER_VERSION || le32(packet + 20) > size - HEADER)

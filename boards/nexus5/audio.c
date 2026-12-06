@@ -48,6 +48,9 @@ static uint64_t linking_since, silent_at, silent_frames, heard_at, done_at, retr
 /* Periods written to the DSP and periods it has read, counted from the
  * stream's start; the next period's slot is written % PERIODS. */
 static uint64_t written, done;
+/* The period after the last one written with the streams' frames, and when
+ * the DSP had read it: the silence it holds beyond is no stream's latency. */
+static uint64_t audible_end, audible_read_at;
 
 /* The streams' frames as real time passes, unheard: counted from
  * silent_at, so that no rounding gathers (a frame lasts 20.83 us). */
@@ -87,6 +90,7 @@ static void fill(uint64_t period) {
         return;
     }
     heard_at = time_us();
+    audible_end = period + 1;
     audio_mix_volume(frames, PERIOD, volume, true);
     for (unsigned i = 0; i < PERIOD; ++i) slot[i] = frames[i].left;
 }
@@ -96,6 +100,7 @@ static void period_done(uint32_t token) {
     if (done < written) {
         ++done;
         done_at = time_us();
+        if (done == audible_end) audible_read_at = done_at;
     }
 }
 
@@ -133,7 +138,7 @@ static bool fail(void) {
 
 static bool power_up(void) {
     if (nexus5_speaker(true)) return fail();
-    written = done = 0;
+    written = done = audible_end = 0;
     if (!nexus5_q6_map((uint32_t)(uintptr_t)ring, MAP_BYTES) || !nexus5_q6_open()) return fail();
     heard_at = done_at = time_us();
     if (!queue() || !nexus5_q6_run(period_done)) return fail();
@@ -142,12 +147,22 @@ static bool power_up(void) {
     return true;
 }
 
+/* Up to the last period with the streams' frames: after a stream ran dry
+ * the clock that follows it would otherwise wait for the silence too, until
+ * the path powers down three seconds later. */
 static uint32_t latency(void) {
     if (state != PLAYING) return 0;
-    uint64_t held = (written - done) * PERIOD + PIPELINE;
-    /* The period the DSP reads now, as far as time has gone into it. */
-    uint64_t into = (time_us() - done_at) * USER_AUDIO_RATE / 1000000;
-    if (into > PERIOD) into = PERIOD;
+    uint64_t now = time_us(), held, into;
+    if (done < audible_end) {
+        held = (audible_end - done) * PERIOD + PIPELINE;
+        /* The period the DSP reads now, as far as time has gone into it. */
+        into = (now - done_at) * USER_AUDIO_RATE / 1000000;
+        if (into > PERIOD) into = PERIOD;
+    } else {
+        /* The DSP has read them all: the last play out through its pipeline. */
+        held = PIPELINE;
+        into = (now - audible_read_at) * USER_AUDIO_RATE / 1000000;
+    }
     return (uint32_t)(held > into ? held - into : 0);
 }
 

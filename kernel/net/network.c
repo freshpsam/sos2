@@ -272,12 +272,14 @@ void network_close(struct tcp_pcb *pcb) {
     if (tcp_close(pcb) != ERR_OK) tcp_abort(pcb);
 }
 
-void network_ring_put(uint8_t *ring, unsigned size, unsigned head, unsigned count,
-                      const struct pbuf *p) {
+unsigned network_ring_put(uint8_t *ring, unsigned size, unsigned head, unsigned count,
+                          const struct pbuf *p) {
+    unsigned length = size - count < p->tot_len ? size - count : p->tot_len;
     unsigned tail = (head + count) % size, first = size - tail;
-    if (first > p->tot_len) first = p->tot_len;
+    if (first > length) first = length;
     pbuf_copy_partial(p, ring + tail, (u16_t)first, 0);
-    pbuf_copy_partial(p, ring, (u16_t)(p->tot_len - first), (u16_t)first);
+    pbuf_copy_partial(p, ring, (u16_t)(length - first), (u16_t)first);
+    return length;
 }
 
 _Static_assert(TCP_SND_BUF <= 0xffff, "a send buffer's worth is one tcp_write");
@@ -572,6 +574,9 @@ static int connect_to(unsigned pid, struct vm_space *space, user_ptr address, un
         if (++label > 63) return USER_EINVAL;
     }
     if (!length || length == sizeof(host) || host[length - 1] == '-') return USER_EINVAL;
+    /* The root's dot ("example.com.") names the same host; lwIP would send it
+     * as an empty label, in a query no server answers. */
+    if (host[length - 1] == '.') host[--length] = 0;
     if (!device.online() || random_failed) return USER_ENETDOWN;
     /* The table is shared by every page. Divide it between the pages that use
      * the network so a few busy pages cannot take every socket; an over-share

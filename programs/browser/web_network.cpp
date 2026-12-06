@@ -22,6 +22,7 @@
 #include <WebCore/Timer.h>
 #include <WebCore/WebSocketChannelClient.h>
 #include <WebCore/WebTransportSession.h>
+#include <wtf/ASCIICType.h>
 #include <wtf/CompletionHandler.h>
 #include <wtf/RunLoop.h>
 #include <wtf/text/CString.h>
@@ -39,14 +40,38 @@ std::unordered_map<ResourceHandle *, std::shared_ptr<NetworkLoad>> loads;
 unsigned activeLoads = 0;
 
 bool allowed(const URL &url) {
+    // A fully qualified name, with one trailing dot, is the same host.
+    auto host = url.host();
+    if (host.endsWith('.')) host = host.left(host.length() - 1);
     return url.isValid() && url.protocolIsInHTTPFamily() && url.user().isEmpty() &&
-           url.password().isEmpty() && !url.host().endsWithIgnoringASCIICase(".sos2.local"_s) &&
+           url.password().isEmpty() && !host.endsWithIgnoringASCIICase(".sos2.local"_s) &&
            url.string().length() <= 8192 && portAllowed(url) && !isIPAddressDisallowed(url);
 }
 
 std::string text(const String &value) {
     auto utf8 = value.utf8();
     return {utf8.data(), utf8.length()};
+}
+
+// Header bytes as text: UTF-8, else Latin-1, never null (fromUTF8 gives null
+// for bytes that are not UTF-8, which would read as a missing header).
+String headerText(const std::string &value) { return String::fromUTF8WithLatin1Fallback(value); }
+
+// Location with its bytes past ASCII escaped, as other browsers resolve it:
+// UTF-8 comes out the same, and other bytes stay those bytes.
+String locationText(const std::string &location) {
+    std::string escaped;
+    escaped.reserve(location.size());
+    for (unsigned char c : location) {
+        if (c < 0x80) {
+            escaped += (char)c;
+            continue;
+        }
+        escaped += '%';
+        escaped += upperNibbleToASCIIHexDigit(c);
+        escaped += lowerNibbleToASCIIHexDigit(c);
+    }
+    return String::fromUTF8(escaped);
 }
 
 struct CacheEntry {
@@ -291,17 +316,17 @@ public:
         for (auto &header : result.headers)
             if (header.first == "set-cookie")
                 SOS2::responseCookie(request, header.second, crossSiteRedirect);
-        auto type = String::fromUTF8(result.header("content-type"));
+        auto type = headerText(result.header("content-type"));
         String mime = extractMIMETypeFromMediaType(type);
         if (mime.isEmpty()) mime = "application/octet-stream"_s;
         ResourceResponse response(URL(request.url()), WTF::move(mime), -1,
                                   extractCharsetFromMediaType(type).toString());
         response.setHTTPStatusCode(result.status);
-        response.setHTTPStatusText(String::fromUTF8(result.reason));
+        response.setHTTPStatusText(headerText(result.reason));
         response.setHTTPVersion(result.http2 ? "HTTP/2"_s : "HTTP/1.1"_s);
         response.setSource(ResourceResponse::Source::Network);
         for (auto &h : result.headers)
-            response.addHTTPHeaderField(String::fromUTF8(h.first), String::fromUTF8(h.second));
+            response.addHTTPHeaderField(headerText(h.first), headerText(h.second));
         if (request.url().protocolIs("https"_s)) response.setCertificateInfo(CertificateInfo(true));
         if (!cacheKey.empty() && result.status == 200 && response.date() &&
             response.cacheControlMaxAge() &&
@@ -328,7 +353,7 @@ public:
                 return;
             }
             ResourceRequest next = request;
-            URL target(request.url(), String::fromUTF8(location));
+            URL target(request.url(), locationText(location));
             if (!allowed(target) ||
                 (request.url().protocolIs("https"_s) && !target.protocolIs("https"_s))) {
                 fail("Unsafe redirect target"_s);

@@ -55,8 +55,9 @@ def _shims():
     """Whether the build's tools are tools/system_tools.py's shims: no
     <ARCH>_PREFIX, or one naming them (make's default)."""
     configured = os.environ.get(ARCH.upper()+'_PREFIX')
+    shims = (ROOT/'build/system-tools').resolve()
     return not configured or (bool(os.path.dirname(configured)) and
-                              Path(ROOT, configured).resolve().is_relative_to(ROOT/'build/system-tools'))
+                              Path(ROOT, configured).resolve().is_relative_to(shims))
 
 
 # The shims go first on PATH, so that configure scripts which look the target

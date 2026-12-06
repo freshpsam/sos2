@@ -62,9 +62,21 @@ static void publish(uint32_t *p, uint32_t value) {
 
 unsigned smp_online(void) { return online_mask; }
 
-bool cpu_failed(unsigned cpu) {
-    return cpu < CPU_MAX && (online_mask & (1u << cpu)) &&
-           load(&cpu_records[cpu].state) == CPU_FAILED;
+const char *cpu_failure(unsigned cpu) {
+    if (cpu >= CPU_MAX) return 0;
+    struct cpu_record *record = &cpu_records[cpu];
+    /* CPU 0 asks every turn: the rare answer first, without a barrier. */
+    if (__atomic_load_n(&record->state, __ATOMIC_RELAXED) != CPU_FAILED) return 0;
+    __asm__ volatile("dmb ish" ::: "memory");
+    if (!load(&record->serving)) return 0;
+    return record->failure ? record->failure : "secondary CPU kernel exception";
+}
+
+void cpu_mark_failed(const char *message) {
+    struct cpu_record *cpu = arch_cpu_local();
+    if (!cpu || !cpu->index) return;
+    cpu->failure = message;
+    publish(&cpu->state, CPU_FAILED);
 }
 
 void cpu_nudge(unsigned cpu) {
@@ -149,6 +161,33 @@ static const char *kernel_trap_text(const struct cpu_trap *trap) {
     }
     return text;
 }
+#else
+/* The boot error screen's account of a kernel trap, which is synchronous
+ * (the kernel runs with D, A, I and F masked): its exception class, the
+ * trapped instruction, the link register, the stack pointer that faulted,
+ * PSTATE and ESR_EL1, and for an abort the faulting address, which locate it
+ * in kernel.elf. */
+static const char *kernel_trap_text(const struct cpu_trap *trap) {
+    static const char *const kinds[64] = {
+        [0x00] = "unknown instruction", [0x07] = "SIMD or FP access",
+        [0x0e] = "illegal execution state", [0x15] = "SVC", [0x18] = "system instruction",
+        [0x20] = "instruction abort", [0x21] = "instruction abort", [0x22] = "PC alignment fault",
+        [0x24] = "data abort", [0x25] = "data abort", [0x26] = "SP alignment fault",
+        [0x2f] = "SError", [0x3c] = "BRK"};
+    static char text[224];
+    unsigned class = (unsigned)(trap->status >> 26) & 63;
+    /* Aborts from EL0 or EL1 alike, which FAR_EL1 locates. */
+    bool abort = (class | 1) == 0x21 || class == 0x22 || (class | 1) == 0x25;
+    char *p = stpcpy(text, "exception in protected kernel: ");
+    p = stpcpy(p, kinds[class] ? kinds[class] : "exception");
+    p = hex(stpcpy(p, " at PC "), trap->context.pc);
+    p = hex(stpcpy(p, ", LR "), trap->context.r[30]);
+    p = hex(stpcpy(p, ", SP "), trap->context.sp);
+    p = hex(stpcpy(p, ", PSTATE "), trap->context.pstate);
+    p = hex(stpcpy(p, ", ESR "), trap->status);
+    if (abort) hex(stpcpy(p, ", address "), trap->address);
+    return text;
+}
 #endif
 
 void arm_trap_dispatch(struct cpu_trap *trap) {
@@ -157,14 +196,10 @@ void arm_trap_dispatch(struct cpu_trap *trap) {
     if (!slice || !slice->active || !arch_trap_from_user(trap)) {
         if (cpu && cpu->index) {
             slice->trap = *trap;
-            publish(&cpu->state, CPU_FAILED);
+            cpu_mark_failed(kernel_trap_text(trap));
             for (;;) __asm__ volatile("wfe");
         }
-#ifdef __aarch64__
-        panic("exception in protected kernel");
-#else
         panic(kernel_trap_text(trap));
-#endif
     }
     if (trap->vector == 6) timer_stop(true);
     slice->trap = *trap;
@@ -179,8 +214,8 @@ void arm_trap_dispatch(struct cpu_trap *trap) {
  * still ASLEEP: one may have cleared the first just before powering down.
  * On the tablet a CPU leaves through PSCI's CPU_OFF and CPU 0 cuts its
  * power once PSCI reports it off, then restarts it with CPU_ON at the wake.
- * A CPU not back within 0.2 s leaves service, so CPU 0 runs pages once no
- * worker remains. */
+ * A CPU not back within 0.2 s is no longer counted online, so CPU 0 runs
+ * pages once no worker is; one that comes back later takes threads again. */
 enum { SLEEP_ATTEMPTS = 8, WAKE_US = 200000, WAKE_RETRY_US = 10000 };
 
 static void cpu_sleep(struct cpu_record *cpu) {
@@ -311,6 +346,7 @@ _Noreturn void arm_cpu_secondary(struct cpu_record *cpu) {
     last_space[cpu->index] = 0;
     user_runtime_init();
     publish(&cpu->state, CPU_IDLE);
+    publish(&cpu->serving, 1);
     for (;;) {
         if (process_slice_begin(cpu->index, CPU_SLICE(cpu))) run(cpu, true);
         rest(cpu);

@@ -1,4 +1,5 @@
 #include "web_state.h"
+#include "http_client.h"
 #include <sos2/services.h>
 #include <sqlite3.h>
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <optional>
 #include <sys/stat.h>
 #include <thread>
+#include <unicode/utf8.h>
 #include <unistd.h>
 
 namespace SOS2::State {
@@ -25,19 +27,8 @@ constexpr std::string_view suffixes[] = {
 #include "../../third_party/publicsuffix/rules.inc"
 };
 
-std::string lower(std::string_view input) {
-    std::string result(input);
-    for (char &c : result)
-        if (c >= 'A' && c <= 'Z') c += 32;
-    return result;
-}
-
-std::string_view trim(std::string_view value) {
-    while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
-        value.remove_prefix(1);
-    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.remove_suffix(1);
-    return value;
-}
+using HTTP::lower;
+using HTTP::trim;
 
 bool hostValid(std::string_view host) {
     if (host.empty() || host.size() > 253 || host.front() == '.' || host.find("..") != host.npos)
@@ -150,20 +141,37 @@ struct Cookie {
     size_t size() const { return name.size() + value.size() + domain.size() + path.size() + 64; }
 };
 
-bool cookieName(std::string_view name) {
-    if (name.empty()) return false;
-    for (unsigned char c : name)
-        if (c <= 32 || c >= 127 || std::string_view("()<>@,;:\\\"/[]?={}").find(c) != name.npos)
-            return false;
+// Whether text is UTF-8, which document.cookie reads back as a string.
+bool utf8(std::string_view text) {
+    auto bytes = reinterpret_cast<const uint8_t *>(text.data());
+    for (int32_t i = 0, length = static_cast<int32_t>(text.size()); i < length;) {
+        UChar32 c;
+        U8_NEXT(bytes, i, length, c); // negative for an ill-formed sequence
+        if (c < 0) return false;
+    }
     return true;
 }
 
-bool cookieValue(std::string_view value) {
-    if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
-        value = value.substr(1, value.size() - 2);
+// Whether a lowered cookie name has a prefix that holds its cookie to more
+// (RFC 6265bis 4.1.3).
+bool prefixed(std::string_view lowered) {
+    return lowered.starts_with("__secure-") || lowered.starts_with("__host-") ||
+           lowered.starts_with("__http-");
+}
+
+// A cookie's name and value as browsers take them (RFC 6265bis 5.6, 5.7):
+// UTF-8 without controls (tabs too: no request header may carry one) or ';',
+// and no '=' in the name. A name may be empty but not with the value, and a
+// nameless cookie must not read as a prefixed one in the Cookie header.
+bool cookiePair(std::string_view name, std::string_view value) {
+    if (name.size() + value.size() > 4096 || (name.empty() && value.empty()) || !utf8(name) ||
+        !utf8(value))
+        return false;
+    for (unsigned char c : name)
+        if (c < 32 || c == 127 || c == ';' || c == '=') return false;
     for (unsigned char c : value)
-        if (c < 0x21 || c > 0x7e || c == '"' || c == ',' || c == ';' || c == '\\') return false;
-    return true;
+        if (c < 32 || c == 127 || c == ';') return false;
+    return !name.empty() || !prefixed(lower(value.substr(0, 9)));
 }
 
 std::optional<int> digits(std::string_view value, unsigned minimum, unsigned maximum) {
@@ -250,13 +258,11 @@ std::optional<Cookie> parseCookie(const CookieContext &context, std::string_view
     auto first = header.find(';');
     auto pair = header.substr(0, first);
     auto equal = pair.find('=');
-    if (equal == pair.npos) return {};
     Cookie result;
-    result.name = trim(pair.substr(0, equal));
-    result.value = trim(pair.substr(equal + 1));
-    if (result.name.size() + result.value.size() > 4096 || !cookieName(result.name) ||
-        !cookieValue(result.value))
-        return {};
+    // Without '=', a nameless cookie: all of it is the value.
+    if (equal != pair.npos) result.name = trim(pair.substr(0, equal));
+    result.value = trim(equal == pair.npos ? pair : pair.substr(equal + 1));
+    if (!cookiePair(result.name, result.value)) return {};
     result.domain = context.url.host;
     auto slash = context.url.path.rfind('/');
     result.path = slash == std::string::npos || !slash ? "/" : context.url.path.substr(0, slash);
@@ -309,10 +315,7 @@ std::optional<Cookie> parseCookie(const CookieContext &context, std::string_view
     for (unsigned char c : result.path)
         if (c < 32 || c == 127) return {};
     auto prefix = lower(result.name);
-    if ((prefix.starts_with("__secure-") || prefix.starts_with("__host-") ||
-         prefix.starts_with("__http-")) &&
-        (!result.secure || !context.url.secure()))
-        return {};
+    if (prefixed(prefix) && (!result.secure || !context.url.secure())) return {};
     if (prefix.starts_with("__host-") && (domainAttribute || !rootPath)) return {};
     if ((prefix.starts_with("__http-") || prefix.starts_with("__host-http-")) &&
         (!result.httpOnly || context.dom))
@@ -998,8 +1001,7 @@ struct Store::Impl {
             c.sameSite = SameSite(mode);
             c.expires = cookies.number(8);
             c.created = cookies.number(9);
-            if (!cookieName(c.name) || !cookieValue(c.value) ||
-                c.name.size() + c.value.size() > 4096 || !hostValid(c.domain) ||
+            if (!cookiePair(c.name, c.value) || !hostValid(c.domain) ||
                 (!c.hostOnly && (publicSuffix(c.domain) || ipAddress(c.domain))) ||
                 c.path.empty() || c.path.front() != '/' || c.path.size() > 1024 || mode < 0 ||
                 mode > 2 || c.expires < 0 || c.created < 0 || c.created == INT64_MAX)
@@ -1291,7 +1293,11 @@ std::string Store::cookies(const CookieContext &context, int64_t now) {
     for (auto *cookie : matching) {
         if (result.size() + cookie->name.size() + cookie->value.size() + 3 > 16 * 1024) break;
         if (!result.empty()) result += "; ";
-        result += cookie->name + "=" + cookie->value;
+        if (!cookie->name.empty()) {
+            result += cookie->name;
+            result += '=';
+        }
+        result += cookie->value;
     }
     return result;
 }

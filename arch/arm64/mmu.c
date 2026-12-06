@@ -489,21 +489,39 @@ static pte_t *new_user_table(struct vm_space *s, user_ptr address) {
     return leaf_table(s->root, address, true, PXN_TABLE);
 }
 
-static void release_empty_table(struct vm_space *s, user_ptr address) {
-    pte_t *level2 = next_table(&s->root[index_at(address, 1)], false, 0);
-    pte_t *table = user_table(s, address);
-    if (!level2 || !table) return;
-    for (unsigned i = 0; i < ENTRIES; ++i)
-        if (table[i]) return;
-    level2[index_at(address, 2)] = 0;
-    vm_cpu_free(table, 1);
+/* TLBI VMALLE1IS: every CPU's entries, and its walk caches', after the
+ * entries' stores. */
+static void tlb_invalidate_all_cpus(void) {
+    __asm__ volatile("dsb ishst\n tlbi vmalle1is\n dsb ish\n isb" ::: "memory");
 }
 
-/* Frees the tables left empty over count pages from address. */
+/* The level 3 table over address if it is empty, unlinked, for the caller to
+ * free; or 0. */
+static pte_t *unlink_empty_table(struct vm_space *s, user_ptr address) {
+    pte_t *level2 = next_table(&s->root[index_at(address, 1)], false, 0);
+    pte_t *table = user_table(s, address);
+    if (!level2 || !table) return 0;
+    for (unsigned i = 0; i < ENTRIES; ++i)
+        if (table[i]) return 0;
+    level2[index_at(address, 2)] = 0;
+    return table;
+}
+
+/* Frees the tables left empty over count pages from address. A CPU that
+ * left the space keeps its walks through them (vm_leave) and could follow
+ * one speculatively into whatever a freed page holds next, so they go back
+ * only after every CPU's walk caches are invalidated, once a batch. */
 static void release_empty_tables(struct vm_space *s, user_ptr address, unsigned count) {
+    pte_t *unlinked[32];
+    unsigned n = 0;
     user_ptr last = (address + (user_ptr)(count - 1) * PAGE_SIZE) & ~(L3_SPAN - 1);
     for (user_ptr at = address & ~(L3_SPAN - 1);; at += L3_SPAN) {
-        release_empty_table(s, at);
+        pte_t *table = unlink_empty_table(s, at);
+        if (table) unlinked[n++] = table;
+        if (n && (n == 32 || at == last)) {
+            tlb_invalidate_all_cpus();
+            while (n) vm_cpu_free(unlinked[--n], 1);
+        }
         if (at == last) break;
     }
 }
@@ -512,6 +530,9 @@ static void release_empty_tables(struct vm_space *s, user_ptr address, unsigned 
  * the desktop runs every 16 pages, as in vm_shared_trim. */
 void vm_destroy(struct vm_space *s) {
     if (s->root) {
+        /* No CPU walks the space's root any more, but each may keep walks
+         * through its tables (vm_leave): gone before any table is freed. */
+        tlb_invalidate_all_cpus();
         unsigned freed = 0;
         for (unsigned i = index_at(USER_BASE, 1); i < index_at(USER_END - 1, 1) + 1; ++i) {
             pte_t *level2 = next_table(&s->root[i], false, 0);
@@ -576,7 +597,7 @@ bool vm_map(struct vm_space *s, user_ptr address, unsigned permissions) {
     if (*pte) return false;
     void *page = private_page();
     if (!page) {
-        release_empty_table(s, address);
+        release_empty_tables(s, address, 1);
         return false;
     }
     *pte = user_entry((uintptr_t)page, permissions);
@@ -752,6 +773,7 @@ bool vm_copy_to_user(const struct vm_space *s, user_ptr address, const void *dat
     const unsigned char *source = data;
     while (size) {
         void *destination = vm_resolve(s, address, VM_WRITE);
+        if (!destination) return false;
         size_t n = PAGE_SIZE - (address & (PAGE_SIZE - 1));
         if (n > size) n = size;
         memcpy(destination, source, n);
@@ -935,5 +957,5 @@ void vm_unmap_end(struct vm_space *s, user_ptr address, unsigned count) {
         }
     }
     release_empty_tables(s, address, count);
-    epoch_advance(); /* CPUs may hold walks through the freed tables. */
+    epoch_advance(); /* The next entry to any space flushes the TLB. */
 }

@@ -1014,7 +1014,7 @@ int nanosleep(const struct timespec *duration, struct timespec *remaining) {
         errno = EINVAL;
         return -1;
     }
-    uint64_t us = (uint64_t)duration->tv_sec * 1000000 + (duration->tv_nsec + 999) / 1000;
+    uint64_t us = sos2_timespec_us(duration);
     while (us) {
         unsigned n = us > 1000000 ? 1000000 : us;
         call(SYS_SLEEP, n, 0);

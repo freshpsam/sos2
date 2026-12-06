@@ -276,18 +276,29 @@ static bool interrupt_in(const struct usb_endpoint *e, void *data, uint32_t leng
     return false;
 }
 
-static const struct usb_host musb_host = {control, interrupt_in, addressed, open_in};
+/* A receive endpoint let go: its FIFO flushed and its request cleared.
+ * Leaves INDEX on it. */
+static void free_endpoint(unsigned ep) {
+    if (host.in[ep].used) {
+        write8(INDEX, (uint8_t)ep);
+        write16(RXCSR, RX_FLUSHFIFO);
+        write16(RXCSR, 0);
+    }
+    host.in[ep] = (struct endpoint){0};
+}
+
+/* An endpoint whose interface did not attach let go, for a later one. */
+static void close_in(unsigned slot, uint8_t dci) {
+    for (unsigned ep = 1; slot == 1 && ep <= ENDPOINTS; ++ep)
+        if (host.in[ep].used && host.in[ep].dci == dci) free_endpoint(ep);
+    write8(INDEX, 0);
+}
+
+static const struct usb_host musb_host = {control, interrupt_in, addressed, open_in, close_in};
 
 static void forget_device(void) {
     if (host.attached || host.failed) usb_hid_detach(&musb_host, 1);
-    for (unsigned ep = 1; ep <= ENDPOINTS; ++ep) {
-        if (host.in[ep].used) {
-            write8(INDEX, (uint8_t)ep);
-            write16(RXCSR, RX_FLUSHFIFO);
-            write16(RXCSR, 0);
-        }
-        host.in[ep] = (struct endpoint){0};
-    }
+    for (unsigned ep = 1; ep <= ENDPOINTS; ++ep) free_endpoint(ep);
     write8(INDEX, 0);
     host.attached = host.failed = host.connected = false;
     host.settle_at = 0;

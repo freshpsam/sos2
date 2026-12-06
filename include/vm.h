@@ -111,8 +111,9 @@ bool vm_release(struct vm_space *space, user_ptr address, unsigned count);
  * returned (0: none). They stay the kernel's: never counted, freed,
  * released, protected or cleared through the process, and vm_destroy leaves
  * them. vm_unmap_device takes the same mapping, guard and all, out while the
- * process runs, every CPU's TLB entries with it; its tables stay until
- * vm_destroy. */
+ * process runs, every CPU's TLB entries with it, under the ranges lock that a
+ * kernel copy into such a page holds (vm_copy_to_user); its tables stay
+ * until vm_destroy. */
 user_ptr vm_map_device(struct vm_space *space, uintptr_t physical, unsigned count, uintptr_t guard);
 void vm_unmap_device(struct vm_space *space, user_ptr address, unsigned count);
 bool vm_unmap_begin(struct vm_space *space, user_ptr address, unsigned count);

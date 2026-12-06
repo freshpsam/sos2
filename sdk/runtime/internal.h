@@ -4,6 +4,7 @@
 #include <sos2/services.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <time.h>
 #include <sys/reent.h>
 #include <pthread.h>
 #include "syscall.h"
@@ -56,5 +57,12 @@ static inline void sos2_store(uint32_t *p, uint32_t v) { __atomic_store_n(p, v, 
 
 static inline int sos2_cas(uint32_t *p, uint32_t expected, uint32_t value) {
     return __atomic_compare_exchange_n(p, &expected, value, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+/* A checked timespec (no negative part, nanoseconds below a second) in
+ * microseconds, rounded up; a far one ("forever") saturates, not wraps. */
+static inline uint64_t sos2_timespec_us(const struct timespec *t) {
+    if ((uint64_t)t->tv_sec >= UINT64_MAX / 1000000 - 1) return UINT64_MAX;
+    return (uint64_t)t->tv_sec * 1000000 + ((uint64_t)t->tv_nsec + 999) / 1000;
 }
 #endif

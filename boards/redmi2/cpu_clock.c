@@ -137,8 +137,11 @@ enum {
  * 19.2 MHz); point 0 is GPLL0's 800 MHz. */
 static const uint8_t pll_l[] = {0, 52, 57, 60, 63};
 
+/* Standby's: the configuration it saved, whether it runs at 200 MHz, and
+ * when a wake-up whose restore did not take tries again (0: none). */
 static uint32_t saved;
 static bool slowed;
+static uint64_t retry_at;
 
 /* Above 800 MHz: started (the fuses, rail and sensors read), off for the
  * boot (failed, or nothing allowed), the highest point, the point now and
@@ -332,8 +335,25 @@ static void start(void) {
     cap = top;
 }
 
+/* Back to the configuration standby saved. One the mux does not confirm
+ * may still land: 200 MHz is queued behind it, as standby entry does, and
+ * the polls try again a tick later, once the mux is idle. */
+static void restore(void) {
+    if (!configure(saved)) {
+        (void)configure((saved & ~(SOURCE | DIVIDER)) | FROM_GPLL0 | QUARTER);
+        retry_at = time_us() + TICK_US;
+        return;
+    }
+    slowed = false;
+    retry_at = next_tick = 0;
+}
+
 void redmi2_cpu_clock_poll(uint64_t user_us) {
-    if (slowed) return;
+    if (slowed) {
+        if (retry_at && loop_time_us() >= retry_at && !(read32(CMD_RCGR) & (UPDATE | DIRTY_CFG)))
+            restore();
+        return;
+    }
     if (started && off) {
         if (point) (void)down();
         return;
@@ -371,16 +391,10 @@ void redmi2_cpu_clock_reapply(uint32_t cfg) {
 }
 
 void redmi2_cpu_clock_standby(bool slow) {
+    if (slow) retry_at = 0;
     if (slow == slowed) return;
     if (!slow) {
-        if (!configure(saved)) {
-            /* The change may still land: queue 200 MHz behind it, as standby
-             * entry does, and let the next wake-up try again. */
-            (void)configure((saved & ~(SOURCE | DIVIDER)) | FROM_GPLL0 | QUARTER);
-            return;
-        }
-        slowed = false;
-        next_tick = 0;
+        restore();
         return;
     }
     if (!down()) {

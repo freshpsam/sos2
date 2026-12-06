@@ -40,7 +40,9 @@ void nexus5_apr_events(void (*handler)(const uint8_t *packet, unsigned size)) {
 }
 
 static bool receive(void) {
-    static uint8_t packet[PACKET_MAX] __attribute__((aligned(4)));
+    /* Room for any packet SMD carries: smd_receive leaves one that does not
+     * fit in the FIFO, which would stop the channel for good. */
+    static uint8_t packet[SMD_PACKET_MAX] __attribute__((aligned(4)));
     unsigned size = 0;
     if (smd_receive(&channel, packet, sizeof(packet), &size, time_us()) != SMD_OK) return false;
     unsigned header = (packet[0] >> 4 & 15) * 4;

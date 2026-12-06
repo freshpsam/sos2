@@ -60,7 +60,9 @@ _Static_assert(CACHE == PAGE_SIZE, "an inode's cache is a page");
 struct directory {
     struct volume *volume;
     lfs_dir_t dir;
-    unsigned node, position; /* on the temporary volume */
+    /* On the temporary volume: its node, and how far a listing got. */
+    unsigned node;
+    uint64_t position;
     bool used;
 };
 
@@ -503,6 +505,14 @@ int32_t fs_settings_write(enum fs_setting key, const void *data, unsigned size) 
 
 static int error(int value) { return value == LFS_ERR_CORRUPT ? USER_EIO : value; }
 
+/* Commits what the file holds unwritten. A clean file is left alone: littlefs's
+ * sync would clear its stale (dusty) mark, which keeps the old blocks it still
+ * reads out of the allocator until the lock reopens it. */
+static int sync_inode(struct inode *n) {
+    return n->file.flags & (LFS_F_DIRTY | LFS_F_WRITING) ? lfs_file_sync(&n->volume->fs, &n->file)
+                                                         : 0;
+}
+
 static int close_handle(struct fs_handle *h) {
     int result = 0;
     if (h->kind == DISK_FILE && in_ram(((struct inode *)h->object)->volume)) {
@@ -514,7 +524,7 @@ static int close_handle(struct fs_handle *h) {
     } else if (h->kind == DISK_FILE) {
         struct inode *n = h->object;
         /* A lost inode's littlefs file is already closed. */
-        result = n->lost ? USER_EIO : lfs_file_sync(&n->volume->fs, &n->file);
+        result = n->lost ? USER_EIO : sync_inode(n);
         if (!--n->refs) {
             int closed = n->lost ? 0 : lfs_file_close(&n->volume->fs, &n->file);
             if (!result) result = closed;
@@ -669,9 +679,7 @@ static int32_t file_lock(struct fs_space *s, const char *path, uint32_t take) {
         l->holder = 0;
         if (in_ram(v)) return 0;
         struct inode *n = open_inode(s, v, relative);
-        int result = n && (n->file.flags & (LFS_F_DIRTY | LFS_F_WRITING))
-                         ? error(lfs_file_sync(&v->fs, &n->file))
-                         : 0;
+        int result = n ? error(sync_inode(n)) : 0;
         for (struct fs_pool *p = pools; p; p = p->next)
             for (unsigned j = 0; j < USER_FILE_HANDLES; ++j) {
                 struct inode *other = &p->inodes[j];
@@ -988,7 +996,7 @@ static int path_operation(struct fs_space *s, uint32_t number, const char *path,
                 ((!memcmp(n->path, relative, old_length) &&
                   (!n->path[old_length] || n->path[old_length] == '/')) ||
                  !strcmp(n->path, new_relative))) {
-                int result = lfs_file_sync(&v->fs, &n->file);
+                int result = sync_inode(n);
                 if (result) return error(result);
             }
         }
@@ -1161,7 +1169,7 @@ int32_t fs_call(struct fs_space *s, struct vm_space *vm, uint32_t number, user_p
             if (b > LFS_FILE_MAX) return USER_EFBIG;
             if (ram) return ramfs_truncate(n->node, (uint32_t)b);
             return error(lfs_file_truncate(&n->volume->fs, &n->file, (lfs_off_t)b));
-        case SYS_FILE_SYNC: return n && !ram ? error(lfs_file_sync(&n->volume->fs, &n->file)) : 0;
+        case SYS_FILE_SYNC: return n && !ram ? error(sync_inode(n)) : 0;
         default: return USER_ENOSYS;
     }
 }

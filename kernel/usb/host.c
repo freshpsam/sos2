@@ -8,7 +8,9 @@
  * of the device descriptor, the address (SET_ADDRESS, then its 2 ms recovery,
  * 10 here as xhci.c gives it), the first configuration read and set, then
  * each HID interface's interrupt IN endpoint opened and the interface
- * attached. USB 2.0 9.2.6.3 and 9.4; HID 1.11 7.2. */
+ * attached, or the endpoint closed again for a later interface (a vendor
+ * interface, such as a keyboard's configuration channel, attaches as
+ * nothing). USB 2.0 9.2.6.3 and 9.4; HID 1.11 7.2. */
 enum { REQUEST_US = 500000, ADDRESS_RECOVERY_US = 10000, CONFIGURATION = 512, INTERFACES = 4 };
 
 static uint8_t descriptor[CONFIGURATION];
@@ -88,10 +90,12 @@ const char *usb_enumerate(const struct usb_host *host, unsigned slot, uint8_t ad
     unsigned attached = 0;
     for (unsigned i = 0; i < found; ++i) {
         const struct usb_interface *f = &interfaces[i];
-        if (host->open_in(slot, f->in.dci, f->in.max_packet, f->in_interval) &&
-            usb_hid_attach(host, slot, f->number, f->subclass == 1 ? f->protocol : 0, &f->in,
+        if (!host->open_in(slot, f->in.dci, f->in.max_packet, f->in_interval)) continue;
+        if (usb_hid_attach(host, slot, f->number, f->subclass == 1 ? f->protocol : 0, &f->in,
                            f->report_length))
             ++attached;
+        else
+            host->close_in(slot, f->in.dci);
     }
     return attached ? 0 : "its keyboard or mouse did not start";
 }

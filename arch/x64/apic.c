@@ -130,10 +130,12 @@ static bool fail(const char *reason) {
     return false;
 }
 
+/* Enabled first, then x2APIC mode: a disabled APIC may only become an
+ * xAPIC (SDM 3A, x2APIC transitions); one write of both faults. */
 static void apic_enable(void) {
-    uint64_t base = x86_rdmsr(MSR_APIC_BASE) | (1u << 11);
-    if (route.x2apic) base |= 1u << 10;
-    x86_wrmsr(MSR_APIC_BASE, base);
+    uint64_t base = x86_rdmsr(MSR_APIC_BASE);
+    if (!(base & (1u << 11))) x86_wrmsr(MSR_APIC_BASE, base |= 1u << 11);
+    if (route.x2apic && !(base & (1u << 10))) x86_wrmsr(MSR_APIC_BASE, base | 1u << 10);
 }
 
 /* This CPU's APIC: no task priority, the external, error, thermal,

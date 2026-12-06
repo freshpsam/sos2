@@ -6,6 +6,7 @@
 #include "kernel_io.h"
 #include "page_alloc.h"
 #include "platform.h"
+#include "process.h"
 #include <string.h>
 
 /* SYS_GPU on a board with an Adreno 3xx (include/adreno.h): the GPU itself
@@ -512,6 +513,7 @@ static void free_closed(struct gpu_client *c) {
         struct buffer *b = &c->buffers[i];
         if (b->state != CLOSED || !passed(c, b->free_after)) continue;
         vm_unmap_device(c->space, b->address, b->pages);
+        process_room_freed(c->space, b->address);
         unmap_pages(c->root, b->address, b->pages + 1);
         b->state = UNMAPPED;
         b->free_after = c->submitted;

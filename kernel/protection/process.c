@@ -494,6 +494,13 @@ static void lower_hints(struct process *p, user_ptr address) {
     }
 }
 
+void process_room_freed(struct vm_space *space, user_ptr address) {
+    struct process *p = (struct process *)((char *)space - offsetof(struct process, space));
+    spin_lock(&space->ranges);
+    lower_hints(p, address);
+    spin_unlock(&space->ranges);
+}
+
 /* First-fit placement of count pages at a multiple of alignment pages in
  * [lower, upper), within the heap or the JIT window, resumed where earlier
  * searches for such runs ended. The pages come when they are first touched
@@ -582,10 +589,13 @@ static user_result memory_call(struct process *p, uint32_t number, user_ptr addr
         lower_hints(p, address);
         return 0;
     }
+    /* The engine's shared pages and GPU buffers refuse: the pages before
+     * one keep their change, as POSIX allows. */
     for (unsigned i = 0; i < count; ++i) {
         user_ptr at = address + i * PAGE_SIZE;
-        if (number == SYS_VM_DISCARD) vm_clear(&p->space, at);
-        else vm_protect(&p->space, at, flags);
+        bool changed = number == SYS_VM_DISCARD ? vm_clear(&p->space, at)
+                                                : vm_protect(&p->space, at, flags);
+        if (!changed) return USER_EINVAL;
     }
     return 0;
 }
@@ -1335,12 +1345,17 @@ static enum outcome local_call(unsigned cpu, struct process *p, struct thread *t
         }
         case SYS_THREAD_ID: r[0] = t->id; return GO_ON;
         case SYS_THREAD_TLS:
-            if (r[0] && !vm_accessible(&p->space, r[0], 4, VM_READ)) r[0] = (user_reg)USER_EFAULT;
+            /* r[1], if set, is the thread's completion word, as a created
+             * thread's: the first thread's comes this way. */
+            if ((r[0] && !vm_accessible(&p->space, r[0], 4, VM_READ)) ||
+                (r[1] && ((r[1] & 3) || !vm_accessible(&p->space, r[1], 4, VM_WRITE))))
+                r[0] = (user_reg)USER_EFAULT;
             else {
                 /* The CPU holds the thread's runtime: out, changed, in. */
                 user_runtime_save(&slice->runtime);
                 slice->runtime.thread_pointer = t->runtime.thread_pointer = r[0];
                 user_runtime_restore(&slice->runtime);
+                if (r[1]) t->completion = r[1];
                 r[0] = 0;
             }
             return GO_ON;
@@ -1685,8 +1700,7 @@ void process_step(void) {
         random_ready = entropy_available();
         page_host_entropy_status(random_ready, entropy_error());
     }
-    for (unsigned cpu = 1; cpu < CPU_MAX; ++cpu)
-        if (cpu_failed(cpu)) panic("secondary CPU kernel exception");
+    smp_stop_on_failure();
     schedule();
     if (smp_online() != 1) return;
     /* Alone, CPU 0 runs the threads too, a slice a turn. */

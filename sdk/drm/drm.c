@@ -60,6 +60,9 @@ struct buffer {
     uint32_t resource, size, references;
     void *shadow;
     unsigned maps;
+    /* Every buffer not yet destroyed, a handle's or only a descriptor's:
+     * munmap finds a mapped shadow here. link is what points at this one. */
+    struct buffer *next, **link;
 };
 
 struct object {
@@ -70,6 +73,7 @@ struct object {
  * hint is in use, and none above high. */
 static struct object objects[OBJECTS + 1];
 static unsigned hint = 1, high;
+static struct buffer *live;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Set once GPU painting must stop (web_gpu.cpp reads it). On virgl any
@@ -174,7 +178,13 @@ static unsigned reserve(struct file *file, struct buffer **b) {
 static int publish(unsigned handle, struct buffer *b, int result) {
     pthread_mutex_lock(&lock);
     if (result < 0) release_handle(handle);
-    else objects[handle].buffer = b;
+    else {
+        objects[handle].buffer = b;
+        b->next = live;
+        if (live) live->link = &b->next;
+        b->link = &live;
+        live = b;
+    }
     pthread_mutex_unlock(&lock);
     if (result >= 0) return 0;
     free(b);
@@ -192,7 +202,12 @@ static bool ensure_shadow(struct buffer *b) {
 
 /* Caller holds lock; a buffer it returns has no references left and must be
  * destroyed once the lock is released. */
-static struct buffer *unreference(struct buffer *b) { return --b->references ? NULL : b; }
+static struct buffer *unreference(struct buffer *b) {
+    if (--b->references) return NULL;
+    *b->link = b->next;
+    if (b->next) b->next->link = b->link;
+    return b;
+}
 
 static int destroy(struct buffer *b, bool counted) {
     /* The kernel unmaps an Adreno buffer, still mapped or not; a virgl
@@ -281,7 +296,7 @@ static int resource_create(struct file *file, struct drm_virtgpu_resource_create
                                   c->flags,
                                   size};
     int id = request(NULL, USER_GPU_CREATE, address(&r), sizeof(r));
-    if (id >= 0) *b = (struct buffer){(uint32_t)id, size, 1, NULL, 0};
+    if (id >= 0) *b = (struct buffer){.resource = (uint32_t)id, .size = size, .references = 1};
     if (publish(handle, b, id)) return -1;
     c->bo_handle = handle;
     c->res_handle = (uint32_t)id;
@@ -444,7 +459,8 @@ static int gem_new(struct file *file, struct drm_msm_gem_new *n) {
     struct user_a3xx_buffer k = {(uint32_t)n->size, 0, 0};
     int result = request(file, USER_GPU_A3XX_NEW, address(&k), sizeof(k));
     if (!result)
-        *b = (struct buffer){k.handle, (uint32_t)n->size, 1, (void *)(uintptr_t)k.address, 0};
+        *b = (struct buffer){.resource = k.handle, .size = (uint32_t)n->size, .references = 1,
+                             .shadow = (void *)(uintptr_t)k.address};
     if (publish(handle, b, result)) return -1;
     n->handle = handle;
     return 0;
@@ -697,13 +713,12 @@ static int device_munmap(void *state, void *where, size_t length) {
     (void)length;
     int mine = 0;
     pthread_mutex_lock(&lock);
-    for (unsigned i = 1; i <= high && !mine; ++i) {
-        struct buffer *b = objects[i].buffer;
-        if (b && b->shadow == where && b->maps) {
+    /* A buffer only a descriptor keeps is still the buffer's mapping. */
+    for (struct buffer *b = live; b && !mine; b = b->next)
+        if (b->shadow == where && b->maps) {
             --b->maps;
             mine = 1;
         }
-    }
     pthread_mutex_unlock(&lock);
     return mine;
 }

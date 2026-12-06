@@ -310,7 +310,33 @@ static bool interrupt_in(const struct usb_endpoint *e, void *data, uint32_t leng
     return true;
 }
 
-static const struct usb_host host = {control, interrupt_in, addressed, open_in};
+/* An endpoint's queue head taken out of the periodic schedule. */
+static void unlink_qh(unsigned port, unsigned i) {
+    uint32_t self = address_of(&interrupt_qhs[port - 1][i]) | TYPE_QH;
+    volatile struct qh *before = &periodic_qh;
+    for (unsigned hops = 0; hops <= PORTS * ENDPOINTS && !(before->link & TERMINATE); ++hops) {
+        if (before->link == self) {
+            before->link = interrupt_qhs[port - 1][i].link;
+            break;
+        }
+        before = (volatile struct qh *)(uintptr_t)(before->link & ~0x1fu);
+    }
+}
+
+/* An endpoint whose interface did not attach let go: its queue head
+ * unlinked, then two frames for the controller to have left it before
+ * open_in links it again. */
+static void close_in(unsigned slot, uint8_t dci) {
+    unsigned i;
+    struct endpoint *e = endpoint(slot, dci, &i);
+    if (!e) return;
+    unlink_qh(slot, i);
+    barrier();
+    delay_us(2000);
+    *e = (struct endpoint){0};
+}
+
+static const struct usb_host host = {control, interrupt_in, addressed, open_in, close_in};
 
 /* The device on a port let go: its queue heads unlinked, then two frames
  * for the controller to have left them. */
@@ -318,18 +344,8 @@ static void release(unsigned port) {
     struct device *d = &hc.devices[port];
     if (!d->used) return;
     usb_hid_detach(&host, port);
-    for (unsigned i = 0; i < ENDPOINTS; ++i) {
-        if (!d->in[i].used) continue;
-        uint32_t self = address_of(&interrupt_qhs[port - 1][i]) | TYPE_QH;
-        volatile struct qh *before = &periodic_qh;
-        for (unsigned hops = 0; hops <= PORTS * ENDPOINTS && !(before->link & TERMINATE); ++hops) {
-            if (before->link == self) {
-                before->link = interrupt_qhs[port - 1][i].link;
-                break;
-            }
-            before = (volatile struct qh *)(uintptr_t)(before->link & ~0x1fu);
-        }
-    }
+    for (unsigned i = 0; i < ENDPOINTS; ++i)
+        if (d->in[i].used) unlink_qh(port, i);
     barrier();
     delay_us(2000);
     *d = (struct device){0};

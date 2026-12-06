@@ -527,18 +527,24 @@ static uint32_t section_bits(unsigned permissions) {
            ((permissions & VM_EXEC) ? 0 : SECTION_XN);
 }
 
+/* TLBIALLIS: every CPU's entries of any size, and its walk caches', after
+ * the entries' stores. */
+static void tlb_invalidate_all_cpus(void) {
+    uint32_t zero = 0;
+    __asm__ volatile("dsb ishst\n mcr p15, 0, %0, c8, c3, 0\n dsb ish\n isb"
+                     :
+                     : "r"(zero)
+                     : "memory");
+}
+
 /* Changes a first-level entry that CPUs may have cached: break, every CPU's
  * invalidation, then make. A thread that touches the megabyte meanwhile
  * faults, and vm_fault has it wait for the space's lock, which the caller
  * holds unless the space is quiescent. */
 static void root_replace(struct vm_space *s, uint32_t address, uint32_t descriptor) {
-    uint32_t at = address & ~0xfffffu, zero = 0;
+    uint32_t at = address & ~0xfffffu;
     s->root[at >> 20] = 0;
-    /* TLBIALLIS: an entry of any size, and the walk caches'. */
-    __asm__ volatile("dsb ishst\n mcr p15, 0, %0, c8, c3, 0\n dsb ish\n isb"
-                     :
-                     : "r"(zero)
-                     : "memory");
+    tlb_invalidate_all_cpus();
     s->root[at >> 20] = descriptor;
     __asm__ volatile("dsb ishst" ::: "memory");
 }
@@ -562,21 +568,32 @@ static uint32_t user_section(const struct vm_space *s, uint32_t address) {
     return descriptor & SECTION ? descriptor : 0;
 }
 
-static void release_empty_table(struct vm_space *s, uint32_t address) {
+/* The table over address if it is empty, unlinked, for the caller to free;
+ * or 0. */
+static uint32_t *unlink_empty_table(struct vm_space *s, uint32_t address) {
     uint32_t *table = user_table(s, address);
-    if (!table) return;
+    if (!table) return 0;
     for (unsigned i = 0; i < 256; ++i)
-        if (table[i]) return;
+        if (table[i]) return 0;
     s->root[address >> 20] = 0;
     s->tables[(address - USER_BASE) >> 20] = 0;
-    vm_cpu_free(table, 1);
+    return table;
 }
 
-/* Frees the tables left empty over count pages from address. */
+/* Frees the tables left empty over count pages from address. A CPU that
+ * left the space keeps its walks through them (vm_leave) and could follow
+ * one speculatively into whatever a freed page holds next, so they go back
+ * only after every CPU's walk caches are invalidated, once a batch. */
 static void release_empty_tables(struct vm_space *s, user_ptr address, unsigned count) {
-    uint32_t last = (address + (count - 1) * PAGE_SIZE) & ~0xfffffu;
+    uint32_t *unlinked[32], last = (address + (count - 1) * PAGE_SIZE) & ~0xfffffu;
+    unsigned n = 0;
     for (uint32_t at = address & ~0xfffffu;; at += 0x100000) {
-        release_empty_table(s, at);
+        uint32_t *table = unlink_empty_table(s, at);
+        if (table) unlinked[n++] = table;
+        if (n && (n == 32 || at == last)) {
+            tlb_invalidate_all_cpus();
+            while (n) vm_cpu_free(unlinked[--n], 1);
+        }
         if (at == last) break;
     }
 }
@@ -585,6 +602,9 @@ static void release_empty_tables(struct vm_space *s, user_ptr address, unsigned 
  * or more, so the desktop runs every 16 pages, as in vm_shared_trim. */
 void vm_destroy(struct vm_space *s) {
     if (s->root) {
+        /* No CPU walks the space's root any more, but each may keep walks
+         * through its tables (vm_leave): gone before any table is freed. */
+        tlb_invalidate_all_cpus();
         unsigned freed = 0;
         for (uint32_t address = USER_BASE; address < USER_END; address += 0x100000) {
             uint32_t *table = user_table(s, address);
@@ -637,7 +657,7 @@ bool vm_map(struct vm_space *s, user_ptr address, unsigned permissions) {
     if (*pte) return false;
     void *page = private_page();
     if (!page) {
-        release_empty_table(s, address);
+        release_empty_tables(s, address, 1);
         return false;
     }
     *pte = user_pte((uintptr_t)page, permissions);
@@ -788,6 +808,16 @@ bool vm_allows(const struct vm_space *s, user_ptr address, unsigned permissions)
                  : section_allows(user_section(s, address), permissions);
 }
 
+/* vm_resolve through address's entry, *pte: first touch commits its page. */
+static void *entry_resolve(const struct vm_space *s, uint32_t *pte, user_ptr address,
+                           unsigned permissions) {
+    if (!entry_allows(*pte, permissions)) return 0;
+    if (lazy(*pte) && !vm_fault((struct vm_space *)s, address)) return 0;
+    uint32_t entry = *pte;
+    if (!(entry & SMALL)) return 0;
+    return (void *)(uintptr_t)((entry & ~4095u) | (address & 4095));
+}
+
 void *vm_resolve(const struct vm_space *s, user_ptr address, unsigned permissions) {
     uint32_t *table = user_table(s, address);
     if (!table) {
@@ -795,12 +825,7 @@ void *vm_resolve(const struct vm_space *s, user_ptr address, unsigned permission
         if (!section_allows(section, permissions)) return 0;
         return (void *)(uintptr_t)((section & 0xfff00000u) | (address & 0xfffffu));
     }
-    uint32_t *pte = &table[(address >> 12) & 255];
-    if (!entry_allows(*pte, permissions)) return 0;
-    if (lazy(*pte) && !vm_fault((struct vm_space *)s, address)) return 0;
-    uint32_t entry = *pte;
-    if (!(entry & SMALL)) return 0;
-    return (void *)(uintptr_t)((entry & ~4095u) | (address & 4095));
+    return entry_resolve(s, &table[(address >> 12) & 255], address, permissions);
 }
 
 bool vm_mapped(const struct vm_space *s, user_ptr address) {
@@ -871,21 +896,42 @@ bool vm_copy_from_user(const struct vm_space *s, void *out, user_ptr address, si
     return true;
 }
 
-bool vm_copy_to_user(const struct vm_space *s, user_ptr address, const void *data, size_t size) {
-    /* Never partially deliver an event. This address space cannot change
-     * here. Within one page, as most are, one walk checks and finds it. */
-    if (size && (address & (PAGE_SIZE - 1)) + size <= PAGE_SIZE) {
-        void *destination = vm_resolve(s, address, VM_WRITE);
-        if (destination) memcpy(destination, data, size);
+/* Copies n bytes into one page of user memory that grants writing. A
+ * private page stays while the process runs, but CPU 0 may take a device
+ * mapping out (vm_unmap_device) or put one in where an entry is empty: such
+ * an entry is read and written under the ranges lock, which vm_unmap_device
+ * holds, so that no copy lands in a buffer given back. Without a table
+ * there is only the shared block, which is read-only. */
+static bool copy_to_page(const struct vm_space *s, user_ptr address, const void *data, size_t n) {
+    uint32_t *table = user_table(s, address);
+    if (!table) return false;
+    uint32_t *pte = &table[(address >> 12) & 255], entry = *pte;
+    if (entry && !device_entry(entry)) {
+        void *destination = entry_resolve(s, pte, address, VM_WRITE);
+        if (destination) memcpy(destination, data, n);
         return destination != 0;
     }
+    struct spinlock *ranges = &((struct vm_space *)s)->ranges;
+    spin_lock(ranges);
+    entry = *pte;
+    bool writable = device_entry(entry) && entry_allows(entry, VM_WRITE);
+    if (writable) memcpy((void *)(uintptr_t)((entry & ~4095u) | (address & 4095)), data, n);
+    spin_unlock(ranges);
+    return writable;
+}
+
+bool vm_copy_to_user(const struct vm_space *s, user_ptr address, const void *data, size_t size) {
+    /* Never partially deliver an event: a copy across pages checks them all
+     * first, and fails part way only if a device mapping leaves meanwhile.
+     * Within one page, as most are, one walk checks and finds it. */
+    if (size && (address & (PAGE_SIZE - 1)) + size <= PAGE_SIZE)
+        return copy_to_page(s, address, data, size);
     if (!vm_accessible(s, address, size, VM_WRITE)) return false;
     const unsigned char *source = data;
     while (size) {
-        void *destination = vm_resolve(s, address, VM_WRITE);
         size_t n = PAGE_SIZE - (address & (PAGE_SIZE - 1));
         if (n > size) n = size;
-        memcpy(destination, source, n);
+        if (!copy_to_page(s, address, source, n)) return false;
         source += n;
         address += (uint32_t)n;
         size -= n;
@@ -1116,5 +1162,5 @@ void vm_unmap_end(struct vm_space *s, user_ptr address, unsigned count) {
         }
     }
     release_empty_tables(s, address, count);
-    epoch_advance(); /* CPUs may hold walks through the freed tables. */
+    epoch_advance(); /* The next entry to any space flushes the TLB. */
 }

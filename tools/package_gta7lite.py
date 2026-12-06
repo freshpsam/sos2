@@ -175,6 +175,12 @@ def install_files(release, image, profile, wifi):
     updater's file carries the image padded with zeros to whole 2 KiB pages,
     as the kernel's header check wants (kernel/protection/system_update.c)."""
     padded = image + bytes(-len(image) % PAGE_SIZE)
+    # The most the kernel installs, by update or its own fastboot: its
+    # SYSTEM_BOOT_LIMIT, the Redmi 2's, which the tablet shares
+    # (include/system_store.h).
+    if len(padded) > resources.BOOT_PARTITION_SPACE:
+        raise PackagingError(f'the installed boot.img needs {len(padded)} bytes; the kernel '
+                             f'installs at most {resources.BOOT_PARTITION_SPACE}')
     return resources.install_outputs(release, BOARD, INSTALL_FILES, image, profile is not None,
                                      update_image=padded, wifi_firmware=wifi)
 

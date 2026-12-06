@@ -139,14 +139,6 @@ _Noreturn void x86_kernel_fault(const struct x86_fault *f) {
     struct cpu_record *cpu = arch_cpu_local();
     uint64_t address;
     __asm__ volatile("movq %%cr2, %0" : "=r"(address));
-    if (cpu->index) {
-        cpu->slice.trap = (struct cpu_trap){.context = {.sp = f->rsp, .pc = f->rip, .flags = f->rflags},
-                                      .vector = 1,
-                                      .status = f->vector << 32 | (uint32_t)f->error,
-                                      .address = address,
-                                      .cs = f->cs};
-        x86_cpu_failed(cpu);
-    }
     static char text[160];
     char *p = stpcpy(text, "exception in protected kernel: vector ");
     p = decimal(p, (unsigned)f->vector);
@@ -154,6 +146,14 @@ _Noreturn void x86_kernel_fault(const struct x86_fault *f) {
     p = hex(stpcpy(p, ", error "), f->error);
     p = hex(stpcpy(p, ", RSP "), f->rsp);
     if (f->vector == 14) hex(stpcpy(p, ", address "), address);
+    if (cpu->index) {
+        cpu->slice.trap = (struct cpu_trap){.context = {.sp = f->rsp, .pc = f->rip, .flags = f->rflags},
+                                      .vector = 1,
+                                      .status = f->vector << 32 | (uint32_t)f->error,
+                                      .address = address,
+                                      .cs = f->cs};
+        x86_cpu_failed(cpu, text);
+    }
     panic(text);
 }
 

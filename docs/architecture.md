@@ -29,7 +29,9 @@ editor, `/bin/sos2-filer`.
 - One lock holds the scheduler's state, one the page pool, and two each
   process's memory: its ranges and its table entries
   (`include/spinlock.h`). The kernel runs with interrupts off and never
-  waits while it holds one.
+  waits while it holds one. A kernel fault or panic on another CPU, which
+  then never lets go of its locks, stops the system on CPU 0's error
+  screen.
 - Several threads of one page run at once. Only unmapping, protecting or
   discarding memory and suspending a thread pause a page's other threads:
   CPU 0 does these once none of them is on a CPU.

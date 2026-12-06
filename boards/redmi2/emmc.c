@@ -93,19 +93,19 @@ static bool transfer(unsigned cmd, uint32_t sector, unsigned char *buffer, bool 
     return sdhci_data(&host, cmd, sector, R1_ERRORS, buffer, 512, 1, write) || fail();
 }
 
+/* Bounded by time alone: a yield can take a loop turn or nothing (at boot),
+ * so a count of polls would not be. */
 static bool card_ready(void) {
-    uint64_t start = time_us();
-    for (unsigned polls = 0; polls < 1000; ++polls) {
+    for (uint64_t start = time_us();;) {
         uint32_t status;
         if (!command(13, RCA << 16, false, &status)) return false;
         uint32_t state = (status >> 9) & 15;
         if (state == 4 && (status & 256)) return true;
-        if (state != 7) return fail(); /* card not in transfer state */
+        if (state != 7 && state != 4) return fail(); /* card not in transfer state */
         uint64_t waited = time_us() - start;
-        if (waited >= DATA_US) break;
+        if (waited >= DATA_US) return fail(); /* card programming timed out */
         if (waited >= SPIN_US) kernel_io_wait();
     }
-    return fail(); /* card programming timed out */
 }
 
 static bool raw_read(void *context, uint64_t sector, void *data) {

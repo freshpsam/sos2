@@ -83,6 +83,8 @@ enum {
 };
 
 static uint8_t sequence, scan_sequence, channel_token, next_pid = 1;
+/* RX ring r is inside a packet that spans cells: the rest of it is dropped. */
+static bool rx_skip[2];
 static bool started, asleep, channel_held, pkey_done, beacon_lost, sta_record_live;
 static unsigned scan_running; /* the scan sequence in progress, 0 without */
 static uint8_t scan_done_sequence;
@@ -175,7 +177,19 @@ static unsigned rx_take(unsigned r) {
     wr(d + 4, (dw1 & 0x4000ffffu) | (uint32_t)size << 16);
     dma_barrier();
     wr(ring(RX_RING, r, 2), next);
-    return (dw1 & 0x40000000u) ? length : 0; /* segmented packets are dropped */
+    /* A packet in several cells is dropped whole: its last segment, which
+     * carries the last-segment bit, too. */
+    bool last = dw1 & 0x40000000u, drop = rx_skip[r] || !last;
+    rx_skip[r] = !last;
+    return drop ? 0 : length;
+}
+
+/* Commands' sequence numbers, which the firmware echoes in its answer: never
+ * 0, as the scan and channel counters, so an event that carries none cannot
+ * pass for an answer. */
+static uint8_t next_sequence(void) {
+    if (!++sequence) ++sequence;
+    return sequence;
 }
 
 /* An INIT packet (firmware download): the 32-byte hardware TXD, the init
@@ -191,7 +205,7 @@ static unsigned init_packet(uint8_t cid, const uint8_t *payload, unsigned n) {
     put16(packet + 0x20, length - 32);
     packet[0x24] = cid;
     packet[0x25] = 0xa0;
-    packet[0x27] = ++sequence;
+    packet[0x27] = next_sequence();
     memcpy(packet + 64, payload, n);
     return length;
 }
@@ -276,6 +290,7 @@ static const char *hif_init(void) {
         wr(ring(TX_RING, tx[i].hw, 1), TX_CELLS);
         wr(tx[i].ext, 0);
     }
+    rx_skip[0] = rx_skip[1] = false;
     wr(ring(RX_RING, 0, 0), RX0_DESC);
     wr(ring(RX_RING, 0, 2), RX0_CELLS - 1);
     wr(ring(RX_RING, 0, 1), RX0_CELLS);
@@ -363,7 +378,7 @@ static int command(uint8_t cid, bool set, const uint8_t *payload, unsigned n) {
     packet[0x24] = cid;
     packet[0x25] = 0xa0;
     packet[0x26] = set ? 1 : 0;
-    packet[0x27] = ++sequence;
+    packet[0x27] = next_sequence();
     packet[0x2a] = 3;
     memcpy(packet + 64, payload, n);
     return tx_command(15, TX15_DESC, packet, length) ? packet[0x27] : -1;
@@ -807,7 +822,7 @@ static void pump(void (*deliver)(const unsigned char *, unsigned, const struct w
                 granted = true;
             }
             if (eid == EVENT_PKEY_DONE) pkey_done = true;
-            if (eid == EVENT_SCAN_DONE) scan_done_sequence = e[12];
+            if (eid == EVENT_SCAN_DONE && total > 16 + 12) scan_done_sequence = e[12];
             if (eid == EVENT_BEACON_TIMEOUT) beacon_lost = true;
             if (!answered && e[5] == awaited) {
                 answered = true;

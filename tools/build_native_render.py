@@ -64,7 +64,8 @@ def static_library(name,sources,includes=(),definitions=()):
         output=build/(source.name+'.o');objects.append(str(output))
         run([arch.tool('gcc'),*sdk_flags(),*['-I'+str(x) for x in includes],*['-D'+x for x in definitions],
              '-c',str(source),'-o',str(output)],name+'-'+source.name)
-    run([arch.tool('ar'),'rcs',str(SYSROOT/'lib'/('lib'+name+'.a')),*objects],name+'-archive')
+    archive=SYSROOT/'lib'/('lib'+name+'.a');archive.unlink(missing_ok=True)
+    run([arch.tool('ar'),'rcs',str(archive),*objects],name+'-archive')
 
 
 def patch_xml_encoding(source):

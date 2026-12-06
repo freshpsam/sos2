@@ -485,7 +485,8 @@ bool wifi_auth_associated(struct wifi_auth *a) {
 
 void wifi_auth_eapol(struct wifi_auth *a, const unsigned char *p, unsigned n,
                      bool protected_frame) {
-    if (!a || a->failed || n < 4 || n > AUTH_FRAME || WPA_GET_BE16(p + 2) != n - 4) return;
+    if (!a || a->failed || n < 4 || n > AUTH_FRAME || WPA_GET_BE16(p + 2) > n - 4) return;
+    n = 4 + WPA_GET_BE16(p + 2); /* bytes after the 802.1X body are not its */
     /* The access point's first message follows the association at once and
      * can come while the station is still setting up: the latest one is kept
      * for wifi_auth_associated, as wpa_supplicant keeps one (pending_eapol_rx). */

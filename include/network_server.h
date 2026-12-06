@@ -24,10 +24,10 @@ void network_detach(struct tcp_pcb *pcb);
 /* A connection given up: detached and closed, or reset when lwIP has no room
  * for the close. */
 void network_close(struct tcp_pcb *pcb);
-/* p's bytes into a ring of size bytes after the count from head; it has room
- * for them. */
-void network_ring_put(uint8_t *ring, unsigned size, unsigned head, unsigned count,
-                      const struct pbuf *p);
+/* As many of p's bytes as a ring of size bytes has room for, put after the
+ * count from head: how many. */
+unsigned network_ring_put(uint8_t *ring, unsigned size, unsigned head, unsigned count,
+                          const struct pbuf *p);
 /* As much of bytes as pcb's send buffer takes, queued and sent: how many, or
  * -1 once the connection failed. None while lwIP's queue is full: it empties
  * as the peer acknowledges. */

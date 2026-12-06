@@ -18,6 +18,13 @@
 #include <wtf/ThreadSafeRefCounted.h>
 #include <wtf/Threading.h>
 
+// For a track's copy of its resampler's input layout.
+WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+extern "C" {
+#include <libavutil/channel_layout.h>
+}
+WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
+
 struct AVCodecContext;
 struct AVFrame;
 struct AVPacket;
@@ -84,7 +91,11 @@ public:
         void output(unsigned generation);
         void outputVideo(unsigned generation);
         void outputAudio(unsigned generation);
+        void freeResampler();
         bool current(unsigned generation);
+        // Drops the queue and, with a new generation, what the decoder thread
+        // took from it before (a flush, or the renderer's seek).
+        void invalidate() WTF_REQUIRES_LOCK(m_lock);
         void notifyReady() WTF_REQUIRES_LOCK(m_lock);
 
         RefPtr<MediaRendererSOS2> m_renderer;
@@ -122,6 +133,10 @@ public:
         int m_planeStrides[4] { };
         std::array<int, 3> m_planesSetup { }; // m_planes' width, height and format
         SwrContext* m_resampler { nullptr };
+        // What m_resampler converts from (outputAudio remakes it on a change).
+        AVChannelLayout m_resamplerLayout { };
+        int m_resamplerRate { 0 };
+        int m_resamplerFormat { 0 };
         Vector<int16_t> m_pcm;
         Vector<uint8_t> m_configuration;
         unsigned m_decoderGeneration { 0 };
@@ -135,7 +150,8 @@ public:
 
     void play();
     void pause();
-    // The clock waits at time until media from there arrives.
+    // The clock waits at time until media from there arrives. Every track
+    // drops its queue: the source buffers enqueue from time again.
     void seek(const MediaTime&);
     MediaTime currentTime() const;
     bool timeIsProgressing() const;
