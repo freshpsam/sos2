@@ -163,12 +163,12 @@ static bool screen_keyboard_hit(const struct screen_keyboard *keyboard, uint32_t
 static void emit_key(const struct screen_key *key, unsigned flags, screen_keyboard_emit emit,
                      void *context) {
     if (!emit) return;
-    struct user_input_event event = {.type = INPUT_KEY,
-                                     .code = key->code,
-                                     .flags = flags,
-                                     .modifiers =
-                                         (flags & INPUT_DOWN) && key->shift ? INPUT_SHIFT : 0};
-    emit(context, &event, flags & INPUT_DOWN ? key->text : 0);
+    struct user_event event = {.type = USER_EVENT_KEY,
+                               .code = key->code,
+                               .flags = flags,
+                               .modifiers =
+                                   (flags & USER_EVENT_DOWN) && key->shift ? USER_KEY_SHIFT : 0};
+    emit(context, &event, flags & USER_EVENT_DOWN ? key->text : 0);
 }
 
 void screen_keyboard_cancel(struct screen_keyboard *keyboard, screen_keyboard_emit emit,
@@ -219,7 +219,7 @@ bool screen_keyboard_handle(struct screen_keyboard *keyboard, const struct point
             } else {
                 if (!keyboard->symbols) keyboard->shift = false;
                 if (!backspace) {
-                    emit_key(&key, INPUT_DOWN, emit, context);
+                    emit_key(&key, USER_EVENT_DOWN, emit, context);
                     emit_key(&key, 0, emit, context);
                 }
             }
@@ -237,7 +237,7 @@ bool screen_keyboard_handle(struct screen_keyboard *keyboard, const struct point
             if (keyboard->key.code == 14) {
                 keyboard->backspace = true;
                 keyboard->repeat_at = now + 450000;
-                emit_key(&keyboard->key, INPUT_DOWN, emit, context);
+                emit_key(&keyboard->key, USER_EVENT_DOWN, emit, context);
             }
         }
     }
@@ -248,7 +248,7 @@ void screen_keyboard_tick(struct screen_keyboard *keyboard, uint64_t now, screen
                           void *context) {
     if (keyboard->visible && keyboard->backspace && now >= keyboard->repeat_at) {
         keyboard->repeat_at = now + 60000;
-        emit_key(&keyboard->key, INPUT_DOWN | INPUT_REPEAT, emit, context);
+        emit_key(&keyboard->key, USER_EVENT_DOWN | USER_EVENT_REPEAT, emit, context);
     }
 }
 
@@ -283,15 +283,15 @@ void screen_keyboard_render(const struct screen_keyboard *keyboard, struct frame
     }
 }
 
-char screen_keyboard_text(const struct user_input_event *event) {
-    if (event->modifiers & (INPUT_CTRL | INPUT_ALT | INPUT_META)) return 0;
+char screen_keyboard_text(const struct user_event *event) {
+    if (event->modifiers & (USER_KEY_CTRL | USER_KEY_ALT | USER_KEY_META)) return 0;
     unsigned code = event->code;
-    bool shift = event->modifiers & INPUT_SHIFT;
+    bool shift = event->modifiers & USER_KEY_SHIFT;
     char c = 0;
     if (code >= 16 && code <= 25) c = "qwertyuiop"[code - 16];
     else if (code >= 30 && code <= 38) c = "asdfghjkl"[code - 30];
     else if (code >= 44 && code <= 50) c = "zxcvbnm"[code - 44];
-    if (c) return shift != !!(event->modifiers & INPUT_CAPS_LOCK) ? c - 'a' + 'A' : c;
+    if (c) return shift != !!(event->modifiers & USER_KEY_CAPS_LOCK) ? c - 'a' + 'A' : c;
     if (code >= 2 && code <= 11) return (shift ? "!@#$%^&*()" : "1234567890")[code - 2];
     const unsigned codes[] = {12, 13, 26, 27, 39, 40, 41, 43, 51, 52, 53, 57};
     const char *plain = "-=[];'`\\,./ ", *upper = "_+{}:\"~|<>? ";

@@ -228,7 +228,7 @@ int gfx_text_width(const char *text, unsigned scale) {
 
 void gfx_text_within(struct framebuffer *fb, int x, int y, const char *text, unsigned scale,
                      uint32_t color, unsigned width) {
-    char line[WEB_WIDTH_MAX / 6 + 1];
+    char line[USER_SURFACE_WIDTH_MAX / 6 + 1];
     unsigned n = 0, fit = scale ? width / (6 * scale) : 0;
     while (n < fit && n < sizeof(line) - 1 && text[n] && text[n] != '\n') {
         line[n] = text[n];
@@ -279,18 +279,18 @@ bool gfx_present(struct framebuffer *visible, const struct framebuffer *complete
  * through the page host instead. */
 #if !__STDC_HOSTED__
 /* The largest scanout: QEMU's display, which is the desktop itself, up to
- * WEB_WIDTH_MAX wide; the Nexus 5's 1080x1920 panel on ARM32 (the Redmi 2's
+ * USER_SURFACE_WIDTH_MAX wide; the Nexus 5's 1080x1920 panel on ARM32 (the Redmi 2's
  * is 720x1280), on AArch64 the Galaxy Tab A7 Lite's 800x1340; and on a PC
  * the desktop's part of its monitor (boards/pc/kernel_board.c), up to an 8K
  * monitor's. */
 #ifdef __aarch64__
-enum { SCANOUT_WIDTH = WEB_WIDTH_MAX, SCANOUT_HEIGHT = 1340 };
+enum { SCANOUT_WIDTH = USER_SURFACE_WIDTH_MAX, SCANOUT_HEIGHT = 1340 };
 #elif defined(SOS2_BOARD_PC)
 enum { SCANOUT_WIDTH = 7680, SCANOUT_HEIGHT = 4320 };
 #else
-enum { SCANOUT_WIDTH = WEB_WIDTH_MAX, SCANOUT_HEIGHT = 1920 };
+enum { SCANOUT_WIDTH = USER_SURFACE_WIDTH_MAX, SCANOUT_HEIGHT = 1920 };
 #endif
-_Static_assert(SCANOUT_WIDTH >= WEB_WIDTH_MAX, "QEMU's display is the desktop");
+_Static_assert(SCANOUT_WIDTH >= USER_SURFACE_WIDTH_MAX, "QEMU's display is the desktop");
 
 /* Words that may alias the scanout's bytes and a row's pixels. */
 typedef uint32_t scan_word __attribute__((__may_alias__));

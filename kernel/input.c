@@ -363,11 +363,11 @@ bool keyboard_init(const uintptr_t *bases, size_t count) {
 }
 
 static unsigned modifiers(void) {
-    return ((keys.pressed[42] || keys.pressed[54]) ? INPUT_SHIFT : 0) |
-           ((keys.pressed[29] || keys.pressed[97]) ? INPUT_CTRL : 0) |
-           ((keys.pressed[56] || keys.pressed[100]) ? INPUT_ALT : 0) |
-           ((keys.pressed[125] || keys.pressed[126]) ? INPUT_META : 0) |
-           (keys.caps ? INPUT_CAPS_LOCK : 0);
+    return ((keys.pressed[42] || keys.pressed[54]) ? USER_KEY_SHIFT : 0) |
+           ((keys.pressed[29] || keys.pressed[97]) ? USER_KEY_CTRL : 0) |
+           ((keys.pressed[56] || keys.pressed[100]) ? USER_KEY_ALT : 0) |
+           ((keys.pressed[125] || keys.pressed[126]) ? USER_KEY_META : 0) |
+           (keys.caps ? USER_KEY_CAPS_LOCK : 0);
 }
 
 static bool repeatable(unsigned key) {
@@ -375,7 +375,7 @@ static bool repeatable(unsigned key) {
            key != 125 && key != 126 && key != 58 && key != 69 && key != 70;
 }
 
-static bool key_transition(struct user_input_event *event, unsigned code, unsigned value) {
+static bool key_transition(struct user_event *event, unsigned code, unsigned value) {
     bool was = keys.pressed[code], down = value != 0, repeat = down && was;
     if ((!down && !was) || (value == 2 && !was) || (repeat && !repeatable(code))) return false;
     keys.pressed[code] = down;
@@ -384,22 +384,22 @@ static bool key_transition(struct user_input_event *event, unsigned code, unsign
         keys.repeat_key = code;
         keys.repeat_at = time_us() + (repeat ? 40000 : 450000);
     } else if (!down && keys.repeat_key == code) keys.repeat_key = 0;
-    *event =
-        (struct user_input_event){.type = INPUT_KEY,
-                                  .flags = (down ? INPUT_DOWN : 0) | (repeat ? INPUT_REPEAT : 0),
-                                  .modifiers = modifiers(),
-                                  .code = code};
+    *event = (struct user_event){.type = USER_EVENT_KEY,
+                                 .flags = (down ? USER_EVENT_DOWN : 0) |
+                                          (repeat ? USER_EVENT_REPEAT : 0),
+                                 .modifiers = modifiers(),
+                                 .code = code};
     return true;
 }
 
-static bool keyboard_cancel(struct user_input_event *event, const char *reason) {
+static bool keyboard_cancel(struct user_event *event, const char *reason) {
     if (reason) fail(&keyboard);
     memset(&keys, 0, sizeof(keys));
-    *event = (struct user_input_event){.type = INPUT_RESET};
+    *event = (struct user_event){.type = USER_EVENT_RESET};
     return true;
 }
 
-bool keyboard_poll(struct user_input_event *event) {
+bool keyboard_poll(struct user_event *event) {
     if (!keyboard.active || !event) return false;
     const char *reason = transport_failure(&keyboard);
     if (reason) return keyboard_cancel(event, reason);

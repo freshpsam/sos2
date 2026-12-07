@@ -3,6 +3,8 @@
  * and a drag scrolls. */
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "filer.h"
 #include <sos2/terminal.h>
 
@@ -96,7 +98,7 @@ static void draw_status(void) {
     int row = edit_rows;
     int right = save_col() - 1;         /* the text's room, a cell short of SAVE */
     static char shown[MAX_COLS + 1];
-    term_color(COLOR_BLACK, COLOR_LIGHT_GREY);
+    term_color(TERM_COLOR_BLACK, TERM_COLOR_LIGHT_GREY);
     term_clear(row);
 
     /* Position indicator "L<line>,C<col>", right-aligned to the room. */
@@ -131,10 +133,10 @@ static void draw_status(void) {
         }
     }
 
-    term_color(COLOR_WHITE, COLOR_DARK_GREY);
+    term_color(TERM_COLOR_WHITE, TERM_COLOR_DARK_GREY);
     term_print_at("  SAVE  ", save_col(), row);
     term_print_at("  CLOSE  ", close_col(), row);
-    term_color(COLOR_LIGHT_GREY, COLOR_BLACK);
+    term_color(TERM_COLOR_LIGHT_GREY, TERM_COLOR_BLACK);
 }
 
 static void draw(void) {
@@ -215,8 +217,24 @@ static void delete(void) {
     }
 }
 
+/* The text is staged beside the file: even a short write or a failed close
+ * leaves the previously saved file intact. */
+static int write_text(void) {
+    static const char suffix[] = ".saving";
+    char temporary[USER_PATH_MAX + 1];
+    if (strlen(filename) + sizeof(suffix) > sizeof(temporary)) return 0;
+    strcpy(temporary, filename);
+    strcat(temporary, suffix);
+    FILE *file = fopen(temporary, "wb");
+    if (!file) return 0;
+    size_t done = fwrite(text, 1, (size_t)text_len, file);
+    if (!fclose(file) && done == (size_t)text_len && !rename(temporary, filename)) return 1;
+    unlink(temporary);
+    return 0;
+}
+
 static void save(void) {
-    if (term_file_write(filename, text, text_len) == text_len) {
+    if (write_text()) {
         modified = 0;
         status_msg = "Saved";
     } else {
@@ -225,8 +243,13 @@ static void save(void) {
 }
 
 static const char *load(void) {
-    int n = term_file_read(filename, text, sizeof(text));
-    if (n < 0) return "Cannot read the file";
+    FILE *file = fopen(filename, "rb");
+    if (!file) return "Cannot read the file";
+    setvbuf(file, 0, _IONBF, 0); /* one read, straight into text */
+    int n = (int)fread(text, 1, sizeof(text), file);
+    int failed = ferror(file);
+    fclose(file);
+    if (failed) return "Cannot read the file";
     if (n > TEXT_SIZE) return "Too large for the editor: over 32 KiB";
     if (memchr(text, '\0', (size_t)n)) return "Not a text file";
     text_len = n;
@@ -260,7 +283,7 @@ static void ensure_scroll(void) {
 /* The console's width and the rows in view, less the status bar's. */
 static void measure(void) {
     int scr_rows;
-    term_console(&scr_cols, &scr_rows);
+    term_size(&scr_cols, &scr_rows);
     if (scr_cols > MAX_COLS) {
         scr_cols = MAX_COLS;
     }
@@ -306,13 +329,14 @@ const char *edit_file(const char *path) {
     text_len = cursor_x = cursor_y = scroll_offset = scroll_x = 0;
     use_crlf = modified = quit_armed = 0;
     status_msg = 0;
-    if (term_file_info(filename, NULL) != FILE_TYPE_FILE) {
+    struct stat info;
+    if (stat(filename, &info) || !S_ISREG(info.st_mode)) {
         return "Not a file";
     }
     const char *problem = load();
     if (problem) return problem;
 
-    term_color(COLOR_LIGHT_GREY, COLOR_BLACK);
+    term_color(TERM_COLOR_LIGHT_GREY, TERM_COLOR_BLACK);
     term_clear(-1);
     measure();
     draw();
@@ -321,8 +345,8 @@ const char *edit_file(const char *path) {
         int c = term_getchar();
 
         status_msg = 0;
-        int closing = c == KEY_CTRL_Q;
-        if (c == KEY_TAP) {
+        int closing = c == TERM_KEY_CTRL_Q;
+        if (c == TERM_KEY_TAP) {
             int col, row;
             term_tap(&col, &row);
             if (row < edit_rows) {
@@ -330,7 +354,7 @@ const char *edit_file(const char *path) {
             } else if (row == edit_rows && col >= close_col()) {
                 closing = 1;
             } else if (row == edit_rows && col >= save_col() && col < save_col() + SAVE_COLS) {
-                c = KEY_CTRL_S;
+                c = TERM_KEY_CTRL_S;
             }
         }
         if (!closing) {
@@ -346,19 +370,19 @@ const char *edit_file(const char *path) {
             status_msg = "Unsaved: CLOSE again discards them";
         }
         switch (c) {
-            case KEY_CTRL_S:
+            case TERM_KEY_CTRL_S:
                 save();
                 break;
-            case KEY_RESIZE:
+            case TERM_KEY_RESIZE:
                 measure();
                 break;
-            case KEY_SCROLL_UP:
+            case TERM_KEY_SCROLL_UP:
                 scroll_view(-1);
                 break;
-            case KEY_SCROLL_DOWN:
+            case TERM_KEY_SCROLL_DOWN:
                 scroll_view(1);
                 break;
-            case KEY_UP:
+            case TERM_KEY_UP:
                 if (cursor_y > 0) {
                     cursor_y--;
                     int len = get_line_len(cursor_y);
@@ -367,7 +391,7 @@ const char *edit_file(const char *path) {
                     }
                 }
                 break;
-            case KEY_DOWN:
+            case TERM_KEY_DOWN:
                 if (cursor_y < num_lines - 1) {
                     cursor_y++;
                     int len = get_line_len(cursor_y);
@@ -376,7 +400,7 @@ const char *edit_file(const char *path) {
                     }
                 }
                 break;
-            case KEY_LEFT:
+            case TERM_KEY_LEFT:
                 if (cursor_x > 0) {
                     cursor_x--;
                 } else if (cursor_y > 0) {
@@ -384,7 +408,7 @@ const char *edit_file(const char *path) {
                     cursor_x = get_line_len(cursor_y);
                 }
                 break;
-            case KEY_RIGHT: {
+            case TERM_KEY_RIGHT: {
                 int len = get_line_len(cursor_y);
                 if (cursor_x < len) {
                     cursor_x++;
@@ -394,13 +418,13 @@ const char *edit_file(const char *path) {
                 }
                 break;
             }
-            case KEY_HOME:
+            case TERM_KEY_HOME:
                 cursor_x = 0;
                 break;
-            case KEY_END:
+            case TERM_KEY_END:
                 cursor_x = get_line_len(cursor_y);
                 break;
-            case KEY_DELETE:
+            case TERM_KEY_DELETE:
                 delete();
                 break;
             case '\b':

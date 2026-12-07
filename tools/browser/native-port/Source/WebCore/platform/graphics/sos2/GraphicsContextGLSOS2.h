@@ -9,9 +9,9 @@ namespace WebCore {
 
 // WebGL on SOS2: ANGLE over Mesa, on the phones' Adrenos through freedreno
 // and elsewhere (or if that does not start) on its software device,
-// softpipe, whether or not the page paints on a GPU. The canvas is painted
-// into its layer from the pixels readCompositedResults() reads back
-// (CanvasRenderingContext::delegatesDisplay is false for WebGL on SOS2).
+// softpipe. The canvas is painted into its layer from the pixels
+// readCompositedResults() reads back (CanvasRenderingContext::delegatesDisplay
+// is false for WebGL on SOS2).
 class GraphicsContextGLSOS2 final : public GLContextWrapper, public GraphicsContextGLANGLE {
     WTF_MAKE_TZONE_ALLOCATED(GraphicsContextGLSOS2);
 public:
@@ -23,7 +23,6 @@ public:
     bool copyTextureFromVideoFrame(VideoFrame&, PlatformGLObject, GCGLenum, GCGLint, GCGLenum, GCGLenum, GCGLenum, bool, bool) final { return false; }
 #endif
     RefPtr<PixelBuffer> readCompositedResults() final;
-    RefPtr<NativeImage> copyNativeImageYFlipped(SurfaceBuffer) final;
     bool reshapeDrawingBuffer() final;
     void prepareForDisplay() final;
 

@@ -1,23 +1,16 @@
-/* The terminal (sos2/terminal.h) on a program's page surface: a console of 12 by
- * 18 pixel cells in the desktop's 5x7 font (kernel/graphics.c) at twice its
- * size, 24 rows of 67 or more. */
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
+/* The terminal (sos2/terminal.h) on a program's surface: 12 by 18 pixel
+ * cells in the desktop's 5x7 font (kernel/graphics.c) at twice its size, 24
+ * rows of 53 or more. */
 #include <stdbool.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
-#include <sos2/network.h>
-#include <sos2/services.h>
-#include "graphics.h"
+#include <sos2.h>
+#include <sos2/graphics.h>
 #include <sos2/terminal.h>
 
 enum {
-    HEIGHT = WEB_HEIGHT,
+    HEIGHT = USER_SURFACE_HEIGHT,
     CELL_W = 12,
     CELL_H = 18,
     ROWS = HEIGHT / CELL_H,
@@ -38,7 +31,7 @@ static const uint32_t palette[16] = {
 /* The console's picture, cells and fill()'s pixels alike, and the surface:
  * the picture from the row view_row down, with the cursor. Both are ARGB so
  * that every pixel is opaque. */
-static uint32_t canvas[WEB_WIDTH_MAX * HEIGHT], surface[WEB_WIDTH_MAX * HEIGHT];
+static uint32_t canvas[USER_SURFACE_WIDTH_MAX * HEIGHT], surface[USER_SURFACE_WIDTH_MAX * HEIGHT];
 static struct framebuffer screen;
 static int width, cols, viewport = HEIGHT, view_row;
 /* The damage not yet on the surface: canvas rows and columns, or everything. */
@@ -50,15 +43,17 @@ static bool redraw, presented;
 static int col, row, line_start;
 static bool cursor_visible = true;
 static int cursor_x = -1, cursor_y; /* where the surface shows the cursor, if anywhere */
-static uint8_t fg = COLOR_LIGHT_GREY, bg = COLOR_BLACK;
+static uint8_t fg = TERM_COLOR_LIGHT_GREY, bg = TERM_COLOR_BLACK;
 
 static struct {
     int code, col, row;
 } keys[KEYS];
+
 static unsigned key_head, key_count;
 /* The touch keyboard: asked for, or put away with its own HIDE key, which
  * holds until the next tap on the console. */
 static bool keyboard_on, keyboard_refused, keyboard_unwanted;
+static int shown; /* the rows the last surface event gave: 0 off the screen */
 static bool running, gestures;
 static uint64_t keys_wanted_at, pumped_at;
 static int mouse_x, mouse_y, buttons;
@@ -70,11 +65,6 @@ static uint64_t now_us(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
-}
-
-static void nap(uint64_t us) {
-    struct timespec pause = {0, (long)us * 1000};
-    nanosleep(&pause, 0);
 }
 
 static void damage(int x, int y, int w, int h) {
@@ -194,10 +184,12 @@ static void show(void) {
         for (int i = 0; i < CURSOR_H; ++i)
             for (int j = 0; j < CELL_W; ++j)
                 surface[(cursor_y - shift + i) * width + cursor_x + j] = 0xff000000 | palette[fg];
-    if (!presented) (void)sos2_present(surface, (uint32_t)width * HEIGHT * 4);
-    else if (y0 < y1)
-        (void)sos2_present_damage(surface, (unsigned)dirty_x0, (unsigned)y0,
-                                  (unsigned)(dirty_x1 - dirty_x0), (unsigned)(y1 - y0));
+    if (!presented) (void)sos2_surface_present(surface, 0, 0, 0);
+    else if (y0 < y1) {
+        struct user_surface_rect changed = {(uint32_t)dirty_x0, (uint32_t)y0,
+                                            (uint32_t)(dirty_x1 - dirty_x0), (uint32_t)(y1 - y0)};
+        (void)sos2_surface_present(surface, 0, &changed, 1);
+    }
     presented = true;
     redraw = false;
     dirty_x0 = width;
@@ -209,27 +201,28 @@ static void key(int code) {
     if (key_count == KEYS) return;
     unsigned at = (key_head + key_count++) % KEYS;
     keys[at].code = code;
-    if (code == KEY_TAP) {
+    if (code == TERM_KEY_TAP) {
         keys[at].col = press_x / CELL_W;
         keys[at].row = press_y / CELL_H;
     }
 }
 
-/* A key's character on the US layout, or its KEY_ code, or 0. */
-static int key_code(const struct user_input_event *event) {
+/* A key's character on the US layout, or its TERM_KEY_ code, or 0. */
+static int key_code(const struct user_event *event) {
     unsigned code = event->code;
-    bool shift = event->modifiers & INPUT_SHIFT;
-    if (event->modifiers & (INPUT_ALT | INPUT_META)) return 0;
+    bool shift = event->modifiers & USER_KEY_SHIFT;
+    if (event->modifiers & (USER_KEY_ALT | USER_KEY_META)) return 0;
     int c = 0;
     if (code >= 16 && code <= 25) c = "qwertyuiop"[code - 16];
     else if (code >= 30 && code <= 38) c = "asdfghjkl"[code - 30];
     else if (code >= 44 && code <= 50) c = "zxcvbnm"[code - 44];
     if (c) {
-        if (event->modifiers & INPUT_CTRL) return c - 'a' + 1;
-        return shift != !!(event->modifiers & INPUT_CAPS_LOCK) ? c - 'a' + 'A' : c;
+        if (event->modifiers & USER_KEY_CTRL) return c - 'a' + 1;
+        return shift != !!(event->modifiers & USER_KEY_CAPS_LOCK) ? c - 'a' + 'A' : c;
     }
-    if (event->modifiers & INPUT_CTRL) return 0;
+    if (event->modifiers & USER_KEY_CTRL) return 0;
     if (code >= 2 && code <= 11) return (shift ? "!@#$%^&*()" : "1234567890")[code - 2];
+
     static const struct {
         unsigned code;
         int plain, shifted;
@@ -250,26 +243,27 @@ static int key_code(const struct user_input_event *event) {
         {96, '\n', '\n'},
         {14, '\b', '\b'},
         {15, '\t', '\t'},
-        {1, KEY_ESC, KEY_ESC},
-        {103, KEY_UP, KEY_UP},
-        {108, KEY_DOWN, KEY_DOWN},
-        {105, KEY_LEFT, KEY_LEFT},
-        {106, KEY_RIGHT, KEY_RIGHT},
-        {102, KEY_HOME, KEY_HOME},
-        {107, KEY_END, KEY_END},
-        {104, KEY_PGUP, KEY_PGUP},
-        {109, KEY_PGDN, KEY_PGDN},
-        {111, KEY_DELETE, KEY_DELETE},
+        {1, TERM_KEY_ESC, TERM_KEY_ESC},
+        {103, TERM_KEY_UP, TERM_KEY_UP},
+        {108, TERM_KEY_DOWN, TERM_KEY_DOWN},
+        {105, TERM_KEY_LEFT, TERM_KEY_LEFT},
+        {106, TERM_KEY_RIGHT, TERM_KEY_RIGHT},
+        {102, TERM_KEY_HOME, TERM_KEY_HOME},
+        {107, TERM_KEY_END, TERM_KEY_END},
+        {104, TERM_KEY_PGUP, TERM_KEY_PGUP},
+        {109, TERM_KEY_PGDN, TERM_KEY_PGDN},
+        {111, TERM_KEY_DELETE, TERM_KEY_DELETE},
     };
+
     for (unsigned i = 0; i < sizeof(others) / sizeof(*others); ++i)
         if (code == others[i].code) return shift ? others[i].shifted : others[i].plain;
     return 0;
 }
 
-static void pointer(const struct user_input_event *event) {
+static void pointer(const struct user_event *event) {
     mouse_x = event->x;
     mouse_y = event->y + view_row * CELL_H;
-    if (event->flags & INPUT_CANCEL) {
+    if (event->flags & USER_EVENT_CANCEL) {
         buttons = 0;
         finger = false;
         return;
@@ -287,7 +281,7 @@ static void pointer(const struct user_input_event *event) {
     if (gestures && moved)
         /* The text follows the finger: a row up is a row further down the text. */
         for (; abs(event->y - drag_y) >= CELL_H; drag_y += event->y < drag_y ? -CELL_H : CELL_H)
-            key(event->y < drag_y ? KEY_SCROLL_DOWN : KEY_SCROLL_UP);
+            key(event->y < drag_y ? TERM_KEY_SCROLL_DOWN : TERM_KEY_SCROLL_UP);
     if (event->code == 2) {
         buttons = 0;
         finger = false;
@@ -295,47 +289,59 @@ static void pointer(const struct user_input_event *event) {
             /* The keyboard comes back after the tap, which is for the rows
              * as they were laid out under the finger. */
             keyboard_refused = false;
-            if (gestures) key(KEY_TAP);
+            if (gestures) key(TERM_KEY_TAP);
         }
     }
 }
 
-static void handle(const struct user_input_event *event) {
-    if (event->type == INPUT_POINTER) pointer(event);
-    else if (event->type == INPUT_KEY && (event->flags & INPUT_DOWN)) {
+static void handle(const struct user_event *event) {
+    if (event->type == USER_EVENT_POINTER) pointer(event);
+    else if (event->type == USER_EVENT_KEY && (event->flags & USER_EVENT_DOWN)) {
         int code = key_code(event);
-        if (code == KEY_CTRL_C && running) term_stop = 1;
+        if (code == TERM_KEY_CTRL_C && running) term_stop = 1;
         else if (code) key(code);
-    } else if (event->type == INPUT_WHEEL) {
-        if (gestures && event->delta_y) key(event->delta_y < 0 ? KEY_SCROLL_DOWN : KEY_SCROLL_UP);
-    } else if (event->type == INPUT_VIEWPORT || event->type == INPUT_FOCUS ||
-               event->type == INPUT_RESET) {
-        /* Each carries the surface's height in view. */
-        if (event->type != INPUT_VIEWPORT) {
-            buttons = 0;
-            finger = false;
-        }
-        int height = event->y > HEIGHT ? HEIGHT : event->y;
+    } else if (event->type == USER_EVENT_WHEEL) {
+        if (gestures && event->delta_y)
+            key(event->delta_y < 0 ? TERM_KEY_SCROLL_DOWN : TERM_KEY_SCROLL_UP);
+    } else if (event->type == USER_EVENT_FOCUS || event->type == USER_EVENT_RESET) {
+        buttons = 0;
+        finger = false;
+    } else if (event->type == USER_EVENT_SURFACE) {
+        /* The rows in view: none while the surface is off the screen. */
+        int height = event->y > HEIGHT ? HEIGHT : event->y, before = shown;
+        shown = height;
         if (height <= 0) return;
         if (height != viewport) {
             viewport = height;
-            if (gestures) key(KEY_RESIZE);
+            if (gestures) key(TERM_KEY_RESIZE);
         }
-        /* The keyboard's coming and going shows in the height alone. */
+        /* The keyboard's coming and going shows in the height alone: one
+         * that goes while the surface stays in view was put away by hand,
+         * and stays away until a tap. */
         if (height < HEIGHT) keyboard_refused = false;
-        else if (event->type == INPUT_VIEWPORT && keyboard_on) keyboard_refused = true;
+        else if (keyboard_on && before > 0 && before < HEIGHT) keyboard_refused = true;
         keyboard_on = height < HEIGHT;
+    }
+}
+
+/* Read the waiting input, after waiting up to wait_us for some if none is
+ * there. */
+static void read_events(uint32_t wait_us) {
+    struct user_event events[16];
+    int count = sos2_event_read(events, 16, wait_us);
+    while (count > 0) {
+        for (int i = 0; i < count; ++i) handle(&events[i]);
+        count = count == 16 ? sos2_event_read(events, 16, 0) : 0;
     }
 }
 
 /* Read the waiting input, drop the touch keyboard nobody has wanted for a
  * while and show what changed. */
 static void pump(void) {
-    struct user_input_event event;
-    while (sos2_next_event(&event) == 1) handle(&event);
+    read_events(0);
     pumped_at = now_us();
     if (keyboard_on && pumped_at - keys_wanted_at > KEYBOARD_US) {
-        (void)sos2_input_method(0);
+        (void)sos2_surface_keyboard(0);
         keyboard_on = false;
     }
     show();
@@ -345,7 +351,7 @@ static void want_keys(void) {
     if (keyboard_unwanted) return;
     keys_wanted_at = now_us();
     if (!keyboard_on && !keyboard_refused) {
-        (void)sos2_input_method(1);
+        (void)sos2_surface_keyboard(1);
         keyboard_on = true;
     }
 }
@@ -369,7 +375,7 @@ int term_keyboard(void) {
     term_poll();
     if (!key_count) return -1;
     int code = keys[key_head].code;
-    if (code == KEY_TAP) {
+    if (code == TERM_KEY_TAP) {
         tap_col = keys[key_head].col;
         tap_row = keys[key_head].row;
     }
@@ -378,13 +384,14 @@ int term_keyboard(void) {
     return code;
 }
 
+/* Shows what was printed, then sleeps until input arrives. */
 int term_getchar(void) {
     for (;;) {
         want_keys();
         pump();
         if (key_count) return term_keyboard();
-        if (term_stop) return KEY_CTRL_C;
-        nap(10000);
+        if (term_stop) return TERM_KEY_CTRL_C;
+        read_events(USER_THREAD_WAIT_FOREVER);
     }
 }
 
@@ -405,7 +412,7 @@ void term_tap(int *at_col, int *at_row) {
     *at_row = tap_row;
 }
 
-void term_console(int *width_cells, int *height_cells) {
+void term_size(int *width_cells, int *height_cells) {
     *width_cells = cols;
     *height_cells = ROWS;
 }
@@ -455,174 +462,6 @@ void term_display(int *width_pixels, int *height_pixels) {
 }
 
 void term_fill(int x, int y, int w, int h, uint32_t rgb) { fill(x, y, w, h, rgb & 0xffffff); }
-
-void term_sleep(int ms) {
-    if (ms <= 0) return;
-    uint64_t end = now_us() + (uint64_t)ms * 1000;
-    for (;;) {
-        pump();
-        uint64_t now = now_us();
-        if (now >= end || term_stop) return;
-        nap(end - now < 10000 ? end - now : 10000);
-    }
-}
-
-uint32_t term_ticks(void) { return (uint32_t)(now_us() / 1000); }
-
-int term_file_info(const char *path, int *size) {
-    struct stat info;
-    if (stat(path, &info) || (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode))) return -1;
-    if (size) *size = info.st_size > INT32_MAX ? INT32_MAX : (int)info.st_size;
-    return S_ISDIR(info.st_mode) ? FILE_TYPE_DIR : FILE_TYPE_FILE;
-}
-
-int term_file_read(const char *path, char *buf, int len) {
-    int fd = open(path, O_RDONLY), done = 0;
-    if (fd < 0) return -1;
-    while (done < len) {
-        ssize_t n = read(fd, buf + done, (size_t)(len - done));
-        if (n < 0) done = -1;
-        if (n <= 0) break;
-        done += (int)n;
-    }
-    close(fd);
-    return done;
-}
-
-int term_file_write(const char *path, const char *buf, int len) {
-    char target[FILE_PATH_MAX + 1];
-    if (len < 0) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (sos2_absolute_path(path, target)) return -1;
-    /* Stage on the destination volume. Even a short write or a failed
-     * littlefs close must leave the previously saved file intact. */
-    char temporary[sizeof("/data/.save-XXXXXX")];
-    if (!strncmp(target, "/data/", 6)) strcpy(temporary, "/data/.save-XXXXXX");
-    else if (!strncmp(target, "/tmp/", 5)) strcpy(temporary, "/tmp/.save-XXXXXX");
-    else {
-        errno = !strcmp(target, "/data") || !strcmp(target, "/tmp") ? EISDIR : EROFS;
-        return -1;
-    }
-    int fd = mkstemp(temporary), done = 0, error = 0;
-    if (fd < 0) return -1;
-    while (done < len) {
-        ssize_t n = write(fd, buf + done, (size_t)(len - done));
-        if (n <= 0) {
-            error = n < 0 ? errno : EIO;
-            break;
-        }
-        done += (int)n;
-    }
-    if (close(fd) && !error) error = errno;
-    if (!error) {
-        if (!rename(temporary, target)) return done;
-        error = errno;
-    }
-    unlink(temporary);
-    errno = error;
-    return -1;
-}
-
-int term_file_delete(const char *path) { return unlink(path) ? -1 : 0; }
-
-int term_file_cwd(char *buf, int len) { return getcwd(buf, (size_t)len) ? 0 : -1; }
-
-static int by_name(const void *a, const void *b) {
-    return strcmp(*(char *const *)a, *(char *const *)b);
-}
-
-int term_file_list(const char *path, void (*each)(const char *name)) {
-    DIR *directory = opendir(path);
-    if (!directory) return -1;
-    char **names = 0;
-    size_t count = 0, room = 0;
-    int result = 0;
-    for (struct dirent *entry; !result && (entry = readdir(directory));) {
-        if (entry->d_type != DT_REG) continue;
-        if (count == room) {
-            char **more = realloc(names, (room = room ? room * 2 : 32) * sizeof(*names));
-            if (!more) result = -1;
-            else names = more;
-        }
-        if (!result && !(names[count] = strdup(entry->d_name))) result = -1;
-        if (!result) ++count;
-    }
-    closedir(directory);
-    if (count) qsort(names, count, sizeof(*names), by_name);
-    for (size_t i = 0; i < count; ++i) {
-        if (!result) each(names[i]);
-        free(names[i]);
-    }
-    free(names);
-    return result;
-}
-
-/* A socket is a place for one connection, which connect makes: SOS2's calls
- * need no socket before it. */
-enum { SOCKETS = 2 };
-static struct {
-    bool used;
-    int handle;
-} sockets[SOCKETS];
-
-static bool socket_valid(int sd) { return sd >= 0 && sd < SOCKETS && sockets[sd].used; }
-
-int term_net_socket(void) {
-    for (int sd = 0; sd < SOCKETS; ++sd)
-        if (!sockets[sd].used) {
-            sockets[sd].used = true;
-            sockets[sd].handle = -1;
-            return sd;
-        }
-    return -1;
-}
-
-int term_net_connect(int sd, const char *host_port) {
-    if (!socket_valid(sd)) return -1;
-    if (sockets[sd].handle < 0) {
-        /* "host:port", the port 1 to 65535 in digits alone. */
-        char host[USER_NET_HOST_MAX + 1];
-        const char *colon = strrchr(host_port, ':');
-        size_t length = colon ? (size_t)(colon - host_port) : 0;
-        if (!length || length > USER_NET_HOST_MAX) return -1;
-        unsigned port = 0;
-        for (const char *digit = colon + 1; *digit; ++digit) {
-            if (*digit < '0' || *digit > '9' || (port = port * 10 + (unsigned)(*digit - '0')) > 65535)
-                return -1;
-        }
-        if (!port) return -1;
-        memcpy(host, host_port, length);
-        host[length] = 0;
-        if ((sockets[sd].handle = sos2_net_connect(host, port)) < 0) return -1;
-    }
-    struct user_net_status status;
-    if (sos2_net_status(sockets[sd].handle, &status) || status.state == NET_FAILED) return -1;
-    return status.state == NET_CONNECTED ? 0 : NET_PENDING;
-}
-
-int term_net_send(int sd, const void *buf, int len) {
-    if (!socket_valid(sd) || sockets[sd].handle < 0 || len < 0) return -1;
-    int n = sos2_net_send(sockets[sd].handle, buf,
-                          (size_t)len > USER_NET_IO_MAX ? USER_NET_IO_MAX : (size_t)len);
-    return n >= 0 ? n : errno == EAGAIN ? 0 : -1;
-}
-
-int term_net_recv(int sd, void *buf, int len) {
-    if (!socket_valid(sd) || sockets[sd].handle < 0 || len <= 0) return -1;
-    int n = sos2_net_recv(sockets[sd].handle, buf,
-                          (size_t)len > USER_NET_IO_MAX ? USER_NET_IO_MAX : (size_t)len);
-    /* No bytes read is the peer's close; none waiting is EAGAIN. */
-    return n > 0 ? n : n < 0 && errno == EAGAIN ? 0 : -1;
-}
-
-int term_net_close(int sd) {
-    if (!socket_valid(sd)) return -1;
-    if (sockets[sd].handle >= 0) (void)sos2_net_close(sockets[sd].handle);
-    sockets[sd].used = false;
-    return 0;
-}
 
 void term_start(void) {
     width = (int)sos2_surface_width();

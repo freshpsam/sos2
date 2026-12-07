@@ -2,8 +2,7 @@
 #define SOS2_PAGE_HOST_H
 #include "graphics.h"
 #include "vm.h"
-#include "user_input.h"
-#include "user_browser.h"
+#include "user_abi.h"
 void page_host_init(struct framebuffer *screen);
 /* sos2.open=URL among the boot arguments: a page opens URL once the network
  * has an address, as if typed in the address field and opened, and again
@@ -11,7 +10,7 @@ void page_host_init(struct framebuffer *screen);
  * refuse stops the boot. For unattended runs (docs/wpt.md). */
 void page_host_open_at_boot(const char *bootargs);
 bool page_host_input(const struct pointer_event *event);
-void page_host_keyboard(const struct user_input_event *event);
+void page_host_keyboard(const struct user_event *event);
 /* The phone's Home key: the desktop, from a page, an app or the Wi-Fi
  * screen; pages keep running. */
 void page_host_home(void);
@@ -21,29 +20,17 @@ void page_host_wheel(const struct pointer_event *point, int32_t dx, int32_t dy);
  * point of the desktop itself, not of a panel, with its wheel's steps (up is
  * positive); and its keys. */
 void page_host_remote_pointer(const struct pointer_event *point, int32_t wheel);
-void page_host_remote_key(const struct user_input_event *event);
+void page_host_remote_key(const struct user_event *event);
 void page_host_render(void);
 /* Page pixels still to compose, including the next band of a large frame. */
 bool page_host_frame_pending(void);
-int32_t page_host_present(unsigned slot, const struct vm_space *space, user_ptr address,
-                          uint32_t bytes);
-int32_t page_host_present_damage(unsigned slot, const struct vm_space *,
-                                 const struct user_present_damage *);
-int32_t page_host_present_frame(unsigned slot, const struct vm_space *,
-                                const struct user_present_frame *);
-/* USER_GPU_PRESENT: check the damage, then, once the GPU copied it, record the
- * frame (from the service worker). The check gives the page's process
- * lifetime, which the frame names: one that changed while the present
- * yielded is dropped. */
-int32_t page_host_gpu_frame_check(unsigned slot, const struct user_pixel_rect *, unsigned count,
-                                  uint32_t *lifetime);
-void page_host_gpu_frame(unsigned slot, uint32_t lifetime, const struct user_pixel_rect *,
-                         unsigned count);
-unsigned page_host_surface_state(unsigned slot);
+/* SYS_SURFACE_PRESENT. */
+int32_t page_host_surface_present(unsigned slot, const struct vm_space *,
+                                  const struct user_surface_frame *);
 /* About how long, in microseconds, a frame the shown page presents takes to
  * reach the screen (user_audio_status.display_us); 0 before one has. */
 uint32_t page_host_display_latency_us(void);
-/* SYS_SURFACE_WIDTH: every page's, the screen's width (include/display.h). */
+/* Every surface's width, the screen's (include/display.h). */
 unsigned page_host_surface_width(void);
 /* The desktop's measures, its Wi-Fi screen's too: 16-pixel margins at the
  * sides; buttons and text fields 36 pixels tall, a button 104 wide (a
@@ -90,8 +77,15 @@ int page_host_card_at(unsigned x, unsigned y, unsigned top);
 void page_host_card(struct framebuffer *, unsigned x, unsigned y, unsigned width, const char *title,
                     const char *detail, bool dim);
 void page_host_screen_active(bool active);
-bool page_host_next(unsigned slot, struct user_input_event *event);
-int32_t page_host_input_method(unsigned slot, unsigned enabled);
+/* SYS_EVENT_READ: up to count of the slot's events to address, and how many;
+ * 0 when none waits. First of them what its surface has become, if its last
+ * surface event no longer holds, and a USER_EVENT_COMMAND for a command that
+ * waits. page_host_event_pending says whether a read would give any. */
+int32_t page_host_event_read(unsigned slot, const struct vm_space *, user_ptr address,
+                             uint32_t count);
+bool page_host_event_pending(unsigned slot);
+/* SYS_SURFACE_KEYBOARD. */
+int32_t page_host_surface_keyboard(unsigned slot, unsigned enabled);
 /* SYS_HAPTIC_TAP: a buzz for each press the slot was sent (four at most wait),
  * until 250 ms after the latest; USER_EAGAIN without one, or with the screen
  * off. */

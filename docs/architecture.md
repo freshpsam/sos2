@@ -20,8 +20,8 @@ editor, `/bin/sos2-filer`.
   threads by itself: it takes its next thread from the scheduler, runs it,
   and handles what that thread asks that concerns only the thread and its
   process (`process_slice_end` in `kernel/protection/process.c`): the first
-  touch of a page, new mappings, locks and waits, sleeps, clocks and thread
-  information. The thread then runs on, on the same CPU, to the end of its
+  touch of a page, new mappings, locks and waits, sleeps and clocks. The
+  thread then runs on, on the same CPU, to the end of its
   5 ms: its timer keeps running through such a call, and its floating-point
   registers stay in the CPU until the thread leaves it. Calls for a device, the network, a file or the desktop wait for
   CPU 0, which takes them between its loop's steps. With no other CPU, CPU 0
@@ -78,11 +78,6 @@ editor, `/bin/sos2-filer`.
   the pool or its quota is spent stops, as one that faults does. A page's
   quota and its memory figures count committed pages.
   `madvise(MADV_DONTNEED)` gives a page's RAM back.
-- On ARM32 the first touch of an untouched megabyte of a heap mapping
-  commits it whole, as a section, when a run of free pages is there and
-  64 MiB of RAM and of quota remain (`arch/arm32/mmu.c`); such a megabyte
-  keeps its RAM until it is unmapped. Mappings of 1 MiB or more start on a
-  megabyte if one is free.
 - mimalloc and JavaScriptCore's heap ask for aligned memory (`MAP_ALIGNED`).
   An unmapping of 1 MiB or more frees 32 pages per loop turn, so it does not
   hold up CPU 0 (`kernel/protection/process.c`).
@@ -244,10 +239,9 @@ Each opens with what it changes.
 
 ### Rendering
 
-- WebKit draws with Skia on the CPU into a retained backing store per page,
-  or with Skia's GL backend on a GPU: QEMU's virgl, or the Nexus 5's Adreno
-  ([GPU](gpu.md)). Scrolling moves pixels and repaints only what is exposed.
-  Pages send the kernel only changed pixels.
+- WebKit draws with Skia on the CPU into a retained backing store per page;
+  a GPU draws only WebGL ([GPU](gpu.md)). Scrolling moves pixels and
+  repaints only what is exposed. Pages send the kernel only changed pixels.
 - A CPU compositor (`programs/browser/web_compositor.h`) draws animated
   layers and videos, redrawing only what changed, with up to 24 MiB of layer
   pixels. Layers it cannot draw (masks, blend modes, beyond the budget) are
@@ -265,7 +259,7 @@ Each opens with what it changes.
   screen: 480 pixels tall and as wide as the screen's shape makes it
   (`kernel/display.c`), 853 at 16:9 and 804 on the tablet. A PC monitor
   squarer than 4:3 or wider than 2.4:1 shows bars. A 48-pixel header sits
-  above the page surface, the screen's width by 432 (`SYS_SURFACE_WIDTH`).
+  above the page surface, the screen's width by 432 (`user_start.surface_width`).
   The surface is the program's own: a web page's side bar takes its left 48
   columns, an app uses all of it. The touch keyboard leaves either 218 rows.
 - The phones' and the tablet's panels scan out portrait, so they are held
@@ -369,9 +363,6 @@ status line on the desktop's top bar names the connected viewer.
   This overrides the password for that boot (`sos2.remote=PASSWORD`) and
   forwards ports 5900 and 2121 by default. The next normal boot uses the
   device's own password.
-  With virgl, a viewer needs CPU frames. Pages opened while a viewer is
-  connected present them. A page already open gives up its GPU until it is
-  opened again.
 
 ### File transfer
 
@@ -421,7 +412,7 @@ name: `ftp://ADDRESS/` in a client such as FileZilla, or
 
 ## Audio
 
-- A page or app may open one output stream (`sos2_audio`, `SYS_AUDIO`) of
+- A page or app may open one output stream (`sos2_audio_write`, `SYS_AUDIO_WRITE`) of
   16-bit stereo at 48 kHz. Writes never block: the kernel queues up to 0.5 s
   per stream. The mixer (`kernel/audio/audio.c`) sums the streams and
   saturates the total. Without a working audio device, streams play silently
@@ -453,7 +444,7 @@ installed system keeps them in an app store ([details](redmi2.md#apps)). The
 dock shows up to ten, one instance each. An app runs like a page, with its
 own profile, and starts only on the ABI it was built for (`USER_ABI_VERSION`).
 Sources live in `apps/<id>/`: `app.json` (the name and any SDK `libraries`,
-such as `console`, `sdk/console`'s terminal), `icon.txt` (pixel art) and C
+such as `terminal`, `sdk/terminal`'s), `icon.txt` (pixel art) and C
 files, built by `tools/build_native_apps.py`.
 The **Calculator** gives multiplication and division precedence, shows
 `Error` on division by zero and takes keyboard input. [**Rabbit**](rabbit.md)

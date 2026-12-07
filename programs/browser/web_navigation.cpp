@@ -24,8 +24,8 @@
 #include <WebCore/SubstituteData.h>
 #include <wtf/RunLoop.h>
 #include <cstring>
-// Last: the native ABI header defines generic macros (FILE_READ, SYS_*).
-#include <sos2/services.h>
+// Last: the native ABI header defines generic macros (USER_FILE_READ, SYS_*).
+#include <sos2.h>
 
 namespace SOS2 {
 using namespace WebCore;
@@ -138,7 +138,7 @@ public:
 
     void transitionToCommittedForNewPage(InitializingIframe) final {
         auto size = frame.view() ? frame.view()->size()
-                                 : IntSize(int(viewWidth()), int(WEB_HEIGHT));
+                                 : IntSize(int(viewWidth()), int(USER_SURFACE_HEIGHT));
         frame.createView(size, std::nullopt, IntSize());
     }
 

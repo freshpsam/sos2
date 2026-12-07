@@ -37,7 +37,7 @@ uint32_t ramfs_size(unsigned node);
 int ramfs_read(unsigned node, uint32_t offset, void *out, uint32_t size);
 int ramfs_write(unsigned node, uint32_t offset, const void *data, uint32_t size);
 int ramfs_truncate(unsigned node, uint32_t size);
-/* The entry at *position, "." and ".." first, which it then advances: 1, or
+/* The entry at *position (0 at the start), which it then advances: 1, or
  * 0 after the last. One linked while a listing runs may be left out of it. */
 int ramfs_read_dir(unsigned node, uint64_t *position, struct ramfs_entry *);
 int ramfs_stat(const char *path, struct ramfs_entry *);

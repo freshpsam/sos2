@@ -3,7 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "user_input.h"
+#include "user_abi.h"
 
 /* USB as a host, shared by the controller drivers (a PC's xHCI, the phones'
  * ChipIdea EHCI, the tablet's MUSB) and the class drivers above them: the
@@ -78,7 +78,7 @@ unsigned usb_hid_attached(void);
 void usb_hid_key(uint8_t code, bool down);
 void usb_hid_motion(int32_t dx, int32_t dy, int32_t wheel, bool down);
 /* Key events with repeat, as kernel/input.c's. */
-bool usb_keyboard_poll(struct user_input_event *event);
+bool usb_keyboard_poll(struct user_event *event);
 
 /* The pointer, in the screen's pixels (usb_input_screen's). */
 struct usb_pointer {

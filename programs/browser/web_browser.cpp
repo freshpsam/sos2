@@ -10,7 +10,7 @@
 #include <WebCore/LocalFrame.h>
 #include <WebCore/LocalFrameInlines.h>
 #include <WebCore/Page.h>
-#include <sos2/services.h>
+#include <sos2/system.h>
 #include <wtf/text/CString.h>
 #include <wtf/Vector.h>
 #include <algorithm>
@@ -31,13 +31,13 @@ static bool backAvailable = false;
 static bool valid(const URL &url) {
     return url.isValid() && (url.protocolIsInHTTPFamily() || url.isAboutBlank()) &&
            url.user().isEmpty() && url.password().isEmpty() &&
-           url.string().utf8().length() <= BROWSER_URL_MAX;
+           url.string().utf8().length() <= USER_BROWSER_URL_MAX;
 }
 
 URL initialBrowserURL() {
     URL result("about:blank"_s);
     user_browser_command command{};
-    if (sos2_browser_command(&command) > 0 && command.action == BROWSER_NAVIGATE) {
+    if (sos2_browser_command(&command) > 0 && command.action == USER_BROWSER_NAVIGATE) {
         URL candidate(String::fromUTF8(command.url));
         if (valid(candidate)) result = WTF::move(candidate);
         else {
@@ -127,7 +127,7 @@ void handleBrowserCommands(WebCore::Page &page) {
     if (sos2_browser_command(&command) <= 0) return;
     forcePublish = true;
     auto frame = page.localMainFrame();
-    if (!frame || !frame->document() || command.action != BROWSER_NAVIGATE) return;
+    if (!frame || !frame->document() || command.action != USER_BROWSER_NAVIGATE) return;
     URL target(String::fromUTF8(command.url));
     if (!valid(target)) return;
     pendingBack = {};
@@ -141,8 +141,9 @@ void publishBrowserState(WebCore::Page &page) {
     URL url = displayedURL(*frame);
     backAvailable = canGoBack(url);
     auto encoded = url.string().utf8(), title = frame->document()->title().utf8();
-    if (encoded.length() <= BROWSER_URL_MAX) memcpy(state.url, encoded.data(), encoded.length());
-    size_t length = std::min<size_t>(title.length(), BROWSER_TITLE_MAX);
+    if (encoded.length() <= USER_BROWSER_URL_MAX)
+        memcpy(state.url, encoded.data(), encoded.length());
+    size_t length = std::min<size_t>(title.length(), USER_BROWSER_TITLE_MAX);
     memcpy(state.title, title.data(), length);
     if (forcePublish || memcmp(&previous, &state, sizeof(state))) {
         if (!sos2_browser_state(&state)) {

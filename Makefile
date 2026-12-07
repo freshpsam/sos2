@@ -34,7 +34,7 @@ RUN_ARGS ?=
 WPT_ARCH ?= x64
 
 # Device firmware. Without the Adreno firmware from make fetch, the phones
-# draw WebGL, and the Nexus 5 its pages, on the CPU.
+# draw WebGL on the CPU.
 REDMI2_WIFI_FIRMWARE ?= third_party/redmi2-firmware
 REDMI2_ADRENO_FIRMWARE ?= $(if $(wildcard build/redmi2-adreno/a300_pm4.fw),build/redmi2-adreno)
 NEXUS5_WIFI_FIRMWARE ?= third_party/nexus5-firmware

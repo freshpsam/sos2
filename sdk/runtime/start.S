@@ -1,32 +1,28 @@
-/* The program entry: sos2_start(mode, pid, options) (start.c), with the stack
- * the kernel provides. ARM32 also has the EABI's thread pointer helper, and
- * x86 a new thread's entry. */
+/* The program entry: sos2_main(start) (start.c), with the stack the kernel
+ * provides and the start block's address (include/user_abi.h) in the first
+ * argument register. ARM32 also has the EABI's thread pointer helper, and x86
+ * a new thread's entry. */
 #ifdef __x86_64__
-    /* rdi, rsi and rdx hold sos2_start's arguments and r10 the counter's
-     * frequency (include/user_abi.h); the stack is as a call leaves it. */
+    /* rdi holds sos2_main's argument; the stack is as a call leaves it. */
     .text
     .global _start
     .type _start, @function
 _start:
-    movq    %r10, sos2_counter_frequency(%rip)
     xorl    %ebp, %ebp
-    jmp     sos2_start
+    jmp     sos2_main
     .size _start, .-_start
 #elif defined(__i386__)
-    /* ebx, ecx and edx hold sos2_start's arguments and esi the counter's
-     * frequency (include/user_abi.h); the stack is as a call leaves it (4
-     * below a 16-byte boundary), so that it is 16-byte aligned again as
-     * sos2_start's three arguments are pushed. */
+    /* ebx, the kernel's argument register, holds sos2_main's argument; the
+     * stack is as a call leaves it (4 below a 16-byte boundary), so that it
+     * is 16-byte aligned again as the argument is pushed. */
     .text
     .global _start
     .type _start, @function
 _start:
-    movl    %esi, sos2_counter_frequency
     xorl    %ebp, %ebp
-    pushl   %edx
-    pushl   %ecx
+    subl    $8, %esp
     pushl   %ebx
-    call    sos2_start
+    call    sos2_main
     ud2
     .size _start, .-_start
     /* A new thread (threads.c): its struct sos2_thread in ebx, the kernel's
@@ -46,7 +42,7 @@ sos2_thread_start:
     .global _start
     .type _start, %function
 _start:
-    b       sos2_start
+    b       sos2_main
     .size _start, .-_start
 #else
     .syntax unified
@@ -56,7 +52,7 @@ _start:
     .global _start
     .type _start, %function
 _start:
-    b       sos2_start
+    b       sos2_main
     .size _start, .-_start
     .global __aeabi_read_tp
     .type __aeabi_read_tp, %function

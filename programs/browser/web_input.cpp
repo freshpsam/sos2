@@ -32,7 +32,7 @@
 #include <WebCore/UndoStep.h>
 #include <wtf/text/MakeString.h>
 #include <cstdio>
-#include <sos2/services.h>
+#include <sos2.h>
 
 namespace SOS2 {
 using namespace WebCore;
@@ -59,17 +59,17 @@ static Element *focusedElement(Page &page) {
 
 static OptionSet<PlatformEvent::Modifier> modifiers(unsigned bits) {
     OptionSet<PlatformEvent::Modifier> result;
-    if (bits & INPUT_SHIFT) result.add(PlatformEvent::Modifier::ShiftKey);
-    if (bits & INPUT_CTRL) result.add(PlatformEvent::Modifier::ControlKey);
-    if (bits & INPUT_ALT) result.add(PlatformEvent::Modifier::AltKey);
-    if (bits & INPUT_META) result.add(PlatformEvent::Modifier::MetaKey);
-    if (bits & INPUT_CAPS_LOCK) result.add(PlatformEvent::Modifier::CapsLockKey);
+    if (bits & USER_KEY_SHIFT) result.add(PlatformEvent::Modifier::ShiftKey);
+    if (bits & USER_KEY_CTRL) result.add(PlatformEvent::Modifier::ControlKey);
+    if (bits & USER_KEY_ALT) result.add(PlatformEvent::Modifier::AltKey);
+    if (bits & USER_KEY_META) result.add(PlatformEvent::Modifier::MetaKey);
+    if (bits & USER_KEY_CAPS_LOCK) result.add(PlatformEvent::Modifier::CapsLockKey);
     return result;
 }
 
 // US physical layout. Named keys retain their DOM key/code and native location;
 // text is produced only for printable keys and handled by WebKit's editor.
-static PlatformKeyboardEvent keyboardEvent(const user_input_event &event) {
+static PlatformKeyboardEvent keyboardEvent(const user_event &event) {
     struct Named {
         unsigned scan;
         const char *key, *code, *identifier;
@@ -121,7 +121,7 @@ static PlatformKeyboardEvent keyboardEvent(const user_input_event &event) {
     String key = "Unidentified"_s, code = "Unidentified"_s, identifier;
     unsigned vk = 0;
     char text = 0, plain = 0;
-    bool shift = event.modifiers & INPUT_SHIFT, caps = event.modifiers & INPUT_CAPS_LOCK;
+    bool shift = event.modifiers & USER_KEY_SHIFT, caps = event.modifiers & USER_KEY_CAPS_LOCK;
     unsigned scan = event.code;
     if (scan >= 16 && scan <= 25) plain = "qwertyuiop"[scan - 16];
     else if (scan >= 30 && scan <= 38) plain = "asdfghjkl"[scan - 30];
@@ -177,7 +177,7 @@ static PlatformKeyboardEvent keyboardEvent(const user_input_event &event) {
     }
     char characters[] = {text, 0};
     String value = text ? String::fromUTF8(characters) : emptyString();
-    bool pressed = event.flags & INPUT_DOWN;
+    bool pressed = event.flags & USER_EVENT_DOWN;
     return {pressed ? PlatformEvent::Type::KeyDown : PlatformEvent::Type::KeyUp,
             pressed ? value : emptyString(),
             pressed ? value : emptyString(),
@@ -185,7 +185,7 @@ static PlatformKeyboardEvent keyboardEvent(const user_input_event &event) {
             code,
             identifier,
             static_cast<int>(vk),
-            !!(event.flags & INPUT_REPEAT),
+            !!(event.flags & USER_EVENT_REPEAT),
             scan == 96,
             false,
             modifiers(event.modifiers),
@@ -410,7 +410,9 @@ public:
 
     bool spellingUIIsShowing() final { return false; }
 
-    void setInputMethodState(Element *element) final { sos2_input_method(needsKeyboard(element)); }
+    void setInputMethodState(Element *element) final {
+        sos2_surface_keyboard(needsKeyboard(element));
+    }
 
     bool performTwoStepDrop(DocumentFragment &, const SimpleRange &, bool) final { return false; }
 };
@@ -504,11 +506,11 @@ void Input::cancelPointer() {
     lastClick = 0;
 }
 
-Input::Input(Page &page) : page(page), viewportHeight(WEB_HEIGHT) { }
+Input::Input(Page &page) : page(page), viewportHeight(USER_SURFACE_HEIGHT) { }
 
 void Input::resizeViewport(int width, int height) {
     RefPtr frame = page.localMainFrame();
-    if (width != frame->view()->width() || height < 1 || height > int(WEB_HEIGHT) ||
+    if (width != frame->view()->width() || height < 1 || height > int(USER_SURFACE_HEIGHT) ||
         height == viewportHeight)
         return;
     viewportHeight = height;
@@ -518,33 +520,33 @@ void Input::resizeViewport(int width, int height) {
         element->scrollIntoViewIfNeeded(false);
 }
 
-void Input::handle(const user_input_event &event) {
-    if (event.type == INPUT_VIEWPORT) {
+void Input::handle(const user_event &event) {
+    // The rows in view, while the surface is on screen (web_main.cpp).
+    if (event.type == USER_EVENT_SURFACE) {
         resizeViewport(event.x, event.y);
         return;
     }
     auto mods = modifiers(event.modifiers);
     PlatformKeyboardEvent::setCurrentModifierState(mods);
-    if (event.type == INPUT_FOCUS || event.type == INPUT_RESET) {
+    if (event.type == USER_EVENT_FOCUS || event.type == USER_EVENT_RESET) {
         // Blur first, then cancel the gesture outside the page: never release a
         // held Space or pointer over a newly focused button after input loss.
         page.focusController().setFocused(false);
         page.focusController().setActive(false);
         cancelPointer();
-        focused = event.flags & INPUT_FOCUSED;
+        focused = event.flags & USER_EVENT_FOCUSED;
         if (focused) {
             page.focusController().setActive(true);
             page.focusController().setFocused(true);
         }
-        resizeViewport(event.x, event.y);
         return;
     }
-    if (event.type == INPUT_POINTER) {
-        if (event.flags & INPUT_CANCEL) {
+    if (event.type == USER_EVENT_POINTER) {
+        if (event.flags & USER_EVENT_CANCEL) {
             cancelPointer();
             return;
         }
-        bool pressed = event.flags & INPUT_DOWN;
+        bool pressed = event.flags & USER_EVENT_DOWN;
         IntPoint point(event.x, event.y);
         if (pressed && event.code == 1) {
             // A press ends any gesture still open, then starts its own.
@@ -616,7 +618,7 @@ void Input::handle(const user_input_event &event) {
             PointerEvent release(DoublePoint(point), PlatformEvent::Type::MouseReleased, false,
                                  clicks, mods);
             handler.handleMouseReleaseEvent(release);
-            sos2_input_method(needsKeyboard(focusedElement(page)));
+            sos2_surface_keyboard(needsKeyboard(focusedElement(page)));
             return;
         }
         // Only an explicit press can begin a gesture after a focus/reset or
@@ -639,26 +641,26 @@ void Input::handle(const user_input_event &event) {
         if (type == PlatformEvent::Type::MousePressed) {
             handler.handleMousePressEvent(mouse);
             // Tapping an already-focused field also reopens a dismissed keyboard.
-            sos2_input_method(needsKeyboard(focusedElement(page)));
+            sos2_surface_keyboard(needsKeyboard(focusedElement(page)));
         } else if (type == PlatformEvent::Type::MouseReleased)
             handler.handleMouseReleaseEvent(mouse);
         else handler.mouseMoved(mouse);
         down = pressed;
         if (!pressed) tracking = nativeDrag = touchHeld = touchCancelled = false;
-    } else if (event.type == INPUT_KEY && focused) {
+    } else if (event.type == USER_EVENT_KEY && focused) {
         auto key = keyboardEvent(event);
         if (RefPtr frame = page.focusController().focusedOrMainFrame())
             frame->eventHandler().keyEvent(key);
-    } else if (event.type == INPUT_WHEEL) {
+    } else if (event.type == USER_EVENT_WHEEL) {
         // Virtio vertical ticks are positive upward; WebKit platform deltas use
         // that sign, then expose the opposite sign in DOM WheelEvent.deltaY.
         float dx = -event.delta_x * 48.0f, dy = event.delta_y * 48.0f;
-        if (event.modifiers & INPUT_SHIFT) std::swap(dx, dy);
+        if (event.modifiers & USER_KEY_SHIFT) std::swap(dx, dy);
         PlatformWheelEvent wheel({event.x, event.y}, {event.x, event.y}, dx, dy, -event.delta_x,
                                  event.delta_y,
                                  PlatformWheelEventGranularity::ScrollByPixelWheelEvent,
-                                 event.modifiers & INPUT_SHIFT, event.modifiers & INPUT_CTRL,
-                                 event.modifiers & INPUT_ALT, event.modifiers & INPUT_META);
+                                 event.modifiers & USER_KEY_SHIFT, event.modifiers & USER_KEY_CTRL,
+                                 event.modifiers & USER_KEY_ALT, event.modifiers & USER_KEY_META);
         page.localMainFrame()->eventHandler().handleWheelEvent(
             wheel, {WheelEventProcessingSteps::SynchronousScrolling,
                     WheelEventProcessingSteps::BlockingDOMEventDispatch});

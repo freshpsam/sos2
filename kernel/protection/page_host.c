@@ -19,13 +19,17 @@ struct page {
     struct page *next;
     unsigned slot, head, count, viewport;
     bool ready, keyboard_wanted;
+    /* What the process's last surface event told it (USER_EVENT_SURFACE):
+     * the rows in view; surface_told is false until its first. Read when the
+     * process reads its events (surface_changed), so no change of the
+     * desktop's has to tell. */
+    bool surface_told;
+    unsigned surface_rows;
+    bool command_told; /* The command that waits had its USER_EVENT_COMMAND */
     /* SYS_HAPTIC_TAP: presses sent here that may each still get a buzz, until
      * tap_until, 250 ms after the latest. */
     unsigned taps;
     uint64_t tap_until;
-    /* GPU frames (USER_GPU_PRESENT): the compositor draws the page from its
-     * GPU snapshot, and pixels below are stale until a whole CPU frame. */
-    bool gpu_frames;
     /* The app this slot runs (include/apps.h), or NULL for a web page. Apps
      * start from the dock and stay out of the open pages' cards. */
     const struct app *app;
@@ -34,13 +38,10 @@ struct page {
      * screen. */
     bool parked;
     uint64_t shown;
-    /* Counts the slot's process lifetimes and parks: a GPU present that
-     * yielded across either is not this page's frame. */
-    uint32_t lifetime;
-    struct user_input_event events[EVENT_COUNT];
+    struct user_event events[EVENT_COUNT];
     struct user_browser_state browser;
     struct user_browser_command command;
-    uint32_t pixels[]; /* screen_width by WEB_HEIGHT */
+    uint32_t pixels[]; /* screen_width by USER_SURFACE_HEIGHT */
 };
 
 /* The screen's width, which pages' surfaces share: its shape at
@@ -48,8 +49,8 @@ struct page {
 static unsigned screen_width __attribute__((section(".cpu_private")));
 
 static unsigned page_pages(void) {
-    return (unsigned)((sizeof(struct page) + (size_t)screen_width * WEB_HEIGHT * 4 + PAGE_SIZE -
-                       1) /
+    return (unsigned)((sizeof(struct page) + (size_t)screen_width * USER_SURFACE_HEIGHT * 4 +
+                       PAGE_SIZE - 1) /
                       PAGE_SIZE);
 }
 
@@ -75,7 +76,7 @@ static unsigned page_offset;
  * pages as cards in as many columns as the width takes, and along the
  * bottom the dock: the system programs' buttons over the apps'. */
 enum {
-    ADDRESS_Y = WEB_TOP + DESKTOP_GAP,
+    ADDRESS_Y = SURFACE_TOP + DESKTOP_GAP,
     LIST_TOP = ADDRESS_Y + CONTROL_HEIGHT + DESKTOP_SPACE,
     CARD_HEIGHT = PAGE_CARD_HEIGHT,
     CARD_PITCH = PAGE_CARD_PITCH,
@@ -100,7 +101,7 @@ static void page_list_render(struct framebuffer *, unsigned, unsigned);
 static struct framebuffer *display;
 static bool dirty, pressed;
 
-/* The cards (page_host.h): the screen is at least WEB_WIDTH_MIN wide, two
+/* The cards (page_host.h): the screen is at least USER_SURFACE_WIDTH_MIN wide, two
  * columns. */
 unsigned page_host_card_columns(void) { return PAGE_CARD_COLUMNS(screen_width); }
 
@@ -137,8 +138,6 @@ static void scroll_pages(int offset) {
 }
 
 static bool address_damage, frame_presented;
-/* Page view that the composition last showed in full; drivers may cache it. */
-static uint32_t composed_view = UINT32_MAX;
 static bool screen_active;
 
 static struct {
@@ -159,68 +158,36 @@ static struct {
 
 enum { WEB_BAND_PIXELS = 16384 };
 
-/* Scroll and change hints (display_page_scroll, display_page_changed) for the
- * page the composition shows. A driver that keeps the page's view on its GPU
- * (virgl) takes the pixels a hint names from the screen, so a hint reaches it
- * with those pixels: at the end of the pass that scales them. Given at the
- * present, a GPU job between it and the next render would move the GPU's
- * copy while the strips it took still held the frame before, a flash of the
- * old frame as pages scrolled. A scroll after other hints changes the page's
- * whole view, as the driver would have taken it. pass_hints go with the
- * pass. */
-enum { HINT_RECTS = 2 * USER_FRAME_RECTS };
-struct page_hints {
-    bool queued; /* slot's hints wait */
-    bool scrolled, whole;
-    unsigned slot, count;
-    struct user_pixel_scroll scroll;
-    struct user_pixel_rect rects[HINT_RECTS];
+/* What the page the composition shows has presented since the composition
+ * last took its pixels; pass_presents is what the pass now drawing took.
+ * scrolled without mixed is one scroll with nothing presented before it,
+ * which a remote viewer can repeat on its own copy. */
+struct presents {
+    bool any, scrolled, mixed;
+    unsigned slot;
+    struct user_surface_scroll scroll;
 };
 /* Cached, as CPU 0 alone reads them, every turn; zero is empty. */
-static struct page_hints hints __attribute__((section(".cpu_private"))),
-    pass_hints __attribute__((section(".cpu_private")));
+static struct presents presents __attribute__((section(".cpu_private"))),
+    pass_presents __attribute__((section(".cpu_private")));
 
-/* Empty: rects past count are never read. */
-static void hints_clear(struct page_hints *h) {
-    h->queued = h->scrolled = h->whole = false;
-    h->count = 0;
+/* Empties it: true when there was anything. */
+static bool presents_take(struct presents *p) {
+    bool any = p->any;
+    p->any = p->scrolled = p->mixed = false;
+    return any;
 }
 
-/* True when there were hints to deliver. */
-static bool hints_deliver(struct page_hints *h) {
-    if (!h->queued) return false;
-    if (h->whole) display_page_changed(h->slot, 0, 0, screen_width, WEB_HEIGHT);
-    else {
-        if (h->scrolled) display_page_scroll(h->slot, &h->scroll);
-        for (unsigned i = 0; i < h->count; ++i)
-            display_page_changed(h->slot, h->rects[i].x, h->rects[i].y, h->rects[i].width,
-                                 h->rects[i].height);
-    }
-    hints_clear(h);
-    return true;
-}
-
-/* The queued hints now, after the older ones of the pass still drawing
- * the same page, which the driver must take first. */
-static void hints_flush(void) {
-    if (hints.queued && pass_hints.queued && pass_hints.slot == hints.slot)
-        hints_deliver(&pass_hints);
-    hints_deliver(&hints);
-}
-
-static void hint(unsigned slot, const struct user_pixel_scroll *s, const struct user_pixel_rect *r) {
-    if (!hints.queued || hints.slot != slot) {
-        hints_flush();
-        hints.queued = true;
-        hints.slot = slot;
-    }
-    if (hints.whole) return;
-    if (s && (hints.scrolled || hints.count)) hints.whole = true;
+/* The shown page presented: a scroll, or changed pixels. */
+static void presented(unsigned slot, const struct user_surface_scroll *s) {
+    if (presents.slot != slot) presents_take(&presents);
+    if (s && presents.any) presents.mixed = true;
     else if (s) {
-        hints.scroll = *s;
-        hints.scrolled = true;
-    } else if (hints.count == HINT_RECTS) hints.whole = true;
-    else hints.rects[hints.count++] = *r;
+        presents.scroll = *s;
+        presents.scrolled = true;
+    }
+    presents.any = true;
+    presents.slot = slot;
 }
 
 /* How long a frame the shown page presents takes to reach the screen, which
@@ -250,11 +217,10 @@ static void probe_handoff(uint64_t presented) {
 
 uint32_t page_host_display_latency_us(void) { return latency_us; }
 
-/* A page's view the drivers must forget: its queued hints go with it. */
+/* A page's pixels go: so does what it presented. */
 static void view_closed(unsigned slot) {
-    if (hints.queued && hints.slot == slot) hints_clear(&hints);
-    if (pass_hints.queued && pass_hints.slot == slot) hints_clear(&pass_hints);
-    display_page_closed(slot);
+    if (presents.slot == slot) presents_take(&presents);
+    if (pass_presents.slot == slot) presents_take(&pass_presents);
 }
 
 static struct widget_damage {
@@ -277,15 +243,15 @@ static struct screen_keyboard keyboard;
 /* CPU-only retained composition, screen_width by SCREEN_HEIGHT. Device queues
  * take their own snapshots; no DMA engine sees this cached surface or the
  * CPU-private section directly. */
-static uint32_t composition_pixels[WEB_WIDTH_MAX * SCREEN_HEIGHT]
+static uint32_t composition_pixels[USER_SURFACE_WIDTH_MAX * SCREEN_HEIGHT]
     __attribute__((aligned(4096), section(".cpu_private")));
 static struct framebuffer composition;
 static bool panel, address_edit, address_all;
-static char address[BROWSER_URL_MAX + 1];
+static char address[USER_BROWSER_URL_MAX + 1];
 /* sos2.open's URL, which the render opens after the first address and
  * again whenever its page closes (its process ended: a crash); an open or a
  * start that fails (no memory yet) is tried again a second later. */
-static char boot_url[BROWSER_URL_MAX + 1];
+static char boot_url[USER_BROWSER_URL_MAX + 1];
 static bool boot_url_due __attribute__((section(".cpu_private"))), boot_url_opened;
 static unsigned boot_slot = UINT32_MAX;
 static uint64_t boot_url_retry_at __attribute__((section(".cpu_private")));
@@ -299,9 +265,9 @@ static void soft_cancel(void);
 static void update_keyboard(void);
 static void browser_panel(bool open);
 static void browser_action(unsigned action);
-static bool navigate_address(const char *text, char out[BROWSER_URL_MAX + 1]);
+static bool navigate_address(const char *text, char out[USER_BROWSER_URL_MAX + 1]);
 static int32_t open_url(const char *url);
-static void address_key(const struct user_input_event *, char text);
+static void address_key(const struct user_event *, char text);
 static void status_tick(void);
 static void status_render(struct framebuffer *, unsigned, unsigned);
 static uint64_t status_minute = UINT64_MAX;
@@ -337,7 +303,7 @@ enum {
  * Everything below the top bar is the page's or the app's own: a web page's
  * side bar, with its Back and Refresh, is the browser program's. */
 enum {
-    HEADER_Y = (WEB_TOP - CONTROL_HEIGHT) / 2,
+    HEADER_Y = (SURFACE_TOP - CONTROL_HEIGHT) / 2,
     CLOSE_X = DESKTOP_MARGIN,
     HOME_X = CLOSE_X + BUTTON_PITCH,
     SOS2_X = CLOSE_X,
@@ -436,15 +402,13 @@ static void forget_keys(unsigned slot) {
         if (key_owners[i] == (int)slot) key_owners[i] = -1;
 }
 
-static struct user_input_event focus_event(unsigned slot, unsigned type) {
-    return (struct user_input_event){.type = type,
-                                     .flags = focused == (int)slot ? INPUT_FOCUSED : 0,
-                                     .modifiers = focused == (int)slot ? current_modifiers : 0,
-                                     .x = screen_width,
-                                     .y = page(slot)->viewport};
+static struct user_event focus_event(unsigned slot, unsigned type) {
+    return (struct user_event){.type = type,
+                               .flags = focused == (int)slot ? USER_EVENT_FOCUSED : 0,
+                               .modifiers = focused == (int)slot ? current_modifiers : 0};
 }
 
-static void enqueue(unsigned slot, struct user_input_event event) {
+static void enqueue(unsigned slot, struct user_event event) {
     struct page *p = page(slot);
     if (!p) return;
     if (p->count == EVENT_COUNT) {
@@ -458,13 +422,14 @@ static void enqueue(unsigned slot, struct user_input_event event) {
             screen_keyboard_cancel(&keyboard, 0, 0);
             dirty = true;
         }
-        p->events[0] = focus_event(slot, INPUT_RESET);
+        p->events[0] = focus_event(slot, USER_EVENT_RESET);
         return;
     }
     /* Pure motion can replace pure motion, never a button/key transition. */
-    if (p->count && event.type == INPUT_POINTER && !event.code && !(event.flags & INPUT_CANCEL)) {
+    if (p->count && event.type == USER_EVENT_POINTER && !event.code &&
+        !(event.flags & USER_EVENT_CANCEL)) {
         unsigned at = (p->head + p->count - 1) % EVENT_COUNT;
-        if (p->events[at].type == INPUT_POINTER && !p->events[at].code &&
+        if (p->events[at].type == USER_EVENT_POINTER && !p->events[at].code &&
             p->events[at].flags == event.flags && p->events[at].modifiers == event.modifiers) {
             p->events[at] = event;
             return;
@@ -484,20 +449,20 @@ static void set_focus(int next) {
     if (old >= 0) {
         page(old)->count = page(old)->head = 0;
         forget_keys(old);
-        enqueue(old, focus_event(old, INPUT_FOCUS));
+        enqueue(old, focus_event(old, USER_EVENT_FOCUS));
     }
     if (next >= 0) {
         page(next)->count = page(next)->head = 0;
         forget_keys(next);
-        enqueue(next, focus_event(next, INPUT_FOCUS));
+        enqueue(next, focus_event(next, USER_EVENT_FOCUS));
     }
     update_keyboard();
 }
 
-static void soft_emit(void *context, const struct user_input_event *key, char text) {
+static void soft_emit(void *context, const struct user_event *key, char text) {
     (void)context;
-    if (key->flags & INPUT_DOWN) {
-        if (!(key->flags & INPUT_REPEAT))
+    if (key->flags & USER_EVENT_DOWN) {
+        if (!(key->flags & USER_EVENT_REPEAT))
             soft_owner = desktop_wifi_editing() ? -3 : address_edit ? -2 : focused;
         if (soft_owner == -3) {
             if (desktop_wifi_visible()) desktop_wifi_key(key, text);
@@ -517,7 +482,7 @@ static void soft_emit(void *context, const struct user_input_event *key, char te
         if (owner < 0 || owner != focused) return;
     }
     if (focused < 0) return;
-    struct user_input_event event = *key;
+    struct user_event event = *key;
     event.modifiers |= current_modifiers;
     enqueue(focused, event);
 }
@@ -541,17 +506,13 @@ static void update_keyboard(void) {
         /* The desktop's own editors use the keyboard over the panel; never
          * resize the hidden selected page for them. */
         unsigned height = visible && !panel && selected == slot
-                              ? screen_keyboard_top(&keyboard) - WEB_TOP
-                              : WEB_HEIGHT;
-        if (p->viewport != height) {
-            p->viewport = height;
-            enqueue(slot, (struct user_input_event){
-                              .type = INPUT_VIEWPORT, .x = screen_width, .y = height});
-        }
+                              ? screen_keyboard_top(&keyboard) - SURFACE_TOP
+                              : USER_SURFACE_HEIGHT;
+        p->viewport = height;
     }
 }
 
-int32_t page_host_input_method(unsigned slot, unsigned enabled) {
+int32_t page_host_surface_keyboard(unsigned slot, unsigned enabled) {
     struct page *p = page(slot);
     if (enabled > 1) return USER_EINVAL;
     if (!display || !p) return USER_ENODEV;
@@ -595,9 +556,9 @@ static void cancel_pointer(unsigned slot) {
      * hovering the header) would fill the queue and reset click counting. */
     if (pointer_owner != (int)slot) return;
     pointer_owner = -1;
-    enqueue(slot, (struct user_input_event){.type = INPUT_POINTER,
-                                            .flags = INPUT_CANCEL,
-                                            .modifiers = current_modifiers});
+    enqueue(slot, (struct user_event){.type = USER_EVENT_POINTER,
+                                      .flags = USER_EVENT_CANCEL,
+                                      .modifiers = current_modifiers});
 }
 
 void page_host_init(struct framebuffer *screen) {
@@ -621,7 +582,6 @@ void page_host_init(struct framebuffer *screen) {
     address_damage = frame_presented = false;
     keyboard_damage = 0;
     widget_count = 0;
-    composed_view = UINT32_MAX;
     screen_active = true;
     web_damage.right = web_damage.bottom = 0;
     web_pass.next = web_pass.bottom = 0;
@@ -644,6 +604,13 @@ void page_host_init(struct framebuffer *screen) {
     desktop_wifi_network_status(0);
 }
 
+/* The command that has the page's process open url. */
+static void navigate(struct page *p, const char *url) {
+    p->command = (struct user_browser_command){.action = USER_BROWSER_NAVIGATE};
+    p->command_told = false;
+    strcpy(p->command.url, url);
+}
+
 /* A parked page starts again at the address it last showed. */
 static bool resume(struct page *p) {
     int32_t result = process_web_resume(p->slot);
@@ -653,8 +620,7 @@ static bool resume(struct page *p) {
         dirty = true;
         return false;
     }
-    p->command = (struct user_browser_command){.action = BROWSER_NAVIGATE};
-    strcpy(p->command.url, p->browser.url);
+    navigate(p, p->browser.url);
     return true;
 }
 
@@ -691,9 +657,9 @@ void page_host_remote_pointer(const struct pointer_event *point, int32_t wheel) 
     if (wheel) desktop_wheel(point, 0, wheel);
 }
 
-void page_host_remote_key(const struct user_input_event *event) {
+void page_host_remote_key(const struct user_event *event) {
     /* A release always: the page saw the key go down. */
-    if (screen_active || !(event->flags & INPUT_DOWN)) page_host_keyboard(event);
+    if (screen_active || !(event->flags & USER_EVENT_DOWN)) page_host_keyboard(event);
 }
 
 /* The pointer at a point of the desktop. */
@@ -775,7 +741,8 @@ static bool desktop_pointer(const struct pointer_event *event) {
         browser_panel(true);
         return true;
     }
-    if (event->x >= screen_width || event->y < WEB_TOP || event->y >= WEB_TOP + p->viewport) {
+    if (event->x >= screen_width || event->y < SURFACE_TOP ||
+        event->y >= SURFACE_TOP + p->viewport) {
         cancel_pointer(selected);
         if (release && toolbar >= 0 && toolbar == toolbar_press) browser_action((unsigned)toolbar);
         if (!event->down) toolbar_press = -1;
@@ -792,14 +759,14 @@ static bool desktop_pointer(const struct pointer_event *event) {
     }
     /* A drag cannot migrate out of trusted controls or another page. */
     if ((event->down || release) && pointer_owner != (int)selected) return true;
-    enqueue(selected, (struct user_input_event){.type = INPUT_POINTER,
-                                                .flags = event->down ? INPUT_DOWN : 0,
-                                                .modifiers = current_modifiers,
-                                                .code = press     ? 1u
-                                                        : release ? 2u
-                                                                  : 0u,
-                                                .x = event->x,
-                                                .y = event->y - WEB_TOP});
+    enqueue(selected, (struct user_event){.type = USER_EVENT_POINTER,
+                                          .flags = event->down ? USER_EVENT_DOWN : 0,
+                                          .modifiers = current_modifiers,
+                                          .code = press     ? 1u
+                                                  : release ? 2u
+                                                            : 0u,
+                                          .x = event->x,
+                                          .y = event->y - SURFACE_TOP});
     if (release) pointer_owner = -1;
     return true;
 }
@@ -817,24 +784,24 @@ static void desktop_wheel(const struct pointer_event *point, int32_t dx, int32_t
         return;
     }
     if (!page(selected)) return;
-    if (point->cancelled || (!dx && !dy) || point->x >= screen_width || point->y < WEB_TOP ||
-        point->y >= WEB_TOP + page(selected)->viewport)
+    if (point->cancelled || (!dx && !dy) || point->x >= screen_width || point->y < SURFACE_TOP ||
+        point->y >= SURFACE_TOP + page(selected)->viewport)
         return;
-    enqueue(selected, (struct user_input_event){.type = INPUT_WHEEL,
-                                                .modifiers = current_modifiers,
-                                                .x = point->x,
-                                                .y = point->y - WEB_TOP,
-                                                .delta_x = dx,
-                                                .delta_y = dy});
+    enqueue(selected, (struct user_event){.type = USER_EVENT_WHEEL,
+                                          .modifiers = current_modifiers,
+                                          .x = point->x,
+                                          .y = point->y - SURFACE_TOP,
+                                          .delta_x = dx,
+                                          .delta_y = dy});
 }
 
 void page_host_home(void) {
     if (display) browser_panel(true);
 }
 
-void page_host_keyboard(const struct user_input_event *event) {
+void page_host_keyboard(const struct user_event *event) {
     if (!display || !event) return;
-    if (event->type == INPUT_RESET) {
+    if (event->type == USER_EVENT_RESET) {
         soft_cancel();
         pointer_owner = -1;
         dirty = true;
@@ -842,19 +809,19 @@ void page_host_keyboard(const struct user_input_event *event) {
         memset(key_owners, 0xff, sizeof(key_owners));
         for (struct page *p = pages; p; p = p->next) {
             p->count = p->head = 0;
-            enqueue(p->slot, focus_event(p->slot, INPUT_RESET));
+            enqueue(p->slot, focus_event(p->slot, USER_EVENT_RESET));
         }
         return;
     }
-    if (event->type != INPUT_KEY || event->code >= 256) return;
+    if (event->type != USER_EVENT_KEY || event->code >= 256) return;
     current_modifiers = event->modifiers;
     /* Shortcuts take only a fresh press, which then belongs to no page: its
      * repeats and release go nowhere. Keys pressed before a modifier keep
      * their owner, so a page still sees the release of a key it saw go down. */
-    bool press = (event->flags & (INPUT_DOWN | INPUT_REPEAT)) == INPUT_DOWN,
-         ctrl = event->modifiers & INPUT_CTRL;
+    bool press = (event->flags & (USER_EVENT_DOWN | USER_EVENT_REPEAT)) == USER_EVENT_DOWN,
+         ctrl = event->modifiers & USER_KEY_CTRL;
     /* QEMU has no phone Home key: a keyboard's Home page key, or Alt+Home. */
-    bool alt = event->modifiers & INPUT_ALT;
+    bool alt = event->modifiers & USER_KEY_ALT;
     if (press && (event->code == 172 || (event->code == 102 && alt))) {
         key_owners[event->code] = -1;
         page_host_home();
@@ -862,7 +829,7 @@ void page_host_keyboard(const struct user_input_event *event) {
     }
     /* A keyboard's Volume Down and Up (PCs, QEMU), a step a press and a
      * repeat, as the devices' buttons step theirs. */
-    if ((event->code == 114 || event->code == 115) && (event->flags & INPUT_DOWN)) {
+    if ((event->code == 114 || event->code == 115) && (event->flags & USER_EVENT_DOWN)) {
         key_owners[event->code] = -1;
         page_host_volume(audio_volume_step(event->code == 115 ? 1 : -1), AUDIO_VOLUME_STEPS, false);
         return;
@@ -893,8 +860,8 @@ void page_host_keyboard(const struct user_input_event *event) {
         if (p) page_host_select(p->next ? p->next->slot : pages->slot);
         return;
     }
-    if (event->flags & INPUT_DOWN) {
-        if (!(event->flags & INPUT_REPEAT)) key_owners[event->code] = focused;
+    if (event->flags & USER_EVENT_DOWN) {
+        if (!(event->flags & USER_EVENT_REPEAT)) key_owners[event->code] = focused;
         if (focused >= 0 && key_owners[event->code] == focused) enqueue(focused, *event);
     } else {
         if (focused >= 0 && key_owners[event->code] == focused) enqueue(focused, *event);
@@ -902,20 +869,16 @@ void page_host_keyboard(const struct user_input_event *event) {
     }
 }
 
-int32_t page_host_present(unsigned slot, const struct vm_space *space, user_ptr address,
-                          uint32_t bytes) {
-    if (bytes != screen_width * WEB_HEIGHT * 4) return USER_EINVAL;
-    struct user_present_damage damage = {address, 0, 0, screen_width, WEB_HEIGHT};
-    return page_host_present_damage(slot, space, &damage);
-}
-
 unsigned page_host_surface_width(void) { return screen_width; }
 
-unsigned page_host_surface_state(unsigned slot) {
-    return (display && screen_active && page(slot) && slot == selected && !panel
-                ? USER_SURFACE_VISIBLE
-                : 0) |
-           (display_gpu_frames() && !remote_desktop_viewing() ? USER_SURFACE_GPU_FRAMES : 0);
+/* The rows of the page's surface in view: those above the touch keyboard,
+ * or none while the surface is not on screen. */
+static unsigned surface_rows(const struct page *p) {
+    return display && screen_active && p->slot == selected && !panel ? p->viewport : 0;
+}
+
+static bool surface_changed(const struct page *p) {
+    return !p->surface_told || p->surface_rows != surface_rows(p);
 }
 
 void page_host_screen_active(bool active) {
@@ -923,15 +886,7 @@ void page_host_screen_active(bool active) {
     if (active) dirty = true;
 }
 
-int32_t page_host_present_damage(unsigned slot, const struct vm_space *space,
-                                 const struct user_present_damage *d) {
-    if (!d) return USER_EINVAL;
-    struct user_present_frame frame = {
-        .pixels = d->pixels, .count = 1, .damage = {{d->x, d->y, d->width, d->height}}};
-    return page_host_present_frame(slot, space, &frame);
-}
-
-static void page_damage(struct user_pixel_rect r) {
+static void page_damage(struct user_surface_rect r) {
     if (!web_damage.right) web_damage.left = r.x, web_damage.top = r.y;
     if (r.x < web_damage.left) web_damage.left = r.x;
     if (r.y < web_damage.top) web_damage.top = r.y;
@@ -939,53 +894,34 @@ static void page_damage(struct user_pixel_rect r) {
     if (r.y + r.height > web_damage.bottom) web_damage.bottom = r.y + r.height;
 }
 
-int32_t page_host_gpu_frame_check(unsigned slot, const struct user_pixel_rect *rects,
-                                  unsigned count, uint32_t *lifetime) {
+int32_t page_host_surface_present(unsigned slot, const struct vm_space *space,
+                                  const struct user_surface_frame *frame) {
     struct page *p = page(slot);
-    if (!display || !p || !count || count > USER_FRAME_RECTS) return USER_EINVAL;
-    *lifetime = p->lifetime;
-    for (unsigned i = 0; i < count; ++i)
-        if (!pixel_rect_valid(rects[i], screen_width)) return USER_EINVAL;
-    if (!p->ready && (count != 1 || rects[0].x || rects[0].y || rects[0].width != screen_width ||
-                      rects[0].height != WEB_HEIGHT))
-        return USER_EINVAL;
-    return 0;
-}
-
-void page_host_gpu_frame(unsigned slot, uint32_t lifetime, const struct user_pixel_rect *rects,
-                         unsigned count) {
-    struct page *p = page(slot);
-    /* A present that yielded may finish after its page was parked, or
-     * parked and opened again: its snapshot goes with the old process. */
-    if (!p || p->parked || p->lifetime != lifetime) return;
-    p->ready = true;
-    p->gpu_frames = true;
-    for (unsigned i = 0; i < count; ++i) {
-        struct user_pixel_rect r = rects[i];
-        display_page_changed(slot, r.x, r.y, r.width, r.height);
-        if (slot == selected && !panel) page_damage(r);
+    if (!display || !p || !frame || frame->count > USER_SURFACE_RECT_MAX) return USER_EINVAL;
+    /* Neither a scroll nor rectangles: the whole surface. */
+    struct user_surface_frame whole;
+    const struct user_surface_frame *f = frame;
+    if (!f->count && !f->scroll.rect.width) {
+        whole = *frame;
+        whole.count = 1;
+        whole.rects[0] = (struct user_surface_rect){0, 0, screen_width, USER_SURFACE_HEIGHT};
+        f = &whole;
     }
-}
-
-int32_t page_host_present_frame(unsigned slot, const struct vm_space *space,
-                                const struct user_present_frame *f) {
-    struct page *p = page(slot);
-    if (!display || !p || !f || f->count > USER_FRAME_RECTS) return USER_EINVAL;
-    const struct user_pixel_scroll *s = &f->scroll;
+    const struct user_surface_scroll *s = &f->scroll;
     bool scrolling = s->rect.width != 0;
     if (scrolling ? !pixel_scroll_valid(s, screen_width)
                   : (s->rect.x || s->rect.y || s->rect.height || s->dx || s->dy))
         return USER_EINVAL;
     for (unsigned i = 0; i < f->count; ++i)
-        if (!pixel_rect_valid(f->damage[i], screen_width)) return USER_EINVAL;
-    if ((!p->ready || p->gpu_frames) &&
-        (scrolling || f->count != 1 || f->damage[0].x || f->damage[0].y ||
-         f->damage[0].width != screen_width || f->damage[0].height != WEB_HEIGHT))
+        if (!pixel_rect_valid(f->rects[i], screen_width)) return USER_EINVAL;
+    if (!p->ready &&
+        (scrolling || f->count != 1 || f->rects[0].x || f->rects[0].y ||
+         f->rects[0].width != screen_width || f->rects[0].height != USER_SURFACE_HEIGHT))
         return USER_EINVAL;
     /* All rows of all patches must be readable before even the retained scroll
      * is applied. VM operations and this copy are serialized on the boot CPU. */
     for (unsigned i = 0; i < f->count; ++i) {
-        struct user_pixel_rect r = f->damage[i];
+        struct user_surface_rect r = f->rects[i];
         uint32_t end = ((r.y + r.height - 1) * screen_width + r.x + r.width) * 4;
         if (f->pixels > (user_ptr)-1 - (end - 1)) return USER_EFAULT;
         for (unsigned y = r.y; y < r.y + r.height; ++y)
@@ -994,7 +930,7 @@ int32_t page_host_present_frame(unsigned slot, const struct vm_space *space,
                 return USER_EFAULT;
     }
     if (scrolling) {
-        struct user_pixel_rect src, dst;
+        struct user_surface_rect src, dst;
         pixel_scroll_boxes(s, &src, &dst);
         if (dst.width == screen_width) {
             memmove(p->pixels + dst.y * screen_width, p->pixels + src.y * screen_width,
@@ -1008,43 +944,61 @@ int32_t page_host_present_frame(unsigned slot, const struct vm_space *space,
             }
     }
     for (unsigned i = 0; i < f->count; ++i) {
-        struct user_pixel_rect r = f->damage[i];
+        struct user_surface_rect r = f->rects[i];
         for (unsigned y = r.y; y < r.y + r.height; ++y)
             if (!vm_copy_from_user(space, p->pixels + y * screen_width + r.x,
                                    f->pixels + (y * screen_width + r.x) * 4, r.width * 4))
                 return USER_EFAULT;
     }
     p->ready = true;
-    if (p->gpu_frames) {
-        p->gpu_frames = false;
-        display_page_cpu_frames(slot);
-    }
-    /* The page the composition shows: its hints wait for page_host_render. */
-    bool composed = slot == selected && !panel;
-    if (composed) presented_us = time_us();
+    /* The page the composition shows: page_host_render takes its damage. */
+    if (slot != selected || panel) return 0;
+    presented_us = time_us();
     if (scrolling) {
-        if (composed) {
-            hint(slot, s, 0);
-            page_damage(s->rect);
-        } else display_page_scroll(slot, s);
+        presented(slot, s);
+        page_damage(s->rect);
     }
-    for (unsigned i = 0; i < f->count; ++i) {
-        struct user_pixel_rect r = f->damage[i];
-        if (composed) {
-            hint(slot, 0, &r);
-            page_damage(r);
-        } else display_page_changed(slot, r.x, r.y, r.width, r.height);
-    }
+    for (unsigned i = 0; i < f->count; ++i) page_damage(f->rects[i]);
+    if (f->count) presented(slot, 0);
     return 0;
 }
 
-bool page_host_next(unsigned slot, struct user_input_event *event) {
+static bool event_pending(const struct page *p) {
+    return p && (p->count || surface_changed(p) || (p->command.action && !p->command_told));
+}
+
+bool page_host_event_pending(unsigned slot) { return event_pending(page(slot)); }
+
+int32_t page_host_event_read(unsigned slot, const struct vm_space *space, user_ptr address,
+                             uint32_t count) {
     struct page *p = page(slot);
-    if (!p || !event || !p->count) return false;
-    *event = p->events[p->head];
-    p->head = (p->head + 1) % EVENT_COUNT;
-    --p->count;
-    return true;
+    if (!count) return USER_EINVAL;
+    /* Asked on every loop turn for a thread that waits: nothing first. */
+    if (!event_pending(p)) return 0;
+    uint32_t done = 0;
+    for (; done < count; ++done) {
+        struct user_event event;
+        user_ptr at = address + (user_ptr)done * sizeof(event);
+        if (!vm_accessible(space, at, sizeof(event), VM_WRITE)) break;
+        /* What the surface has become and a command that waits are no part
+         * of the queue, which may overflow: the process learns them here. */
+        if (surface_changed(p)) {
+            p->surface_told = true;
+            p->surface_rows = surface_rows(p);
+            event = (struct user_event){.type = USER_EVENT_SURFACE,
+                                        .x = (int32_t)screen_width,
+                                        .y = (int32_t)p->surface_rows};
+        } else if (p->command.action && !p->command_told) {
+            p->command_told = true;
+            event = (struct user_event){.type = USER_EVENT_COMMAND};
+        } else if (p->count) {
+            event = p->events[p->head];
+            p->head = (p->head + 1) % EVENT_COUNT;
+            --p->count;
+        } else return (int32_t)done;
+        if (!vm_copy_to_user(space, at, &event, sizeof(event))) break;
+    }
+    return done ? (int32_t)done : USER_EFAULT;
 }
 
 void page_host_closed(unsigned slot) {
@@ -1059,7 +1013,6 @@ void page_host_closed(unsigned slot) {
     struct page *p = *link;
     *link = p->next;
     view_closed(slot);
-    if (composed_view == slot) composed_view = UINT32_MAX;
     forget_keys(slot);
     if (pointer_owner == (int)slot) pointer_owner = -1;
     if (selected == slot) {
@@ -1095,12 +1048,10 @@ static void park_for_memory(void) {
     unsigned slot = oldest->slot;
     if (focused == (int)slot) set_focus(-1);
     view_closed(slot);
-    if (composed_view == slot) composed_view = UINT32_MAX;
     forget_keys(slot);
     if (pointer_owner == (int)slot) pointer_owner = -1;
     oldest->parked = true;
     oldest->ready = false;
-    ++oldest->lifetime;
     dirty = true;
 }
 
@@ -1118,17 +1069,16 @@ bool page_host_opened(unsigned slot, const struct app *app) {
         *link = p;
     }
     view_closed(slot); /* A new process lifetime must not reuse old pixels. */
-    if (composed_view == slot) composed_view = UINT32_MAX;
     p->app = app;
-    p->viewport = WEB_HEIGHT; /* the focus event tells the new process */
-    p->ready = p->parked = p->gpu_frames = false;
-    ++p->lifetime;
+    p->viewport = USER_SURFACE_HEIGHT;
+    p->ready = p->parked = false;
+    p->surface_told = false; /* a surface event starts the new process */
     p->shown = loop_time_us();
     p->head = p->count = 0;
     p->keyboard_wanted = false;
     p->taps = 0;
     p->tap_until = 0;
-    enqueue(slot, focus_event(slot, INPUT_FOCUS));
+    enqueue(slot, focus_event(slot, USER_EVENT_FOCUS));
     update_keyboard();
     dirty = true;
     return true;
@@ -1168,7 +1118,7 @@ void page_host_redraw_region(unsigned x, unsigned y, unsigned width, unsigned he
 }
 
 void page_host_open_at_boot(const char *args) {
-    char text[BROWSER_URL_MAX + 1];
+    char text[USER_BROWSER_URL_MAX + 1];
     if (boot_argument_copy(args, "sos2.open=", text, sizeof(text)) &&
         !navigate_address(text, boot_url))
         panic("invalid sos2.open boot argument");
@@ -1236,6 +1186,7 @@ bool page_host_browser_command(unsigned slot, struct user_browser_command *out) 
     if (!p || !out || !p->command.action) return false;
     *out = p->command;
     p->command.action = 0;
+    p->command_told = false;
     return true;
 }
 
@@ -1253,7 +1204,7 @@ int32_t page_host_browser_state(unsigned slot, const struct user_browser_state *
             if ((unsigned char)*text < 32 || *text == 127) *text = ' ';
         if (panel) dirty = true;
         else if (slot == selected && status_left() > title_left() + 8)
-            page_host_redraw_region(title_left(), 0, title_right() - title_left(), WEB_TOP,
+            page_host_redraw_region(title_left(), 0, title_right() - title_left(), SURFACE_TOP,
                                     title_render);
     }
     return 0;
@@ -1282,7 +1233,7 @@ static bool address_prefix(const char *text, const char *prefix, size_t length) 
 }
 
 /* The page address text names, as the address field's Open takes it. */
-static bool navigate_address(const char *text, char out[BROWSER_URL_MAX + 1]) {
+static bool navigate_address(const char *text, char out[USER_BROWSER_URL_MAX + 1]) {
     const char *start = text;
     while (*start == ' ') ++start;
     size_t length = strlen(start);
@@ -1292,7 +1243,7 @@ static bool navigate_address(const char *text, char out[BROWSER_URL_MAX + 1]) {
         address_prefix(start, "https://", length) || address_prefix(start, "http://", length) ||
         (length == 11 && address_prefix(start, "about:", length) && !memcmp(start + 6, "blank", 5));
     unsigned prefix = absolute ? 0 : 8;
-    if (length + prefix > BROWSER_URL_MAX) return false;
+    if (length + prefix > USER_BROWSER_URL_MAX) return false;
     for (size_t i = 0; i < length; ++i)
         if ((unsigned char)start[i] <= 32 || start[i] == 127) return false;
     if (!absolute) {
@@ -1392,7 +1343,7 @@ static void browser_action(unsigned action) {
         return;
     }
     if (action != ACTION_OPEN) return;
-    char target[BROWSER_URL_MAX + 1];
+    char target[USER_BROWSER_URL_MAX + 1];
     if (!navigate_address(address, target)) {
         browser_message = "ENTER A VALID WEB ADDRESS";
         dirty = true;
@@ -1411,16 +1362,15 @@ static int32_t open_url(const char *url) {
         return slot;
     }
     struct page *p = page((unsigned)slot);
-    p->command = (struct user_browser_command){.action = BROWSER_NAVIGATE};
-    strcpy(p->command.url, url);
+    navigate(p, url);
     strcpy(p->browser.url, url);
     p->browser.title[0] = 0;
     page_host_select((unsigned)slot);
     return slot;
 }
 
-static void address_key(const struct user_input_event *event, char text) {
-    if (!(event->flags & INPUT_DOWN)) return;
+static void address_key(const struct user_event *event, char text) {
+    if (!(event->flags & USER_EVENT_DOWN)) return;
     if (event->code == 1) {
         address_edit = false;
         update_keyboard();
@@ -1431,7 +1381,7 @@ static void address_key(const struct user_input_event *event, char text) {
         browser_action(ACTION_OPEN);
         return;
     }
-    if (event->code == 30 && (event->modifiers & INPUT_CTRL)) {
+    if (event->code == 30 && (event->modifiers & USER_KEY_CTRL)) {
         address_all = true;
         address_damage = true;
         return;
@@ -1462,7 +1412,7 @@ static void address_key(const struct user_input_event *event, char text) {
             --address_length;
         }
         if (text >= 32 && text != 127 && event->code != 14 && event->code != 111 &&
-            address_length < BROWSER_URL_MAX) {
+            address_length < USER_BROWSER_URL_MAX) {
             memmove(address + address_cursor + 1, address + address_cursor,
                     address_length - address_cursor + 1);
             address[address_cursor++] = text;
@@ -1496,7 +1446,7 @@ static void address_render(struct framebuffer *screen) {
     unsigned shown = address_chars();
     if (address_cursor < address_offset) address_offset = address_cursor;
     if (address_cursor > address_offset + shown - 1) address_offset = address_cursor - (shown - 1);
-    char line[WEB_WIDTH_MAX / 12 + 1];
+    char line[USER_SURFACE_WIDTH_MAX / 12 + 1];
     unsigned n = 0;
     while (n < shown && address_offset + n < address_length) {
         line[n] = address[address_offset + n];
@@ -1600,7 +1550,7 @@ static void title_render(struct framebuffer *screen, unsigned x, unsigned y) {
     unsigned left = title_left(), right = title_right();
     struct page *p = page(selected);
     if (panel || right <= left || !p) return;
-    gfx_rect(screen, (int)left, 0, (int)(right - left), WEB_TOP, 0x17232c);
+    gfx_rect(screen, (int)left, 0, (int)(right - left), SURFACE_TOP, 0x17232c);
     const char *text = p->app ? p->app->name : p->browser.title[0] ? p->browser.title
                                                                    : p->browser.url;
     gfx_text_within(screen, (int)left, 17, text, 2, 0xb9c9d0, right - left);
@@ -1629,7 +1579,7 @@ static void desktop_status_render(struct framebuffer *screen) {
         if (device_message[i][0]) lines[count++] = device_message[i];
     if (browser_message) lines[count++] = browser_message;
     unsigned first = count > SHOWN ? count - SHOWN : 0;
-    int y = (int)(WEB_TOP - 7 - (count - first - 1) * PITCH) / 2;
+    int y = (int)(SURFACE_TOP - 7 - (count - first - 1) * PITCH) / 2;
     for (unsigned i = first; i < count; ++i, y += PITCH)
         gfx_text_within(screen, (int)left, y, lines[i], 1, i < notes ? 0xb9c9d0 : 0x61e0bd,
                         right - left);
@@ -1638,7 +1588,7 @@ static void desktop_status_render(struct framebuffer *screen) {
 static void page_header_render(struct framebuffer *screen, unsigned x, unsigned y) {
     (void)x;
     (void)y;
-    gfx_rect(screen, 0, 0, (int)status_left(), WEB_TOP, 0x17232c);
+    gfx_rect(screen, 0, 0, (int)status_left(), SURFACE_TOP, 0x17232c);
     if (panel) {
         /* A label centred in the first place, not a button. */
         gfx_text(screen, SOS2_X + (BUTTON_WIDTH - gfx_text_width("SOS2", 2)) / 2,
@@ -1700,7 +1650,7 @@ static void battery_render(struct framebuffer *screen) {
 static void status_render(struct framebuffer *screen, unsigned x, unsigned y) {
     (void)x;
     (void)y;
-    gfx_rect(screen, (int)status_left(), 0, STATUS_WIDTH, WEB_TOP, 0x17232c);
+    gfx_rect(screen, (int)status_left(), 0, STATUS_WIDTH, SURFACE_TOP, 0x17232c);
     if (volume_until) volume_render(screen);
     char time[6] = "--:--";
     if (status_minute != UINT64_MAX) {
@@ -1719,7 +1669,7 @@ static void status_tick(void) {
     uint64_t now = loop_time_us();
     if (volume_until && now >= volume_until) {
         volume_until = 0;
-        page_host_redraw_region(status_left(), 0, STATUS_WIDTH, WEB_TOP, status_render);
+        page_host_redraw_region(status_left(), 0, STATUS_WIDTH, SURFACE_TOP, status_render);
     }
     if (now < status_next) return;
     status_next = now + STATUS_PERIOD_US;
@@ -1731,7 +1681,7 @@ static void status_tick(void) {
         battery.charging != status_battery.charging) {
         status_minute = minute;
         status_battery = battery;
-        page_host_redraw_region(status_left(), 0, STATUS_WIDTH, WEB_TOP, status_render);
+        page_host_redraw_region(status_left(), 0, STATUS_WIDTH, SURFACE_TOP, status_render);
     }
 }
 
@@ -1740,7 +1690,7 @@ void page_host_volume(unsigned level, unsigned steps, bool headphones) {
     volume_steps = steps ? steps : 1;
     volume_headphones = headphones;
     volume_until = time_us() + VOLUME_SHOWN_US;
-    page_host_redraw_region(status_left(), 0, STATUS_WIDTH, WEB_TOP, status_render);
+    page_host_redraw_region(status_left(), 0, STATUS_WIDTH, SURFACE_TOP, status_render);
 }
 
 static void browser_render(struct framebuffer *screen) {
@@ -1749,7 +1699,7 @@ static void browser_render(struct framebuffer *screen) {
         desktop_wifi_render(screen);
         return;
     }
-    gfx_rect(screen, 0, WEB_TOP, (int)screen_width, WEB_HEIGHT, 0x17232c);
+    gfx_rect(screen, 0, SURFACE_TOP, (int)screen_width, USER_SURFACE_HEIGHT, 0x17232c);
     address_render(screen);
     page_host_button(screen, open_x(), ADDRESS_Y, BUTTON_WIDTH, "OPEN", false);
     page_list_render(screen, 0, 0);
@@ -1762,12 +1712,12 @@ static void web_pass_step(void) {
     unsigned rows = WEB_BAND_PIXELS / web_pass.width;
     if (!rows) rows = 1;
     unsigned end = web_pass.bottom - web_pass.next > rows ? web_pass.next + rows : web_pass.bottom;
-    (void)display_draw_region(display, &composition, web_pass.left, web_pass.next + WEB_TOP,
+    (void)display_draw_region(display, &composition, web_pass.left, web_pass.next + SURFACE_TOP,
                               web_pass.width, end - web_pass.next);
     web_pass.next = end;
     if (end == web_pass.bottom) {
-        bool page = hints_deliver(&pass_hints);
-        display_show_region(display, &composition, web_pass.left, web_pass.top + WEB_TOP,
+        bool page = presents_take(&pass_presents);
+        display_show_region(display, &composition, web_pass.left, web_pass.top + SURFACE_TOP,
                             web_pass.width, web_pass.bottom - web_pass.top);
         if (page) probe_handoff(pass_presented_us);
     }
@@ -1788,8 +1738,8 @@ void page_host_render(void) {
         else boot_url_retry_at = loop_time_us() + 1000000;
     }
     park_for_memory();
-    /* A page no longer shown: its hints go now, its pixels never coming. */
-    if (panel || hints.slot != selected) hints_flush();
+    /* A page no longer shown: what it presented will not be. */
+    if (panel || presents.slot != selected) presents_take(&presents);
     status_tick();
     screen_keyboard_tick(&keyboard, loop_time_us(), soft_emit, 0);
     if (!display || (!dirty && !address_damage && !keyboard_damage && !widget_count &&
@@ -1802,57 +1752,29 @@ void page_host_render(void) {
      * and fields. Web drags still paint. No touch deadline is relaxed. */
     bool holding_control =
         pressed && (panel || toolbar_press >= 0 || (keyboard.visible && keyboard.pressed >= 0));
-    /* Drivers may cache the selected page's view. A page drawing CPU frames is
-     * cached only unobscured and at full height: keyboard and settings
-     * overlays continue through the general compositor path. GPU frames never
-     * enter the composition, so the display always draws them from the page's
-     * snapshot, above the keyboard if it is up. Slots never expose GPU IDs. */
     struct page *visible_page = panel ? 0 : page(selected);
-    bool gpu_view = visible_page && visible_page->ready && visible_page->gpu_frames;
-    uint32_t view = gpu_view || (visible_page && visible_page->ready && !keyboard.visible &&
-                                 visible_page->viewport == WEB_HEIGHT)
-                        ? selected
-                        : UINT32_MAX;
-    unsigned view_height = gpu_view ? visible_page->viewport : WEB_HEIGHT;
     if (!dirty || (frame_presented && holding_control)) {
-        /* No full redraw: the composition still shows composed_view. A GPU
-         * driver given the new view now would cache those stale pixels (e.g. a
-         * just-hidden keyboard) as the page, so use the general path until the
-         * postponed redraw composes it. A page update covering the whole
-         * viewport (e.g. the first frame after Open) recomposes the page area
-         * below, so the driver may cache that view again. */
-        if (view != UINT32_MAX && !gpu_view && web_damage.right >= screen_width && !web_damage.left &&
-            !web_damage.top && web_damage.bottom >= visible_page->viewport)
-            composed_view = view;
-        display_page_view(gpu_view || view == composed_view ? view : UINT32_MAX, view_height);
         /* Damage that comes during a pass waits for the next. */
         if (web_damage.right && web_pass.next >= web_pass.bottom) {
             unsigned height = visible_page ? visible_page->viewport : 0;
             unsigned bottom = web_damage.bottom < height ? web_damage.bottom : height;
             if (visible_page && visible_page->ready && web_damage.top < bottom) {
-                unsigned x = web_damage.left, y = web_damage.top + WEB_TOP,
-                         width = web_damage.right - x, rows = bottom - web_damage.top;
-                /* The display already holds GPU frames: show them, copy nothing. */
-                if (visible_page->gpu_frames) display_damage(x, y, width, rows);
-                else {
-                    for (unsigned row = web_damage.top; row < bottom; ++row)
-                        memcpy(composition_pixels + (row + WEB_TOP) * screen_width + x,
-                               visible_page->pixels + row * screen_width + x, width * 4);
-                    web_pass =
-                        (__typeof__(web_pass)){x, width, web_damage.top, web_damage.top, bottom};
-                    /* A remote viewer moves a scroll's pixels too, if all of
-                     * them show (none under the keyboard). */
-                    if (hints.queued && hints.scrolled && !hints.whole &&
-                        hints.scroll.rect.y + hints.scroll.rect.height <= height)
-                        remote_desktop_scroll(&hints.scroll, WEB_TOP);
-                    pass_hints = hints;
-                    hints_clear(&hints);
-                    pass_presented_us = presented_us;
-                }
+                unsigned x = web_damage.left, width = web_damage.right - x;
+                for (unsigned row = web_damage.top; row < bottom; ++row)
+                    memcpy(composition_pixels + (row + SURFACE_TOP) * screen_width + x,
+                           visible_page->pixels + row * screen_width + x, width * 4);
+                web_pass = (__typeof__(web_pass)){x, width, web_damage.top, web_damage.top, bottom};
+                /* A remote viewer moves a scroll's pixels too, if all of
+                 * them show (none under the keyboard). */
+                if (presents.scrolled && !presents.mixed &&
+                    presents.scroll.rect.y + presents.scroll.rect.height <= height)
+                    remote_desktop_scroll(&presents.scroll, SURFACE_TOP);
+                pass_presents = presents;
+                pass_presented_us = presented_us;
             }
             web_damage.right = web_damage.bottom = 0;
-            /* Damage the composition did not take: no driver keeps that view. */
-            hints_deliver(&hints);
+            /* Damage the composition did not take is not shown. */
+            presents_take(&presents);
         }
         web_pass_step();
         for (unsigned i = 0; i < widget_count; ++i) {
@@ -1883,31 +1805,25 @@ void page_host_render(void) {
         keyboard_damage = 0;
         return;
     }
-    /* This full redraw composes the view before the driver's next poll. The
-     * composition holds the page's pixels only for CPU frames. */
-    display_page_view(view, view_height);
-    composed_view = gpu_view ? UINT32_MAX : view;
     struct framebuffer *physical = display;
     struct framebuffer *display = &composition;
     gfx_rect(display, 0, 0, (int)screen_width, SCREEN_HEIGHT, 0x17232c);
     page_header_render(display, 0, 0);
     if (!panel) {
         struct page *p = page(selected);
-        if (p && p->ready && p->gpu_frames) {
-            /* The display draws GPU frames from the page's snapshot. */
-        } else if (p && p->ready) {
+        if (p && p->ready) {
             struct framebuffer page_frame = {.pixels = p->pixels,
                                              .width = screen_width,
                                              .height = p->viewport,
                                              .stride = screen_width * 4,
                                              .format = PIXEL_XRGB8888};
             struct framebuffer target = *display;
-            target.pixels = (unsigned char *)display->pixels + WEB_TOP * display->stride;
+            target.pixels = (unsigned char *)display->pixels + SURFACE_TOP * display->stride;
             target.width = screen_width;
             target.height = p->viewport;
             (void)gfx_present(&target, &page_frame);
         } else {
-            gfx_rect(display, 0, WEB_TOP, (int)screen_width, WEB_HEIGHT, 0xf5f1e8);
+            gfx_rect(display, 0, SURFACE_TOP, (int)screen_width, USER_SURFACE_HEIGHT, 0xf5f1e8);
             gfx_text(display, 40, 140, "LOADING PAGE...", 2, 0x17232c);
         }
     }
@@ -1915,8 +1831,8 @@ void page_host_render(void) {
     browser_render(display);
     screen_keyboard_render(&keyboard, display, 0, 0);
     /* The pass this replaces, and the page's pixels composed whole. */
-    hints_deliver(&pass_hints);
-    bool page = hints_deliver(&hints);
+    presents_take(&pass_presents);
+    bool page = presents_take(&presents);
     (void)display_present(physical, display);
     if (page) probe_handoff(presented_us);
     frame_presented = true;

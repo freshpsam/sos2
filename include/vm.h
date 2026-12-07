@@ -24,7 +24,6 @@ enum vm_permission { VM_READ = 1, VM_WRITE = 2, VM_EXEC = 4 };
 struct vm_space {
     pte_t *root;
     unsigned mapped_pages; /* Private pages committed; shared pages are not owned. */
-    pte_t *tables;         /* ARM32: each megabyte's table, also under a section. */
     bool shared;           /* Maps the shared read-only block (one reference). */
     struct spinlock ranges, lock;
 };
@@ -59,12 +58,10 @@ bool vm_map(struct vm_space *space, user_ptr address, unsigned permissions);
 /* Mapped: committed, or lazy. */
 bool vm_mapped(const struct vm_space *space, user_ptr address);
 bool vm_protect(struct vm_space *space, user_ptr address, unsigned permissions);
-/* Discards a page's contents: it is lazy again, its memory back in the pool
- * (ARM32 zeroes a page under a section in place). */
+/* Discards a page's contents: it is lazy again, its memory back in the pool. */
 bool vm_clear(struct vm_space *space, user_ptr address);
-/* A translation fault at address, on any CPU: commits a lazy page (on ARM32
- * a whole megabyte as a section, when one lies lazy and memory allows).
- * True if the address is mapped now and the access may be tried again. */
+/* A translation fault at address, on any CPU: commits a lazy page. True if
+ * the address is mapped now and the access may be tried again. */
 bool vm_fault(struct vm_space *space, user_ptr address);
 /* Whether the process may access address so, without committing it. */
 bool vm_allows(const struct vm_space *space, user_ptr address, unsigned permissions);
@@ -100,7 +97,6 @@ bool vm_copy_to_user(const struct vm_space *space, user_ptr address, const void 
  * addresses, and advances the epoch; vm_unmap_page then frees each page,
  * and vm_unmap_end, quiescent again since CPUs may hold walks through them,
  * the emptied tables. */
-bool vm_occupied(const struct vm_space *space, user_ptr address);
 bool vm_reserve(struct vm_space *space, user_ptr address, unsigned count, unsigned permissions);
 user_ptr vm_reserve_range(struct vm_space *space, unsigned count, unsigned alignment,
                           user_ptr lower, user_ptr upper, unsigned permissions);

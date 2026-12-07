@@ -215,7 +215,7 @@ static const char boot_failed[] = "System write failed; write sos2-" BOARD ".img
 static const char boot_failed[] = "Boot image write failed; flash flash-boot.img";
 #endif
 
-int32_t system_update_info(struct vm_space *space, user_ptr address, uint32_t size) {
+int32_t system_update_info(struct vm_space *space, user_ptr address) {
     struct user_update_info info = {.state = update.state,
                                     .flags = (update.installs ? USER_UPDATE_INSTALLS : 0) |
                                              (restart_due ? USER_UPDATE_RESTART_DUE : 0)};
@@ -232,7 +232,6 @@ int32_t system_update_info(struct vm_space *space, user_ptr address, uint32_t si
     memcpy(info.release, release, sizeof(release));
     memcpy(info.message, update.message, sizeof(update.message));
     memcpy(info.board, board, sizeof(board));
-    if (size != sizeof(info)) return USER_EINVAL;
     return vm_copy_to_user(space, address, &info, sizeof(info)) ? 0 : USER_EFAULT;
 }
 
@@ -760,9 +759,10 @@ int32_t system_update_apps(struct vm_space *space, user_ptr address, uint32_t si
     if (size % sizeof(struct user_update_app)) return USER_EINVAL;
     for (; n < count && n < size / sizeof(struct user_update_app); ++n) {
         const struct app *a = records[n];
-        struct user_update_app out = {.flags = (a->stored ? USER_APP_STORED : 0) |
-                                               (process_app_running(a) ? USER_APP_RUNNING : 0) |
-                                               (a->stale ? USER_APP_STALE : 0),
+        struct user_update_app out = {.flags =
+                                          (a->stored ? USER_UPDATE_APP_STORED : 0) |
+                                          (process_app_running(a) ? USER_UPDATE_APP_RUNNING : 0) |
+                                          (a->stale ? USER_UPDATE_APP_STALE : 0),
                                       .abi = a->stored ? a->abi : USER_ABI_VERSION};
         memcpy(out.id, a->id, sizeof(a->id));
         memcpy(out.name, a->name, sizeof(a->name));

@@ -19,15 +19,10 @@ foreach (library avcodec swscale swresample avutil)
     find_library(SOS2_FFMPEG_${library} ${library} REQUIRED)
     target_link_libraries(sos2-browser PRIVATE "${SOS2_FFMPEG_${library}}")
 endforeach ()
-# GPU rasterization and compositing (web_gpu.h, web_gpu_compositor.h): Mesa's
+# WebGL (WebCore/platform/graphics/sos2/GraphicsContextGLSOS2.cpp): Mesa's
 # EGL and OpenGL ES with the SOS2 libdrm shim, built by
 # tools/build_native_mesa.py with 32-bit enums, which the GL interfaces never
-# pass (ARM32's own enums are short; arm64 has only 32-bit ones). WebCore's own
-# GL code links against the same libraries.
-target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_gpu.cpp" "${SOS2_ROOT}/programs/browser/web_gpu_compositor.cpp")
-set_source_files_properties("${SOS2_ROOT}/programs/browser/web_gpu.cpp" "${SOS2_ROOT}/programs/browser/web_gpu_compositor.cpp" PROPERTIES
-    INCLUDE_DIRECTORIES "${SOS2_MESA_INCLUDE_DIRS}"
-    COMPILE_DEFINITIONS "EGL_NO_PLATFORM_SPECIFIC_TYPES;SK_GANESH;SK_GL")
+# pass (ARM32's own enums are short; arm64 has only 32-bit ones).
 target_link_libraries(sos2-browser PRIVATE -Wl,--start-group ${SOS2_MESA_LIBRARIES} -Wl,--end-group)
 if (SOS2_SHORT_ENUMS)
     target_link_libraries(sos2-browser PRIVATE -Wl,--no-enum-size-warning)

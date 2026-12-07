@@ -17,7 +17,7 @@ struct memory_region {
 };
 
 struct platform_devices {
-    uintptr_t fwcfg, virtio[MAX_VIRTIO];
+    uintptr_t virtio[MAX_VIRTIO];
     size_t virtio_count;
     uint32_t dtb_size;
     uint64_t initrd_start, initrd_end;

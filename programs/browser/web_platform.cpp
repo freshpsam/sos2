@@ -54,7 +54,7 @@
 #include "web_content.h"
 #include <wtf/URL.h>
 #include <wtf/text/WTFString.h>
-#include <sos2/network.h>
+#include <sos2.h>
 
 namespace SOS2 {
 
@@ -199,7 +199,7 @@ public:
 
     bool isOnLine() const final {
         user_net_info info{};
-        return !sos2_net_info(&info) && (info.flags & NET_ADDRESS);
+        return !sos2_net_info(&info) && (info.flags & USER_NET_ADDRESS);
     }
 
     void addOnlineStateChangeListener(Function<void(bool)> &&listener) final {

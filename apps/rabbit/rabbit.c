@@ -1,11 +1,19 @@
 /* Rabbit 1.0 interpreter and prompt (docs/rabbit.md). The prompt lists
- * (:list) and runs (:run) scripts in the app's /data. The console, keys,
- * files and sockets come from sdk/console. */
+ * (:list) and runs (:run) scripts in the app's /data. The terminal and its
+ * keys come from sdk/terminal; files, sockets and time from the C library
+ * and <sos2.h>. */
+#include <dirent.h>
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 #include "rabbit.h"
+#include <sos2.h>
 #include <sos2/terminal.h>
 
 /* Fixed limits for the interpreter's storage and parser. */
@@ -1278,6 +1286,219 @@ static void parse_func_decl(int is_import) {
     }
 }
 
+/* The system under the builtins: files through the C library, sockets
+ * through <sos2.h>, time through the clock. */
+enum { FILE_TYPE_FILE = 0, FILE_TYPE_DIR = 1, FILE_PATH_MAX = USER_PATH_MAX, NET_PENDING = -2 };
+
+/* FILE_TYPE_*, or -1; the size is optional. */
+static int file_info(const char *path, int *size) {
+    struct stat info;
+    if (stat(path, &info) || (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode))) {
+        return -1;
+    }
+    if (size) {
+        *size = info.st_size > INT32_MAX ? INT32_MAX : (int)info.st_size;
+    }
+    return S_ISDIR(info.st_mode) ? FILE_TYPE_DIR : FILE_TYPE_FILE;
+}
+
+static int file_read(const char *path, char *buf, int len) {
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        return -1;
+    }
+    setvbuf(file, 0, _IONBF, 0); /* one read, straight into buf */
+    int done = (int)fread(buf, 1, (size_t)len, file);
+    if (ferror(file)) {
+        done = -1;
+    }
+    fclose(file);
+    return done;
+}
+
+/* Create or replace. The text is staged beside the file: even a short write
+ * or a failed close leaves the previously saved file intact. */
+static int file_write(const char *path, const char *buf, int len) {
+    static const char suffix[] = ".saving";
+    char temporary[FILE_PATH_MAX + 1];
+    if (strlen(path) + sizeof(suffix) > sizeof(temporary)) {
+        return -1;
+    }
+    strcpy(temporary, path);
+    strcat(temporary, suffix);
+    FILE *file = fopen(temporary, "wb");
+    if (!file) {
+        return -1;
+    }
+    int done = (int)fwrite(buf, 1, (size_t)len, file);
+    if (fclose(file) || done != len || rename(temporary, path)) {
+        unlink(temporary);
+        return -1;
+    }
+    return done;
+}
+
+static int by_name(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* Call each with the names of the files in a directory, in order. */
+static int file_list(const char *path, void (*each)(const char *name)) {
+    DIR *directory = opendir(path);
+    if (!directory) {
+        return -1;
+    }
+    char **names = 0;
+    size_t count = 0, room = 0;
+    int result = 0;
+    for (struct dirent *entry; !result && (entry = readdir(directory));) {
+        if (entry->d_type != DT_REG) {
+            continue;
+        }
+        if (count == room) {
+            char **more = realloc(names, (room = room ? room * 2 : 32) * sizeof(*names));
+            if (!more) {
+                result = -1;
+            } else {
+                names = more;
+            }
+        }
+        if (!result && !(names[count] = strdup(entry->d_name))) {
+            result = -1;
+        }
+        if (!result) {
+            ++count;
+        }
+    }
+    closedir(directory);
+    if (count) {
+        qsort(names, count, sizeof(*names), by_name);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!result) {
+            each(names[i]);
+        }
+        free(names[i]);
+    }
+    free(names);
+    return result;
+}
+
+static uint64_t now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
+}
+
+/* Sleep in short spans, between which the terminal shows what was printed
+ * and Ctrl-C ends the sleep. */
+static void sleep_ms(int ms) {
+    if (ms <= 0) {
+        return;
+    }
+    uint64_t end = now_us() + (uint64_t)ms * 1000;
+    for (;;) {
+        term_poll();
+        uint64_t now = now_us();
+        if (now >= end || term_stop) {
+            return;
+        }
+        uint64_t left = end - now;
+        struct timespec pause = {0, (long)(left < 10000 ? left : 10000) * 1000};
+        nanosleep(&pause, 0);
+    }
+}
+
+/* A script's socket is a place for one connection, which connect makes:
+ * SOS2's calls need no socket before it. */
+enum { SOCKETS = USER_NET_HANDLE_MAX };
+static struct {
+    int used, handle;
+} sockets[SOCKETS];
+
+static int socket_valid(int sd) {
+    return sd >= 0 && sd < SOCKETS && sockets[sd].used;
+}
+
+static int net_socket(void) {
+    for (int sd = 0; sd < SOCKETS; ++sd) {
+        if (!sockets[sd].used) {
+            sockets[sd].used = 1;
+            sockets[sd].handle = -1;
+            return sd;
+        }
+    }
+    return -1;
+}
+
+/* "host:port": 0 once connected, NET_PENDING until then, -1 on failure. */
+static int net_connect(int sd, const char *host_port) {
+    if (!socket_valid(sd)) {
+        return -1;
+    }
+    if (sockets[sd].handle < 0) {
+        /* The port is 1 to 65535 in digits alone. */
+        char host[USER_NET_HOST_MAX + 1];
+        const char *colon = strrchr(host_port, ':');
+        size_t length = colon ? (size_t)(colon - host_port) : 0;
+        if (!length || length > USER_NET_HOST_MAX) {
+            return -1;
+        }
+        unsigned port = 0;
+        for (const char *digit = colon + 1; *digit; ++digit) {
+            if (*digit < '0' || *digit > '9') {
+                return -1;
+            }
+            port = port * 10 + (unsigned)(*digit - '0');
+            if (port > 65535) {
+                return -1;
+            }
+        }
+        if (!port) {
+            return -1;
+        }
+        memcpy(host, host_port, length);
+        host[length] = 0;
+        if ((sockets[sd].handle = sos2_net_open(host, port)) < 0) {
+            return -1;
+        }
+    }
+    struct user_net_status status;
+    if (sos2_net_status(sockets[sd].handle, &status) || status.state == USER_NET_FAILED) {
+        return -1;
+    }
+    return status.state == USER_NET_CONNECTED ? 0 : NET_PENDING;
+}
+
+/* Bytes sent, 0 if busy, or -1. */
+static int net_send(int sd, const void *buf, int len) {
+    if (!socket_valid(sd) || sockets[sd].handle < 0 || len < 0) {
+        return -1;
+    }
+    int n = sos2_net_write(sockets[sd].handle, buf, (size_t)len);
+    return n >= 0 ? n : n == -EAGAIN ? 0 : -1;
+}
+
+/* Bytes read, 0 if none wait, or -1: no bytes read is the peer's close. */
+static int net_recv(int sd, void *buf, int len) {
+    if (!socket_valid(sd) || sockets[sd].handle < 0 || len <= 0) {
+        return -1;
+    }
+    int n = sos2_net_read(sockets[sd].handle, buf, (size_t)len);
+    return n > 0 ? n : n == -EAGAIN ? 0 : -1;
+}
+
+static int net_close(int sd) {
+    if (!socket_valid(sd)) {
+        return -1;
+    }
+    if (sockets[sd].handle >= 0) {
+        (void)sos2_net_close(sockets[sd].handle);
+    }
+    sockets[sd].used = 0;
+    return 0;
+}
+
 #define IMPORT_CANON_PATH (FILE_PATH_MAX + 1)
 #define IMPORT_RAW_PATH (IMPORT_CANON_PATH + 511 + 3) /* base + literal + .ra */
 static char base_dir[IMPORT_CANON_PATH];
@@ -1370,7 +1591,7 @@ static void parse_import_stmt(void) {
 
     /* Resolve the raw path first so a missing directory before ".." still fails. */
     int file_size;
-    if (term_file_info(path, &file_size) != FILE_TYPE_FILE) {
+    if (file_info(path, &file_size) != FILE_TYPE_FILE) {
         error(l, "import failed");
         return;
     }
@@ -1399,7 +1620,7 @@ static void parse_import_stmt(void) {
         }
     }
 
-    int n = term_file_read(path, srcbuf, sizeof(srcbuf));
+    int n = file_read(path, srcbuf, sizeof(srcbuf));
     if (n < 0) {
         error(l, "import failed");
         return;
@@ -1474,7 +1695,7 @@ static void parse_file(int is_import) {
     }
 }
 
-/* Map a polled SYS_NET_* result to Rabbit: NET_PENDING becomes false ("call me
+/* Map a polled socket result to Rabbit: NET_PENDING becomes false ("call me
  * again"), success true, a terminal failure nil. */
 static value_t net_tristate(int result) {
     if (result == NET_PENDING) {
@@ -1565,7 +1786,7 @@ static value_t builtin_input(int line) {
     unsigned int overflow = 0;
     for (;;) {
         int c = term_getchar();
-        if (c == KEY_CTRL_C) {       /* only a stopped script's wait returns it */
+        if (c == TERM_KEY_CTRL_C) {       /* only a stopped script's wait returns it */
             term_putchar('\n');
             error(line, "stopped");
             return VNIL();
@@ -1603,7 +1824,7 @@ static value_t builtin_input(int line) {
 
 static value_t builtin_load(const value_t *path, int line) {
     int file_size;
-    if (term_file_info(S(path->s), &file_size) != FILE_TYPE_FILE) {
+    if (file_info(S(path->s), &file_size) != FILE_TYPE_FILE) {
         return VNIL();
     }
     if (file_size < 0 || file_size > RABBIT_FILE_CAPACITY) {
@@ -1614,7 +1835,7 @@ static value_t builtin_load(const value_t *path, int line) {
     }
     /* Its root slot follows the path across collection. The extra byte also
      * detects a file that grew between the size check and open. */
-    int n = term_file_read(S(path->s), &pool[pool_pos], file_size + 1);
+    int n = file_read(S(path->s), &pool[pool_pos], file_size + 1);
     if (n != file_size) {
         return VNIL();
     }
@@ -1628,10 +1849,10 @@ static value_t builtin_load(const value_t *path, int line) {
 static value_t builtin_send(int sd, const char *data) {
     int len = strlen(data), off = 0;
     if (len == 0) {
-        return VBOOL(term_net_send(sd, data, 0) >= 0);
+        return VBOOL(net_send(sd, data, 0) >= 0);
     }
     while (off < len) {
-        int w = term_net_send(sd, data + off, len - off);
+        int w = net_send(sd, data + off, len - off);
         if (w < 0) {
             return VBOOL(0);
         }
@@ -1639,7 +1860,7 @@ static value_t builtin_send(int sd, const char *data) {
             if (term_stop) {
                 return VBOOL(0);
             }
-            term_sleep(2);
+            sleep_ms(2);
         }
         off += w;
     }
@@ -1648,7 +1869,7 @@ static value_t builtin_send(int sd, const char *data) {
 
 static value_t builtin_recv(int sd, int line) {
     static char nbuf[1500];
-    int n = term_net_recv(sd, nbuf, (int)sizeof(nbuf));
+    int n = net_recv(sd, nbuf, (int)sizeof(nbuf));
     if (n < 0) {
         return VNIL();
     }
@@ -1744,7 +1965,7 @@ static __attribute__((noinline)) value_t call_builtin(int name_si, value_t *args
             return builtin_load(&args[0], line);
         case B_SAVE: {
             int len = strlen(S(b.s));
-            return VBOOL(len <= RABBIT_FILE_CAPACITY && term_file_write(S(a.s), S(b.s), len) == len);
+            return VBOOL(len <= RABBIT_FILE_CAPACITY && file_write(S(a.s), S(b.s), len) == len);
         }
         case B_CLEAR:
             term_clear(-1);
@@ -1759,7 +1980,7 @@ static __attribute__((noinline)) value_t call_builtin(int name_si, value_t *args
             term_putchar_at((char)args[2].i, a.i, b.i);
             break;
         case B_CONSOLE:     /* sizes and positions are packed in base 4096 */
-            term_console(&x, &y);
+            term_size(&x, &y);
             return VINT(wrap_add(wrap_mul(y, 4096), x));
         case B_DISPLAY:
             term_display(&x, &y);
@@ -1778,27 +1999,27 @@ static __attribute__((noinline)) value_t call_builtin(int name_si, value_t *args
             return VINT(wrap_add(wrap_add(wrap_mul(buttons, 16777216), wrap_mul(y, 4096)), x));
         }
         case B_SLEEP:
-            term_sleep(a.i);
+            sleep_ms(a.i);
             break;
         case B_TICKS:       /* a nonnegative 31-bit millisecond count */
-            return VINT((int)(term_ticks() & 0x7FFFFFFFu));
+            return VINT((int)((now_us() / 1000) & 0x7FFFFFFFu));
         case B_SOCKET: {
             int tcp = strcmp(S(a.s), "tcp") == 0;
             if (!tcp && strcmp(S(a.s), "udp") != 0) {
                 error(line, "bad proto");
                 break;
             }
-            x = tcp ? term_net_socket() : -1;     /* SOS2 apps have no UDP */
+            x = tcp ? net_socket() : -1;     /* SOS2 apps have no UDP */
             return x < 0 ? VNIL() : VINT(x);
         }
         case B_CONNECT:     /* "a.b.c.d:port", or a host's name before the port */
-            return net_tristate(term_net_connect(a.i, S(b.s)));
+            return net_tristate(net_connect(a.i, S(b.s)));
         case B_SEND:
             return builtin_send(a.i, S(b.s));
         case B_RECV:
             return builtin_recv(a.i, line);
         case B_CLOSE:
-            return net_tristate(term_net_close(a.i));
+            return net_tristate(net_close(a.i));
     }
     return VNIL();
 }
@@ -2525,18 +2746,18 @@ static int repl_read(void) {
         term_print(len ? "... " : ">>> ");
         for (;;) {
             int c = term_getchar();
-            if (c == KEY_CTRL_D) {
+            if (c == TERM_KEY_CTRL_D) {
                 term_putchar('\n');
                 return -1;
             }
-            if (c == KEY_CTRL_C) {
+            if (c == TERM_KEY_CTRL_C) {
                 term_print("^C\n");
                 return 0;
             }
             if (c == '\n' || c == '\r') {
                 break;
             }
-            if (c == KEY_BACKSPACE) {
+            if (c == TERM_KEY_BACKSPACE) {
                 if (overflow) {
                     overflow--;
                 } else if (len > start) {
@@ -2713,7 +2934,7 @@ static int command_path(const char *name, char *path) {
 static void run_file(const char *path) {
     static char prompt_dir[IMPORT_CANON_PATH];
     int file_size;
-    int type = term_file_info(path, &file_size);
+    int type = file_info(path, &file_size);
     if (type != FILE_TYPE_FILE) {
         term_print(type < 0 ? "File not found: " : "Not a file: ");
         term_print(path);
@@ -2724,7 +2945,7 @@ static void run_file(const char *path) {
         term_print("Source exceeds 32 KB Rabbit capacity\n");
         return;
     }
-    int len = term_file_read(path, srcbuf, sizeof(srcbuf));
+    int len = file_read(path, srcbuf, sizeof(srcbuf));
     if (len < 0) {
         term_print("Cannot read: ");
         term_print(path);
@@ -2808,9 +3029,9 @@ static void list_name(const char *name) {
 
 static void list_command(void) {
     int rows;
-    term_console(&list_columns, &rows);
+    term_size(&list_columns, &rows);
     list_column = 0;
-    if (term_file_list(base_dir, list_name) < 0 || !list_column) {
+    if (file_list(base_dir, list_name) < 0 || !list_column) {
         term_print("No scripts yet");
     }
     term_putchar('\n');
@@ -2845,7 +3066,7 @@ static int run_repl(void) {
     /* Relative imports and the commands' names resolve against the app's
      * directory. The canonical form is "/a/b"; add the trailing slash
      * extract_dir() keeps. */
-    if (term_file_cwd(base_dir, sizeof(base_dir)) < 0) {
+    if (!getcwd(base_dir, sizeof(base_dir))) {
         term_print("Cannot resolve working directory\n");
         return 1;
     }

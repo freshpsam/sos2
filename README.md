@@ -32,9 +32,9 @@ page on SOS2's own kernel, with no Linux.
   (Alt+Home in QEMU). A web page also has a side bar on the left with
   **Back** and **Refresh**. The power button toggles standby.
 - Pages get HTML, CSS, JavaScript, images, Latin text and emoji over
-  verified HTTPS, with cookies and web storage. They draw on the CPU, or on
-  the GPU: [virgl](docs/gpu.md) in QEMU, the Nexus 5's Adreno. WebGL 1 and 2
-  draw on the CPU or the phones' GPUs ([WebGL](docs/gpu.md#webgl)).
+  verified HTTPS, with cookies and web storage. They draw on the CPU.
+  WebGL 1 and 2 draw on the CPU or the phones' GPUs
+  ([WebGL](docs/gpu.md#webgl)).
 - The Redmi 2 lasts about two weeks in standby. [Installed](docs/redmi2.md#installing),
   it updates itself and installs [apps](docs/redmi2.md#apps) from
   [GitHub Pages](https://freshpsam.github.io/sos2/).
@@ -88,7 +88,7 @@ stick), and `RUN_ARGS` passes options such as `--cpus 1` to
 | `boards/redmi2`, `nexus5`, `gta7lite`, `pc` | each device's drivers |
 | `boards/qcom` | what the Qualcomm phones share: I2C, the SD host controller, secure monitor calls |
 | `boot/uefi` | SOS2's UEFI loader for PCs |
-| `sdk` | the C/C++ runtime and syscall interface for programs, and the console library of Filer and the Rabbit app |
+| `sdk` | the C/C++ runtime and syscall interface for programs, and the terminal library of Filer and the Rabbit app |
 | `programs/browser`, `programs/updater` | the engine (`/bin/sos2-browser`) and the updater (`/bin/sos2-updater`) |
 | `programs/filer` | Filer (`/bin/sos2-filer`) |
 | `apps` | native apps, packaged and published apart from the system |
@@ -104,7 +104,7 @@ of board with `tools/build.mk`'s family macros: `SOS2_DEVICE`, `SOS2_PHONE`,
 
 - [Architecture](docs/architecture.md): processes, storage, networking,
   rendering, apps and updates.
-- [GPU](docs/gpu.md): virgl in QEMU, and the phones' Adrenos.
+- [GPU](docs/gpu.md): WebGL on the phones' Adrenos, and QEMU's display.
 - [Web-platform-tests](docs/wpt.md): the browser's compatibility, measured
   in QEMU against a committed baseline.
 - [Redmi 2](docs/redmi2.md), [Nexus 5](docs/nexus5.md),
@@ -112,5 +112,7 @@ of board with `tools/build.mk`'s family macros: `SOS2_DEVICE`, `SOS2_PHONE`,
   USB link and the hardware.
 - [x64](docs/x64.md): QEMU's microvm and PCs; [x86](docs/x86.md): the v86
   emulator.
+- [Programmer's manual](docs/manual.md): the system calls, and the
+  interface native apps are written against.
 - [Rabbit](docs/rabbit.md): the Rabbit app's prompt and language.
 - [Roadmap](docs/roadmap.md): open work.

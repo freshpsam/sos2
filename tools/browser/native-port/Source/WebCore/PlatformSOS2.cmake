@@ -62,7 +62,6 @@ list(APPEND WebCore_SOURCES
     platform/graphics/sos2/YUVScalerSOS2.cpp
     platform/graphics/sos2/GraphicsContextGLSOS2.cpp
     platform/sos2/PlatformScreenSOS2.cpp
-    platform/sos2/PlatformDisplaySOS2.cpp
     platform/graphics/PlatformDisplay.cpp
     platform/graphics/egl/GLContext.cpp
     platform/graphics/egl/GLContextWrapper.cpp
@@ -81,15 +80,10 @@ list(APPEND WebCore_SOURCES
     platform/network/sos2/NetworkUnavailableSOS2.cpp
 )
 list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
-    platform/sos2/PlatformDisplaySOS2.h
     platform/sos2/PlatformScreenSOS2.h
     platform/network/sos2/CertificateInfo.h
     platform/network/sos2/AuthenticationChallenge.h
     platform/network/sos2/ResourceRequest.h
     platform/network/sos2/ResourceResponse.h
     platform/network/sos2/ResourceError.h
-)
-# Unused GPU textures WebKit keeps for reuse (a page shows 480x752 pixels).
-list(APPEND WebCore_PRIVATE_DEFINITIONS
-    BITMAP_TEXTURE_POOL_MAX_SIZE_IN_MB=8
 )

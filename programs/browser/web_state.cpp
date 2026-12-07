@@ -1,6 +1,6 @@
 #include "web_state.h"
 #include "http_client.h"
-#include <sos2/services.h>
+#include <sos2/system.h>
 #include <sqlite3.h>
 #include <algorithm>
 #include <array>
@@ -749,7 +749,7 @@ struct Store::Impl {
         }
         bool absent = errno == ENOENT;
         std::string lock = path + ".seed", part = path + ".part";
-        if (!absent || sos2_file_lock(lock.c_str(), 1)) return Status::Retry;
+        if (!absent || sos2_path_lock(lock.c_str(), 1)) return Status::Retry;
         // Another page may have seeded meanwhile. Only a durable database
         // that is surely absent starts an empty one: an empty copy saved back
         // would replace it.
@@ -761,7 +761,7 @@ struct Store::Impl {
                 if (result == Status::Ready) recordSaved(changes());
             } else if (errno != ENOENT) result = Status::Retry;
         }
-        sos2_file_lock(lock.c_str(), 0);
+        sos2_path_lock(lock.c_str(), 0);
         return result;
     }
 
@@ -849,7 +849,7 @@ struct Store::Impl {
             sqlite3_busy_timeout(reader, 5000);
         }
         std::string lock = durable + ".save";
-        if (sos2_file_lock(lock.c_str(), 1)) return Saved::Busy;
+        if (sos2_path_lock(lock.c_str(), 1)) return Saved::Busy;
         std::vector<char> bytes;
         bool good = sqlite3_exec(reader, "BEGIN", nullptr, nullptr, nullptr) == SQLITE_OK;
         if (good) {
@@ -867,7 +867,7 @@ struct Store::Impl {
                 if (good) recordSaved(counter);
             }
         }
-        sos2_file_lock(lock.c_str(), 0);
+        sos2_path_lock(lock.c_str(), 0);
         return good ? Saved::Done : Saved::Failed;
     }
 

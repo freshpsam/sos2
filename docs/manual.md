@@ -1,0 +1,666 @@
+# Programmer's manual
+
+The system calls of the SOS2 kernel, and the interface native apps are
+written against. Part 1 is the kernel's side, as `include/user_abi.h`
+defines it. Part 2 is the SDK's side (`sdk/`), which is what an app
+normally uses. The header stays the reference for structure layouts;
+[Architecture](architecture.md) tells how the kernel works behind them.
+
+- [Part 1: system calls](#part-1-system-calls)
+  - [Calling convention](#calling-convention) · [Names](#names) ·
+    [Errors](#errors) · [A process](#a-process)
+  - [Process and time](#process-and-time) · [Threads](#threads) ·
+    [Memory](#memory) · [Files](#files) · [Network](#network) ·
+    [Surface and events](#surface-and-events) · [Audio](#audio) · [GPU](#gpu) ·
+    [System programs](#system-programs)
+- [Part 2: writing an app](#part-2-writing-an-app)
+  - [An app's files](#an-apps-files) · [Building and installing](#building-and-installing) ·
+    [How an app runs](#how-an-app-runs) · [A first app](#a-first-app)
+  - [`<sos2.h>`](#sos2h) · [`<sos2/graphics.h>`](#sos2graphicsh) ·
+    [`<sos2/terminal.h>`](#sos2terminalh) · [The C library](#the-c-library) ·
+    [`<sos2/system.h>`](#sos2systemh) · [Limits](#limits)
+
+# Part 1: system calls
+
+## Calling convention
+
+A call takes its number and up to four arguments in registers and returns
+one result. Arguments and results are register-wide (32 bits on ARM32 and
+x86, 64 on arm64 and x64). `sdk/runtime/syscall.h` has the inline `call4`.
+
+| System | Instruction | Number | Arguments | Result | Also changed |
+| --- | --- | --- | --- | --- | --- |
+| ARM32 | `svc #0` | r7 | r0-r3 | r0 | |
+| arm64 | `svc #0` | x8 | x0-x3 | x0 | |
+| x64 | `syscall` | rax | rdi, rsi, rdx, r10 | rdi | rcx, r11 |
+| x86 | `int $0x80` | eax | ebx, ecx, edx, esi | ebx | |
+
+- A result from -4095 to -1 is an error (below); anything else is a value
+  or an address. An address may read as negative on x86, so a result that
+  may be one is tested as `(unsigned)result >= (unsigned)-4095`.
+- There are 50 calls, numbered 0 to 49 without gaps. Any other number
+  returns `USER_ENOSYS`.
+- The kernel checks every pointer: a bad one returns `USER_EFAULT`, never a
+  fault. A structure's size is never passed beside it: `USER_ABI_VERSION`
+  names the layouts.
+- A call about the thread itself, its process's memory or its waits is
+  handled on the thread's own CPU. A call for a file, the network, the
+  surface or a device waits for CPU 0; only the calling thread waits.
+
+## Names
+
+One scheme names everything that crosses to the kernel:
+
+- A call is `SYS_<OBJECT>_<VERB>`, or `SYS_<OBJECT>_<NOUN>` where it only
+  reads or sets that noun. The objects are PROCESS, CLOCK, RANDOM, THREAD,
+  MEMORY, FILE (a handle), PATH (a name), VOLUME, NET, SURFACE, EVENT,
+  HAPTIC, AUDIO, GPU, UPDATE and BROWSER. `SYS_GPU` and `SYS_UPDATE`, which
+  Mesa and the updater alone call, take their verb as a first argument, an
+  operation.
+- What streams is opened, closed, read and written: OPEN, CLOSE, READ and
+  WRITE mean the same for files, connections, events and sound.
+- INFO describes a thing; STATUS is the state of a stream the process
+  opened.
+- A constant is `USER_<OBJECT>_<NAME>`, a structure
+  `struct user_<object>_<noun>`, and a limit ends in `_MAX`.
+- A path or a host name is an address and a length, without a terminator.
+
+## Errors
+
+Errors are the C library's `errno` values, negated; they are the same on
+all four systems, so `errno = -result`.
+
+| Name | Value | | Name | Value |
+| --- | --- | --- | --- | --- |
+| `USER_ENOENT` | -2 | | `USER_EMFILE` | -24 |
+| `USER_ESRCH` | -3 | | `USER_EFBIG` | -27 |
+| `USER_EIO` | -5 | | `USER_ENOSPC` | -28 |
+| `USER_EBADF` | -9 | | `USER_EROFS` | -30 |
+| `USER_EAGAIN` | -11 | | `USER_EDEADLK` | -45 |
+| `USER_ENOMEM` | -12 | | `USER_ENOSYS` | -88 |
+| `USER_EFAULT` | -14 | | `USER_ENOTEMPTY` | -90 |
+| `USER_EBUSY` | -16 | | `USER_ENAMETOOLONG` | -91 |
+| `USER_EEXIST` | -17 | | `USER_ECONNRESET` | -104 |
+| `USER_EXDEV` | -18 | | `USER_ECONNREFUSED` | -111 |
+| `USER_ENODEV` | -19 | | `USER_ECONNABORTED` | -113 |
+| `USER_ENOTDIR` | -20 | | `USER_ENETUNREACH` | -114 |
+| `USER_EISDIR` | -21 | | `USER_ENETDOWN` | -115 |
+| `USER_EINVAL` | -22 | | `USER_ETIMEDOUT` | -116 |
+| | | | `USER_EHOSTUNREACH` | -118 |
+
+A program compares a result with `-EAGAIN` and the like from `<errno.h>`;
+the `USER_E*` names are the kernel's spelling of the same numbers.
+
+## A process
+
+A program is a static ELF executable, linked at fixed addresses inside the
+user window. Each open web page and each running app is one process.
+
+| | ARM32 | x86 | arm64, x64 |
+| --- | --- | --- | --- |
+| User window | `0x10000000`-`0x40000000` | `0x80000000`-`0xc0000000` | `0x1000000000`-`0x1100000000` |
+| Heap (`USER_HEAP_BASE`-`USER_HEAP_END`) | `0x18000000`-`0x3f000000` | `0x8c000000`-`0xbf000000` | `0x1040000000`-`0x10e0000000` |
+| First thread's stack | 2 MiB | 2 MiB | 4 MiB |
+| Memory quota (`USER_MEMORY_QUOTA`) | 544 MiB | 544 MiB | 1 GiB |
+| Stack alignment (`USER_STACK_ALIGN`) | 8 | 16 | 16 |
+
+The first thread starts at the ELF entry with its first argument register
+pointing to the start block, which lies on its stack:
+
+```c
+struct user_start {
+    user_ptr stack, stack_size;  /* the first thread's */
+    user_ptr options;            /* a web page's engine options, or 0 */
+    uint32_t process;            /* the process id */
+    uint32_t cpus;               /* CPUs that run threads */
+    uint32_t surface_width, surface_height;
+    uint32_t counter_frequency;  /* x64 and x86: the time counter's; 0 on ARM */
+};
+```
+
+- None of it changes while the process runs, so there is no call for the
+  process id, the CPU count or the surface's size. `cpus` is 1 with one
+  CPU, else one fewer than the CPUs running, since CPU 0 keeps to the
+  kernel's services. `counter_frequency` is that of the TSC shifted right
+  by `USER_COUNTER_SHIFT`.
+- Pages are 4 KiB. A mapping takes RAM only when first touched, zeroed.
+  Touching memory with the quota or free RAM spent stops the process, as a
+  fault does. Writable memory is never executable in an app.
+- A fault ends the process and nothing else. So does **Close** on the top
+  bar. All of the process's files, connections, audio and memory go with it.
+- `USER_ABI_VERSION` (3, with the ELF machine number above it except on
+  ARM32) names this interface. The kernel starts an installed app only if
+  it was built for the kernel's own.
+
+## Process and time
+
+| No. | Call | Arguments | Result |
+| --- | --- | --- | --- |
+| 0 | `SYS_PROCESS_EXIT` | | does not return |
+| 1 | `SYS_CLOCK_READ` | clock, `uint64_t *` | 0 |
+| 2 | `SYS_RANDOM_READ` | buffer, size | bytes written |
+
+- **`SYS_PROCESS_EXIT`** ends the process with all its threads. The kernel
+  keeps no exit status.
+- **`SYS_CLOCK_READ`** stores microseconds: `USER_CLOCK_MONOTONIC` (0)
+  since boot, `USER_CLOCK_REALTIME` (1) UTC since 1970 (`USER_ENODEV` until
+  the time is known), `USER_CLOCK_PROCESS` (2) the process's CPU time,
+  `USER_CLOCK_THREAD` (3) the thread's. A program can read the monotonic
+  clock without a call: it is the CPU's counter (the generic timer's
+  virtual count on ARM, the shifted TSC on x64 and x86) through
+  `user_timer_us`.
+- **`SYS_RANDOM_READ`** fills up to 256 bytes from the kernel's generator
+  and may return fewer. `USER_EAGAIN`: call again; `USER_ENODEV`: the
+  device has no working entropy source.
+
+## Threads
+
+A process has up to 64 threads (`USER_THREAD_MAX`). The first has id 1.
+
+| No. | Call | Arguments | Result |
+| --- | --- | --- | --- |
+| 3 | `SYS_THREAD_CREATE` | `struct user_thread_start *` | the new thread's id |
+| 4 | `SYS_THREAD_EXIT` | | does not return |
+| 5 | `SYS_THREAD_TLS` | thread pointer, completion word or 0 | 0 |
+| 6 | `SYS_THREAD_SLEEP` | microseconds | 0 |
+| 7 | `SYS_THREAD_WAIT` | word, expected, timeout in µs | 0 |
+| 8 | `SYS_THREAD_WAKE` | word, count | threads woken |
+| 9 | `SYS_THREAD_SUSPEND` | id, `struct user_thread_context *` or 0 | 0 |
+| 10 | `SYS_THREAD_RESUME` | id | 0 |
+
+- **`SYS_THREAD_CREATE`** takes `entry`, `argument` (the new thread's first
+  argument register), `stack` (its lowest address) and `size` (aligned to
+  `USER_STACK_ALIGN`, 4 KiB to 4 MiB, writable memory the caller mapped),
+  `tls` (the thread pointer, or 0) and `completion` (a word's address, or
+  0). The kernel stores the id in the completion word before the thread
+  runs, and when the thread exits stores 0 there and wakes the word's
+  waiters. `USER_EAGAIN`: no thread is left.
+- **`SYS_THREAD_EXIT`** ends the calling thread, which is gone at once:
+  there is nothing to join in the kernel and no result to collect. Whoever
+  waits for a thread waits on its completion word. The process ends with
+  its last thread.
+- **`SYS_THREAD_TLS`** sets the caller's thread pointer (TPIDRURO on ARM32,
+  TPIDR_EL0 on arm64, the FS base on x64, the GS base on x86) and, if
+  given, its completion word.
+- **`SYS_THREAD_SLEEP`** sleeps for at most 1,000,000 µs; more is
+  `USER_EINVAL`. 0 gives up the rest of the thread's 5 ms slice.
+- **`SYS_THREAD_WAIT`** is a futex wait: the thread sleeps while the
+  aligned 32-bit word holds `expected`. 0 once woken, `USER_EAGAIN` if the
+  word differed, `USER_ETIMEDOUT` after the timeout (at once for 0;
+  `USER_THREAD_WAIT_FOREVER`, `0xffffffff`, never). **`SYS_THREAD_WAKE`**
+  wakes up to `count` of a word's waiters.
+- **`SYS_THREAD_SUSPEND`** stops another thread until as many
+  **`SYS_THREAD_RESUME`** calls (it nests 16 deep, then `USER_EAGAIN`).
+  Given a context's address, it fills in the registers the thread stopped
+  with; a garbage collector scans them. Neither call takes the caller
+  itself (`USER_EDEADLK`).
+
+## Memory
+
+Sizes are in pages. Permissions are `USER_MEMORY_READ` (1),
+`USER_MEMORY_WRITE` (2) and `USER_MEMORY_EXEC` (4): 0 for no access,
+otherwise with read; write with exec only in the engine's JIT window, which
+apps do not have.
+
+| No. | Call | Arguments | Result |
+| --- | --- | --- | --- |
+| 11 | `SYS_MEMORY_MAP` | lower, upper, pages, flags | the address |
+| 12 | `SYS_MEMORY_PROTECT` | address, pages, permissions | 0 |
+| 13 | `SYS_MEMORY_UNMAP` | address, pages | 0 |
+| 14 | `SYS_MEMORY_DISCARD` | address, pages | 0 |
+| 15 | `SYS_MEMORY_CHECK` | address, pages | 0 if all are mapped |
+| 16 | `SYS_MEMORY_INFO` | `struct user_memory_info *` | 0 |
+
+- **`SYS_MEMORY_MAP`** maps private zeroed memory inside [lower, upper) of
+  the heap. A range exactly the mapping's size places it there, where
+  nothing may be mapped yet; a wider one, such as the whole heap, places it
+  at the lowest fit. Its flags are the permissions and, from bit 8
+  (`USER_MEMORY_ALIGN_SHIFT`), log2 of an alignment in pages, up to 18
+  (`USER_MEMORY_ALIGN_MAX`, 1 GiB). `USER_ENOMEM`: no room.
+- **`SYS_MEMORY_PROTECT`**, **`SYS_MEMORY_UNMAP`** and
+  **`SYS_MEMORY_DISCARD`** take mapped heap pages only. Discard gives the
+  pages' RAM back; they read as zero when next touched. The three pause the
+  process's other threads for a moment, and a large unmapping returns once
+  it is done but frees its pages a few at a time.
+- **`SYS_MEMORY_INFO`** fills `page_size`, `current_pages` and `peak_pages`
+  (committed), `quota_pages` and `available_pages` (the lesser of the quota
+  left and free RAM).
+
+## Files
+
+A path is absolute and canonical (no `.` or `..`, no empty part, no
+trailing `/`), 1 to 127 bytes (`USER_PATH_MAX`). Anything else is
+`USER_EINVAL`.
+
+| Path | |
+| --- | --- |
+| `/data` | The process's own files, on the data volume. An app's is `/profiles/apps/<id>` there; all web pages share one. |
+| `/tmp` | The same profile on the RAM volume, emptied at boot. |
+| `/bin`, `/apps`, `/fonts`, `/certs` | The system's resources, read-only (`USER_EROFS` on any change). |
+
+A process has 64 handles (`USER_FILE_HANDLE_MAX`), numbered from 1, for
+files and directories together. A file holds at most 32 MiB. A handle has
+no offset: every read and write names its own.
+
+| No. | Call | Arguments | Result |
+| --- | --- | --- | --- |
+| 17 | `SYS_FILE_OPEN` | path, length, flags | a handle |
+| 18 | `SYS_FILE_CLOSE` | handle | 0 |
+| 19 | `SYS_FILE_READ` | handle, buffer, size, offset | bytes read, 0 at the end |
+| 20 | `SYS_FILE_WRITE` | handle, data, size, offset | bytes written |
+| 21 | `SYS_FILE_SIZE` | handle | the size |
+| 22 | `SYS_FILE_TRUNCATE` | handle, size | 0 |
+| 23 | `SYS_FILE_SYNC` | handle | 0 |
+| 24 | `SYS_FILE_NEXT` | handle, `struct user_file_entry *` | 1, or 0 at the end |
+| 25 | `SYS_PATH_INFO` | path, length, `struct user_path_info *` | 0 |
+| 26 | `SYS_PATH_MKDIR` | path, length | 0 |
+| 27 | `SYS_PATH_REMOVE` | path, length | 0 |
+| 28 | `SYS_PATH_RENAME` | path, length, new path, its length | 0 |
+| 29 | `SYS_PATH_LOCK` | path, length, 1 or 0 | 0 |
+| 30 | `SYS_VOLUME_INFO` | path, length, `struct user_volume_info *` | 0 |
+
+- **`SYS_FILE_OPEN`** flags: `USER_FILE_READ` (1), `USER_FILE_WRITE` (2),
+  `USER_FILE_CREATE` (4), `USER_FILE_EXCLUSIVE` (8, with create:
+  `USER_EEXIST` if it is there), `USER_FILE_TRUNCATE` (16),
+  `USER_FILE_DIRECTORY` (32, with read alone: a handle for
+  `SYS_FILE_NEXT`). 0 means read. Create, exclusive and truncate need
+  `USER_FILE_WRITE`. `USER_EMFILE`: no handle is left.
+- **`SYS_FILE_READ`** and **`SYS_FILE_WRITE`** move at most 65,536 bytes
+  (`USER_FILE_IO_MAX`; a larger size is `USER_EINVAL`) at the offset given,
+  which for a write may lie beyond the end. `USER_FILE_END` (`0xffffffff`)
+  as a write's offset appends, wherever the end is by then.
+- **`SYS_FILE_SYNC`** makes a `/data` file's contents durable; so does
+  closing it.
+- **`SYS_FILE_NEXT`** returns a directory's entries one by one: `type`
+  (`USER_PATH_FILE` 1, `USER_PATH_DIRECTORY` 2), `size` and `name`. There
+  are no `.` and `..` entries. **`SYS_PATH_INFO`** fills the same type and
+  size for a path.
+- **`SYS_PATH_REMOVE`** removes a file or an empty directory
+  (`USER_ENOTEMPTY`). **`SYS_PATH_RENAME`** moves within one volume
+  (`USER_EXDEV`) and replaces a file of the new name. Neither takes `/data`
+  or `/tmp` itself (`USER_EBUSY`).
+- In `/tmp` a removed or replaced file stays readable through its open
+  handles; in `/data` they then fail with `USER_EIO`.
+- **`SYS_PATH_LOCK`** takes (1) or releases (0) a lock on a `/data` or
+  `/tmp` path against other processes: `USER_EBUSY` while another holds
+  it, `USER_EAGAIN` beyond four locks a process. Releasing commits the
+  holder's writes; taking shows it what others wrote. It matters only where
+  processes share a profile, as web pages do.
+- **`SYS_VOLUME_INFO`** fills `block_size`, `blocks`, `free_blocks`,
+  `name_max` and `read_only` for the volume a path is on.
+
+## Network
+
+TCP connections out, by host name or dotted address. Every call returns at
+once. A process has up to 8 connections (`USER_NET_HANDLE_MAX`), fewer
+while many programs use the network.
+
+| No. | Call | Arguments | Result |
+| --- | --- | --- | --- |
+| 31 | `SYS_NET_INFO` | `struct user_net_info *` | 0 |
+| 32 | `SYS_NET_OPEN` | host, length, port | a handle |
+| 33 | `SYS_NET_CLOSE` | handle | 0 |
+| 34 | `SYS_NET_READ` | handle, buffer, size | bytes read, 0 at the end |
+| 35 | `SYS_NET_WRITE` | handle, data, size | bytes taken |
+| 36 | `SYS_NET_STATUS` | handle, `struct user_net_status *` | 0 |
+
+- **`SYS_NET_INFO`**: `flags` (`USER_NET_DEVICE` 1, `USER_NET_LINK` 2,
+  `USER_NET_ADDRESS` 4), `mtu`, packet counts, and the IPv4 address, mask,
+  gateway, DNS server and MAC address.
+- **`SYS_NET_OPEN`** starts a lookup and a connection. The host is up to
+  253 letters, digits, hyphens and dots (`USER_NET_HOST_MAX`).
+  `USER_ENETDOWN`: no network; `USER_EAGAIN`: the process's share is in
+  use, try later; `USER_EMFILE`: it has all 8.
+- **`SYS_NET_STATUS`**: `state` (`USER_NET_CONNECTING` 1,
+  `USER_NET_CONNECTED` 2, `USER_NET_FAILED` 3), `flags`
+  (`USER_NET_READ_EOF` 1), `readable` and `writable` bytes, and `error`, a
+  `USER_E*` value once failed.
+- **`SYS_NET_READ`** and **`SYS_NET_WRITE`** move at most 4,096 bytes
+  (`USER_NET_IO_MAX`; a larger size is `USER_EINVAL`) and may move fewer. `USER_EAGAIN`: not connected yet,
+  nothing to read, or no room to write. Data already received is still
+  read after the other side closed or the connection failed; then 0, or the
+  failure's error.
+- TLS is not the kernel's: a program links mbedTLS and verifies against
+  `/certs`.
+
+## Surface and events
+
+A process draws one surface: `surface_width` pixels wide (640 to 1152, 853
+on a 16:9 screen, fixed for the boot; the start block has it) and 432 tall
+(`USER_SURFACE_HEIGHT`), under the desktop's top bar. Pixels are 32-bit
+`0x00RRGGBB`, top row first, rows the surface's width apart. The kernel
+keeps its own copy of what was presented, and scales it to the screen.
+
+| No. | Call | Arguments | Result |
+| --- | --- | --- | --- |
+| 37 | `SYS_SURFACE_PRESENT` | `struct user_surface_frame *` | 0 |
+| 38 | `SYS_SURFACE_KEYBOARD` | 1 or 0 | 0 |
+| 39 | `SYS_EVENT_READ` | `struct user_event *`, count, timeout in µs | events stored |
+| 40 | `SYS_HAPTIC_TAP` | | 0 |
+
+- **`SYS_SURFACE_PRESENT`** shows a frame: `pixels`, always the address of
+  a whole surface's buffer, and up to 12 rectangles of it
+  (`USER_SURFACE_RECT_MAX`), which the kernel reads at their places in the
+  buffer. Before them comes one optional scroll: the kept pixels inside
+  `scroll.rect` move by (`dx`, `dy`), each smaller than the rectangle, and
+  the rectangles then patch what the move exposed. A zero scroll rectangle
+  means none, and a frame with neither a scroll nor rectangles shows the
+  whole surface. The whole frame is checked before anything changes.
+- A process's first frame must be the whole surface. Rectangles lie inside
+  the surface and are not empty (`USER_EINVAL`).
+- **`SYS_SURFACE_KEYBOARD`** asks for the touch keyboard (1) or puts it
+  away (0). While it is up, 218 rows of the surface show above it; a
+  surface event tells.
+- **`SYS_EVENT_READ`** stores up to `count` waiting events and returns how
+  many. With none waiting it returns 0 at once for a timeout of 0, and
+  otherwise waits for the first event, for at most the timeout
+  (`USER_THREAD_WAIT_FOREVER`: for as long as it takes). The queue holds
+  128. Only the program on screen gets input, and never what the top bar or
+  the touch keyboard's own keys take.
+- **`SYS_HAPTIC_TAP`** buzzes a phone's vibrator, once for each press the
+  program was sent, up to 250 ms after it. `USER_EAGAIN`: no press waits.
+
+`struct user_event` is `type`, `flags`, `modifiers`, `code`, `x`, `y`,
+`delta_x`, `delta_y`:
+
+| Type | Meaning |
+| --- | --- |
+| `USER_EVENT_POINTER` (1) | A finger or the mouse at (`x`, `y`) on the surface. `code` 1: pressed, 2: released, 0: moved. `flags` has `USER_EVENT_DOWN` while it is down. `USER_EVENT_CANCEL`: the gesture ended without a release (it left the surface); drop it. Moves in a row replace each other in the queue. |
+| `USER_EVENT_KEY` (2) | A key of a keyboard or the touch keyboard. `code` is its physical key number, as Linux's input codes (28 Enter, 30 A). `flags`: `USER_EVENT_DOWN` for a press, with `USER_EVENT_REPEAT` when held; neither for a release. The kernel maps no layout: the program does. |
+| `USER_EVENT_WHEEL` (3) | Wheel steps `delta_x`, `delta_y` (up is positive) at (`x`, `y`). |
+| `USER_EVENT_FOCUS` (4) | The program gained (`USER_EVENT_FOCUSED` in `flags`) or lost the keyboard. |
+| `USER_EVENT_RESET` (5) | Input was lost (a full queue, the keyboard put away): no key or button is down any more. |
+| `USER_EVENT_SURFACE` (6) | What the surface is now: `x` is its width and `y` the rows in view, 432, 218 above the touch keyboard, or 0 while the surface is not on screen, when a program may skip drawing. A process's first event is one, and another comes whenever any of this changes; it is never lost to a full queue. |
+| `USER_EVENT_COMMAND` (7) | A web page's: [`SYS_BROWSER_COMMAND`](#system-programs) has a command. |
+
+`modifiers` holds `USER_KEY_SHIFT` (1), `USER_KEY_CTRL` (2), `USER_KEY_ALT`
+(4), `USER_KEY_META` (8) and `USER_KEY_CAPS_LOCK` (16).
+
+## Audio
+
+One output stream a process, of interleaved signed 16-bit stereo frames at
+48,000 Hz (`USER_AUDIO_RATE`); the kernel mixes the streams of up to 8
+processes. A stream starts empty at the process's first write or pause and
+lasts until it is closed.
+
+| No. | Call | Arguments | Result |
+| --- | --- | --- | --- |
+| 41 | `SYS_AUDIO_WRITE` | frames, their count | frames taken |
+| 42 | `SYS_AUDIO_PAUSE` | 1 or 0 | 0 |
+| 43 | `SYS_AUDIO_FLUSH` | | 0 |
+| 44 | `SYS_AUDIO_STATUS` | `struct user_audio_status *` | 0 |
+| 45 | `SYS_AUDIO_CLOSE` | | 0 |
+
+- **`SYS_AUDIO_WRITE`** queues frames and returns how many it took, 0 while
+  the queue (about 0.5 s) is full. It never waits. `USER_EAGAIN`: 8
+  processes have streams.
+- **`SYS_AUDIO_PAUSE`** holds (1) or resumes (0) the stream; a stream that
+  starts with a pause starts held. **`SYS_AUDIO_FLUSH`** drops the queued
+  frames.
+- **`SYS_AUDIO_STATUS`**: `played`, `queued`, `capacity`, `latency` (frames
+  from the queue to the ear), `flags` (`USER_AUDIO_DEVICE`: something
+  plays) and `display_us`. Without a stream it reports the device's
+  figures.
+- **`SYS_AUDIO_CLOSE`** ends the stream.
+
+Without an audio device a stream plays silently at the same rate, so
+`played` is a clock either way: `played - latency` frames have been heard.
+
+## GPU
+
+| No. | Call | Arguments | Result |
+| --- | --- | --- | --- |
+| 46 | `SYS_GPU` | operation, address or handle | by operation |
+
+`USER_GPU_INFO` (0) returns which driver the device has: 0 none,
+`USER_GPU_ADRENO` (1) on the phones. The other operations carry their
+driver's name: Adreno buffers and checked command jobs
+(`USER_GPU_ADRENO_STATUS` to `USER_GPU_ADRENO_WAIT`, 1-5). They exist for
+Mesa, which the engine links for WebGL; `include/user_abi.h` specifies them
+and [GPU](gpu.md) explains them. Without a GPU they return `USER_ENODEV`.
+
+## System programs
+
+| No. | Call | Arguments | Result |
+| --- | --- | --- | --- |
+| 47 | `SYS_UPDATE` | operation, address, size | by operation |
+| 48 | `SYS_BROWSER_COMMAND` | `struct user_browser_command *` | 1, or 0 for none |
+| 49 | `SYS_BROWSER_STATE` | `struct user_browser_state *` | 0 |
+
+- **`SYS_UPDATE`** installs system updates and app packages, lists and
+  removes apps, and restarts the device. Only the system's updater may call
+  it; any other process gets `USER_ENOSYS`. Its operations are in
+  `include/user_abi.h`.
+- **`SYS_BROWSER_COMMAND`** hands a web page what the desktop asked of it:
+  `USER_BROWSER_NAVIGATE` with an address. A command event says when one
+  waits. **`SYS_BROWSER_STATE`** tells the desktop the page's address and
+  title for the top bar and its card. An app's title is its name, whatever
+  it reports.
+
+# Part 2: writing an app
+
+A native app is a C program built with the SOS2 SDK: Newlib's C library, a
+POSIX subset over the calls above (`libsos2.a`), and a few SOS2 headers. It
+owns the surface below the top bar, reads events, and keeps its files in
+its own `/data`.
+
+## An app's files
+
+An app is a directory `apps/<id>/`. The id, 1 to 15 lowercase letters,
+digits and hyphens, also names its profile.
+
+| File | |
+| --- | --- |
+| `app.json` | `{"name": "Calculator"}`: the name under its icon, 1 to 12 printable ASCII characters. Optionally `"libraries": ["terminal"]`, SDK libraries to link: `terminal` (the [terminal](#sos2terminalh)), `mbedtls`, `mbedx509`, `mbedcrypto`, or any other in the SDK's `lib`. |
+| `icon.txt` | Square pixel art, scaled to 48 × 48. `color <character> <RRGGBB>` lines name the colours, `.` is transparent, `# ` starts a comment, and the other lines are the rows. Their count must divide 48. |
+| `*.c` | The program. Every C file in the directory is compiled, with `-Wall -Wextra -Werror`, together with the desktop's drawing code. |
+
+## Building and installing
+
+```sh
+make engine    # builds the SDK, then every app into the resource bundle
+make run       # QEMU: the apps are in the dock
+make redmi2    # also writes build/apps-arm32/<id>.sos2app and index.txt
+make publish   # uploads the packages for the updater
+```
+
+- QEMU's bundle builds the apps in (`/apps/<id>/program`, `icon`, `name`).
+- A device's image builds in none. Its target writes packages,
+  `<id>.sos2app` (`include/app_store.h`: a header, the icon and the
+  program, just under 3 MiB at most), and the updater's **INSTALL**, **UPDATE** and
+  **REMOVE** manage them. Removing an app deletes its files.
+- Each architecture has its own packages, since a program is machine code
+  for one ABI. An app built for another `USER_ABI_VERSION` stays listed
+  but does not start until it is updated.
+- The dock holds ten apps.
+
+## How an app runs
+
+- Tapping its icon starts the app, or shows it again if it runs: there is
+  one instance. **Home** shows the desktop and leaves it running;
+  **Close** ends it. Returning from `main`, `exit` and a fault end it too.
+- `main` gets `argc` 1 and no arguments. The environment is `HOME=/data`,
+  `TMPDIR=/tmp`, `LANG=C`. The working directory starts at `/`.
+- Nothing is saved for the app when it ends. An app in the background is
+  not stopped: it keeps running until closed, and a surface event with no
+  rows in view tells it that it is off the screen. Standby freezes it.
+- What it prints to `stdout` and `stderr` goes nowhere, and `stdin` is at
+  its end. An app shows things by drawing.
+- The usual shape is one loop: wait for events, draw what changed, present
+  it. The wait is the event read itself, so an idle app does not run at
+  all. Network and audio calls never wait, so one thread can serve the
+  screen, the network and sound: a program with those to serve gives the
+  read a timeout instead.
+
+## A first app
+
+```c
+#include <sos2.h>
+#include <sos2/graphics.h>
+
+static uint32_t pixels[USER_SURFACE_WIDTH_MAX * USER_SURFACE_HEIGHT];
+
+int main(void) {
+    unsigned width = sos2_surface_width();
+    struct framebuffer screen = {.pixels = pixels, .width = width,
+                                 .height = USER_SURFACE_HEIGHT, .stride = width * 4,
+                                 .format = PIXEL_ARGB8888};
+    gfx_rect(&screen, 0, 0, (int)width, USER_SURFACE_HEIGHT, 0x17232c);
+    gfx_text(&screen, 16, 16, "Tap anywhere", 3, 0xf1f5f6);
+    sos2_surface_present(pixels, 0, 0, 0); /* the first frame is whole */
+    for (;;) {
+        struct user_event events[16];
+        int count = sos2_event_read(events, 16, USER_THREAD_WAIT_FOREVER);
+        for (int i = 0; i < count; ++i) {
+            if (events[i].type != USER_EVENT_POINTER || events[i].code != 1) continue;
+            (void)sos2_haptic_tap();
+            gfx_rect(&screen, events[i].x - 4, events[i].y - 4, 8, 8, 0x61e0bd);
+            /* The rows that changed, as one rectangle of the same buffer. */
+            uint32_t top = events[i].y < 4 ? 0 : (uint32_t)events[i].y - 4;
+            struct user_surface_rect rows = {0, top, width, USER_SURFACE_HEIGHT - top};
+            if (rows.height > 8) rows.height = 8;
+            sos2_surface_present(pixels, 0, &rows, 1);
+        }
+    }
+}
+```
+
+`apps/calculator` is a complete small app in this shape, and `apps/rabbit`
+one on the terminal library.
+
+## `<sos2.h>`
+
+An app's whole system interface: its surface, its events, sound and the
+network. Files, time, memory and threads are [the C library's](#the-c-library).
+It also brings in `user_abi.h` for the structures and constants.
+
+- A function is its system call's name in lower case: `SYS_NET_OPEN` is
+  `sos2_net_open`.
+- A function returns 0 or more, or a negative `errno` value such as
+  `-EAGAIN`. None sets `errno`.
+
+| Function | |
+| --- | --- |
+| `unsigned sos2_surface_width(void)` | The surface's width in pixels; its height is `USER_SURFACE_HEIGHT`. From the start block: no call. |
+| `int sos2_surface_present(pixels, scroll, rects, count)` | Shows the buffer at `pixels`: with `count` rectangles (12 at most) only those, with a scroll (or `NULL`) the rows it moved first, with neither the whole surface. See [`SYS_SURFACE_PRESENT`](#surface-and-events). |
+| `int sos2_surface_keyboard(int wanted)` | Raises or lowers the touch keyboard. A surface event follows when the rows in view change. |
+| `int sos2_event_read(struct user_event *events, unsigned count, uint32_t timeout_us)` | Stores up to `count` events and returns how many. With none waiting: 0 at once for a timeout of 0, else it waits up to `timeout_us`, or for `USER_THREAD_WAIT_FOREVER` until one arrives. |
+| `int sos2_haptic_tap(void)` | A buzz for a press on one of the app's own buttons; `-EAGAIN` when no press waits. |
+| `int sos2_audio_write(const int16_t *frames, unsigned count)` | Queues stereo frames at 48 kHz and returns how many it took, fewer or 0 while the queue is full. The first write or pause starts the stream. |
+| `int sos2_audio_pause(int paused)` | Holds or resumes the stream. |
+| `int sos2_audio_flush(void)` | Drops the queued frames. |
+| `int sos2_audio_status(struct user_audio_status *)` | What has played and what waits; see [Audio](#audio). |
+| `int sos2_audio_close(void)` | Ends the stream. |
+| `int sos2_net_info(struct user_net_info *)` | Whether there is a network, and its addresses. |
+| `int sos2_net_open(const char *host, unsigned port)` | A handle at once; ask its status until it is connected or failed. |
+| `int sos2_net_close(int handle)` | Closes the connection. |
+| `int sos2_net_read(int handle, void *, size_t)` | Bytes read, 0 at the end. `-EAGAIN`: nothing yet. |
+| `int sos2_net_write(int handle, const void *, size_t)` | Bytes taken, up to 4,096. `-EAGAIN`: try later. |
+| `int sos2_net_status(int handle, struct user_net_status *)` | Connecting, connected or failed; bytes readable and writable. |
+
+Network handles are not file descriptors: there are no BSD sockets, no
+`select`, no listening. `<arpa/inet.h>` has only the byte-order and address
+text helpers. A program that waits for the network reads events with a
+timeout of a few milliseconds and asks again.
+
+## `<sos2/graphics.h>`
+
+An app draws into its own buffer and presents it. The header declares the
+desktop's drawing code (`kernel/graphics.c`, linked into every app):
+
+| Function | |
+| --- | --- |
+| `gfx_rect(fb, x, y, w, h, color)` | A filled rectangle, clipped to the buffer. |
+| `gfx_text(fb, x, y, text, scale, color)` | Text in the desktop's 5 × 7 font, each pixel `scale` wide; a character advances 6 × `scale`. |
+| `gfx_text_width(text, scale)` | The width `gfx_text` inks, to centre a label. |
+| `gfx_text_within(fb, x, y, text, scale, color, width)` | One line, cut to what fits `width`. |
+| `gfx_image(fb, x, y, width, height, pixels)` | An ARGB image; alpha below 128 is transparent. |
+
+Describe the buffer with a `struct framebuffer` of the surface's width,
+`USER_SURFACE_HEIGHT` rows, a stride of four times the width and
+`PIXEL_ARGB8888`, as in the example. Colours are `0xRRGGBB`. Anything else
+an app draws itself: the buffer is plain memory.
+
+## `<sos2/terminal.h>`
+
+The `terminal` library (`sdk/terminal`, `libterminal.a`) turns the surface
+into a text terminal of 12 × 18 pixel cells, 24 rows, in 16 colours, with
+the keyboard and the pointer. Rabbit and Filer are built on it. Files,
+connections and time stay the C library's and `<sos2.h>`'s.
+
+| Group | Functions |
+| --- | --- |
+| Start | `term_start()` before anything else. |
+| Keys | `term_getchar()` waits for a key; `term_keyboard()` returns one or -1. Both give ASCII or `TERM_KEY_*` codes (arrows, Home, End, Page Up and Down, Delete, Ctrl-C and others) from a US layout, and keep the touch keyboard up unless `term_touch_keyboard(0)`. |
+| Pointer | `term_mouse(&x, &y)` returns the buttons (a finger is the left one). With `term_gestures(1)`, taps and scrolls arrive as `TERM_KEY_TAP` (at `term_tap`'s cell), `TERM_KEY_SCROLL_UP`, `TERM_KEY_SCROLL_DOWN` and `TERM_KEY_RESIZE`. |
+| Text | `term_size(&cols, &rows)`, `term_visible_rows()`, `term_color(fg, bg)` (`TERM_COLOR_*`), `term_cursor(col, row)`, `term_clear(row)`, `term_putchar`, `term_putchar_at`, `term_print`, `term_print_at`. |
+| Pixels | `term_display(&width, &height)` and `term_fill(x, y, w, h, rgb)` draw under the cells. |
+| Long work | Between `term_run(1)` and `term_run(0)` Ctrl-C sets `term_stop`; call `term_poll()` now and then to show output and read input. |
+
+## The C library
+
+Newlib's C library and `libm` are there whole: `stdio`, `stdlib`, `string`,
+`math`, `time` and the rest. The SDK adds this POSIX subset. It is a source
+interface, not Linux's ABI: there are no processes to start, no signals, no
+pipes, no sockets and no dynamic loading (`dlopen` always fails).
+
+| Area | Works | Notes |
+| --- | --- | --- |
+| Files | `open`, `close`, `read`, `write`, `pread`, `pwrite`, `lseek`, `fstat`, `stat`, `lstat`, `fsync`, `ftruncate`, `sync`, `dup`, `dup2`, `fcntl` (`F_DUPFD`, `F_GETFD`, `F_SETFD`, `F_GETFL`), and `fopen` and the rest of `stdio` over them | 64 open files and directories. `open` takes `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`, `O_DIRECTORY`, `O_CLOEXEC`; other flags fail with `ENOTSUP`. Files are at most 32 MiB. The library keeps each descriptor's offset, so `lseek` makes no call except from the end, and `pread` and `pwrite` make one. |
+| Paths | `mkdir`, `rmdir`, `unlink`, `rename`, `access`, `realpath`, `chdir`, `getcwd`, `statvfs`, `opendir`, `readdir`, `closedir` | Relative paths and `.`/`..` are resolved by the library; a path is at most 127 bytes once absolute. No links, owners or modes: `link` and `readlink` fail. |
+| Time | `clock_gettime` and `clock_getres` (`CLOCK_MONOTONIC`, `CLOCK_REALTIME`, `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`), `gettimeofday`, `time`, `nanosleep`, `usleep`, `sleep`, `times`, `getrusage` | The wall clock is UTC, with no time zones, and fails with `ENODEV` until the device has learned the time. Microsecond resolution. |
+| Memory | `malloc` and family, `posix_memalign`, `mmap`, `munmap`, `mprotect`, `madvise(MADV_DONTNEED)`, `msync`, `mincore` | `mmap` is private only: anonymous memory (`MAP_ALIGNED(n)` aligns it to 2^n bytes), or a file read into memory. No `MAP_SHARED`, no `MAP_FIXED`; an address is a hint. `malloc`'s own area is 48 MiB on the 32-bit systems, 512 MiB on the others, and never shrinks. |
+| Threads | `pthread_create`, `join`, `detach`, `exit`, `self`, `once`, attributes (stack, stack size, detach state), keys (64), mutexes (recursive or not; `timedlock`), condition variables (with `pthread_condattr_setclock`), read-write locks, barriers; `<semaphore.h>`; `sched_yield`; C11 `_Thread_local` | A stack is 512 KiB unless set, 4 MiB at most, with guard pages. 64 threads at once. No cancellation, and `pthread_sigmask` does nothing. |
+| Other | `getentropy` (256 bytes a call), `sysconf` (page size, CPUs, open files, threads, memory), `getpid`, `poll`, `isatty`, `abort`, `exit` and `atexit` | `poll` reports every open descriptor ready and otherwise only sleeps. `syslog` discards. `getuid` and its kin return 0. |
+
+C++ (libstdc++ with exceptions, threads and thread-local storage) is part
+of the SDK, through `sdk/sos2-<arch>.cmake`, and the engine uses it; the
+app builder compiles C sources only.
+
+## `<sos2/system.h>`
+
+What the engine, the updater and libraries such as Mesa and SQLite use
+beneath the C library. An app has no use for it unless it brings such a
+library. Its functions follow `<sos2.h>`'s rules.
+
+| Function | |
+| --- | --- |
+| `const struct user_start *sos2_start(void)` | The [start block](#a-process). |
+| `int sos2_memory_info(struct user_memory_info *)` | The process's memory and what is left. |
+| `void sos2_memory_sync(const void *code, size_t size)` | Makes code just written visible to every CPU, for a JIT (64-bit systems only). |
+| `int sos2_thread_wait(uint32_t *word, uint32_t expected, uint32_t timeout_us)` | Futex wait: 0, `-EAGAIN` or `-ETIMEDOUT`. |
+| `int sos2_thread_wake(uint32_t *word, unsigned count)` | Wakes a word's waiters. |
+| `int sos2_thread_suspend(pthread_t, struct user_thread_context *)`, `int sos2_thread_resume(pthread_t)` | Stop another thread, with its registers if a context is given, and let it go on. |
+| `int sos2_path_lock(const char *path, int locked)` | [`SYS_PATH_LOCK`](#files). |
+| `int sos2_path_absolute(const char *path, char out[USER_PATH_MAX + 1])` | A path made absolute and canonical, as the C library does before every file call. |
+| `int sos2_gpu(unsigned operation, uintptr_t argument)` | [`SYS_GPU`](#gpu). |
+| `int sos2_update(unsigned operation, void *data, uint32_t size)` | [`SYS_UPDATE`](#system-programs), the updater's. |
+| `int sos2_browser_command(struct user_browser_command *)`, `int sos2_browser_state(const struct user_browser_state *)` | The engine's; they do nothing for an app. |
+
+`struct sos2_device` with `sos2_device_register` lets a library serve a
+device path such as
+`/dev/dri/renderD128` inside the process (`open`, `ioctl`, `mmap`), which
+is how Mesa finds a DRM device.
+
+## Limits
+
+| | |
+| --- | --- |
+| App id / name | 15 / 12 characters |
+| Icon | 48 × 48 |
+| Package | just under 3 MiB |
+| Apps in the dock | 10 |
+| Surface | 640-1152 × 432 pixels; 218 rows above the touch keyboard |
+| Rectangles a frame | 12 |
+| Queued events | 128 |
+| Memory | 544 MiB (32-bit), 1 GiB (64-bit), within free RAM |
+| Threads | 64 |
+| Open files and directories | 64 |
+| Path | 127 bytes |
+| File | 32 MiB |
+| One file read or write call | 65,536 bytes (`read` and `write` repeat it) |
+| Connections | 8, TCP out |
+| One network read or write | 4,096 bytes |
+| Audio | one stream, 48 kHz 16-bit stereo, 0.5 s queued |
+| Sleep in one call | 1 s (`nanosleep` repeats it) |
+| Random bytes a call | 256 |

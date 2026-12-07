@@ -7,7 +7,6 @@
 #include "wifi_setup.h"
 #include "net_device.h"
 #include "user_abi.h"
-#include "user_net.h"
 #include "platform.h"
 #include "entropy.h"
 #include "page_alloc.h"
@@ -46,7 +45,7 @@ _Static_assert(sizeof(struct user_net_status) == 20, "native network status ABI"
 
 /* Match advertised credit to the bounded per-socket receive ring. */
 enum {
-    SOCKET_COUNT = 2 * USER_NET_SOCKETS,
+    SOCKET_COUNT = 2 * USER_NET_HANDLE_MAX,
     RECEIVE_BYTES = TCP_WND,
     RANDOM_WORDS = 128,
     /* Words network_random_words leaves for the stack's own draws. */
@@ -193,16 +192,16 @@ static void fail_connection(struct connection *c, int error) {
     detach(c);
     if (c->pcb) tcp_abort(c->pcb);
     c->pcb = 0;
-    c->state = NET_FAILED;
+    c->state = USER_NET_FAILED;
     c->error = error;
 }
 
 static void connection_error(void *argument, err_t error) {
     struct connection *c = argument;
     c->error =
-        error == ERR_RST && c->state == NET_CONNECTING ? USER_ECONNREFUSED : error_code(error);
+        error == ERR_RST && c->state == USER_NET_CONNECTING ? USER_ECONNREFUSED : error_code(error);
     c->pcb = 0;
-    c->state = NET_FAILED;
+    c->state = USER_NET_FAILED;
 }
 
 static err_t receive_data(void *argument, struct tcp_pcb *pcb, struct pbuf *p, err_t error) {
@@ -304,7 +303,7 @@ static err_t connected(void *argument, struct tcp_pcb *pcb, err_t error) {
         fail_connection(c, error_code(error));
         return ERR_ABRT;
     }
-    c->state = NET_CONNECTED;
+    c->state = USER_NET_CONNECTED;
     return ERR_OK;
 }
 
@@ -315,7 +314,7 @@ static void resolved(const char *name, const ip_addr_t *address, void *argument)
         if (dns_jobs[i].handle == handle) dns_jobs[i].handle = 0;
     struct connection *c = &connections[handle % SOCKET_COUNT];
     /* A late DNS callback cannot attach to a closed/reused process handle. */
-    if (c->handle != handle || c->state != NET_CONNECTING) return;
+    if (c->handle != handle || c->state != USER_NET_CONNECTING) return;
     if (!address || ip_addr_isany(address) || ip_addr_ismulticast(address) ||
         ip4_addr_get_u32(ip_2_ip4(address)) == 0xffffffffu) {
         fail_connection(c, USER_EHOSTUNREACH);
@@ -444,7 +443,7 @@ void network_poll(void) {
     if (!device.online() && !started) {
         network_time_poll(false, poll_us);
         for (unsigned i = 0; i < SOCKET_COUNT; ++i)
-            if (connections[i].handle && connections[i].state != NET_FAILED)
+            if (connections[i].handle && connections[i].state != USER_NET_FAILED)
                 fail_connection(&connections[i], USER_ENETDOWN);
         return;
     }
@@ -453,7 +452,7 @@ void network_poll(void) {
         if (random_count < 16 + ISN_KEY_WORDS) {
             /* lwIP waits for entropy, but accepted sockets keep their deadline. */
             for (unsigned i = 0; i < SOCKET_COUNT; ++i)
-                if (connections[i].handle && connections[i].state == NET_CONNECTING &&
+                if (connections[i].handle && connections[i].state == USER_NET_CONNECTING &&
                     poll_us >= connections[i].deadline)
                     fail_connection(&connections[i], USER_ETIMEDOUT);
             return;
@@ -500,7 +499,7 @@ void network_poll(void) {
             fail_connection(c, USER_ENETDOWN);
             continue;
         }
-        if (c->state != NET_CONNECTING) continue;
+        if (c->state != USER_NET_CONNECTING) continue;
         if (poll_us >= c->deadline) {
             fail_connection(c, USER_ETIMEDOUT);
             continue;
@@ -553,18 +552,18 @@ void network_close_process(unsigned pid) {
         }
 }
 
-static int connect_to(unsigned pid, struct vm_space *space, user_ptr address, unsigned port) {
-    if (!port || port > 65535) return USER_EINVAL;
+/* SYS_NET_OPEN: the host is size bytes at address, as a path is. */
+static int connect_to(unsigned pid, struct vm_space *space, user_ptr address, user_ptr size,
+                      user_ptr port) {
+    if (!port || port > 65535 || !size || size > USER_NET_HOST_MAX) return USER_EINVAL;
     char host[USER_NET_HOST_MAX + 1];
-    unsigned length = 0, label = 0;
-    for (; length < sizeof(host); ++length) {
-        if (address > (user_ptr)-1 - length ||
-            !vm_copy_from_user(space, host + length, address + length, 1))
-            return USER_EFAULT;
-        char ch = host[length];
-        if (!ch) break;
+    unsigned length = (unsigned)size, label = 0;
+    if (!vm_copy_from_user(space, host, address, length)) return USER_EFAULT;
+    host[length] = 0;
+    for (unsigned i = 0; i < length; ++i) {
+        char ch = host[i];
         if (ch == '.') {
-            if (!label || host[length - 1] == '-') return USER_EINVAL;
+            if (!label || host[i - 1] == '-') return USER_EINVAL;
             label = 0;
             continue;
         }
@@ -573,7 +572,7 @@ static int connect_to(unsigned pid, struct vm_space *space, user_ptr address, un
             return USER_EINVAL;
         if (++label > 63) return USER_EINVAL;
     }
-    if (!length || length == sizeof(host) || host[length - 1] == '-') return USER_EINVAL;
+    if (host[length - 1] == '-') return USER_EINVAL;
     /* The root's dot ("example.com.") names the same host; lwIP would send it
      * as an empty label, in a query no server answers. */
     if (host[length - 1] == '.') host[--length] = 0;
@@ -599,8 +598,8 @@ static int connect_to(unsigned pid, struct vm_space *space, user_ptr address, un
     }
     unsigned share = SOCKET_COUNT / users;
     if (share < 2) share = 2;
-    if (share > USER_NET_SOCKETS) share = USER_NET_SOCKETS;
-    if (own == USER_NET_SOCKETS || generation == 0x07ffffffu) return USER_EMFILE;
+    if (share > USER_NET_HANDLE_MAX) share = USER_NET_HANDLE_MAX;
+    if (own == USER_NET_HANDLE_MAX || generation == 0x07ffffffu) return USER_EMFILE;
     if (own >= share) return USER_EAGAIN;
     for (unsigned i = 0; i < SOCKET_COUNT; ++i)
         if (!connections[i].handle) {
@@ -613,7 +612,7 @@ static int connect_to(unsigned pid, struct vm_space *space, user_ptr address, un
             *c = (struct connection){.handle = (++generation) * SOCKET_COUNT + i,
                                      .pid = pid,
                                      .port = (uint16_t)port,
-                                     .state = NET_CONNECTING,
+                                     .state = USER_NET_CONNECTING,
                                      .deadline = time_us() + 15000000,
                                      .received = received};
             memcpy(c->host, host, length + 1);
@@ -625,12 +624,11 @@ static int connect_to(unsigned pid, struct vm_space *space, user_ptr address, un
 int32_t network_call(unsigned pid, struct vm_space *space, unsigned call, user_ptr a, user_ptr b,
                      user_ptr bytes) {
     if (call == SYS_NET_INFO) {
-        if (b != sizeof(struct user_net_info)) return USER_EINVAL;
         struct user_net_info info = {
             .mtu = 1500, .rx_packets = device.rx_packets, .tx_packets = device.tx_packets};
-        if (device.online()) info.flags |= NET_DEVICE;
-        if (device.link()) info.flags |= NET_LINK;
-        if (addressed()) info.flags |= NET_ADDRESS;
+        if (device.online()) info.flags |= USER_NET_DEVICE;
+        if (device.link()) info.flags |= USER_NET_LINK;
+        if (addressed()) info.flags |= USER_NET_ADDRESS;
         memcpy(info.mac, device.mac, 6);
         if (started) {
             memcpy(info.address, netif_ip4_addr(&interface), 4);
@@ -640,7 +638,7 @@ int32_t network_call(unsigned pid, struct vm_space *space, unsigned call, user_p
         }
         return vm_copy_to_user(space, a, &info, sizeof(info)) ? 0 : USER_EFAULT;
     }
-    if (call == SYS_NET_CONNECT) return connect_to(pid, space, a, (unsigned)b);
+    if (call == SYS_NET_OPEN) return connect_to(pid, space, a, b, bytes);
     struct connection *c = lookup(pid, (uint32_t)a);
     if (!c) return USER_EBADF;
     if (call == SYS_NET_CLOSE) {
@@ -648,20 +646,19 @@ int32_t network_call(unsigned pid, struct vm_space *space, unsigned call, user_p
         return 0;
     }
     if (call == SYS_NET_STATUS) {
-        if (bytes != sizeof(struct user_net_status)) return USER_EINVAL;
         struct user_net_status status = {.state = c->state,
-                                         .flags = c->eof ? NET_READ_EOF : 0,
+                                         .flags = c->eof ? USER_NET_READ_EOF : 0,
                                          .readable = c->count,
                                          .error = c->error};
-        if (c->state == NET_CONNECTED && c->pcb) status.writable = tcp_sndbuf(c->pcb);
+        if (c->state == USER_NET_CONNECTED && c->pcb) status.writable = tcp_sndbuf(c->pcb);
         return vm_copy_to_user(space, b, &status, sizeof(status)) ? 0 : USER_EFAULT;
     }
-    if (call != SYS_NET_SEND && call != SYS_NET_RECV) return USER_ENOSYS;
+    if (call != SYS_NET_WRITE && call != SYS_NET_READ) return USER_ENOSYS;
     if (bytes > USER_NET_IO_MAX) return USER_EINVAL;
     if (!bytes) return 0;
-    if (!vm_accessible(space, b, bytes, call == SYS_NET_SEND ? VM_READ : VM_WRITE))
+    if (!vm_accessible(space, b, bytes, call == SYS_NET_WRITE ? VM_READ : VM_WRITE))
         return USER_EFAULT;
-    if (call == SYS_NET_RECV && c->count) {
+    if (call == SYS_NET_READ && c->count) {
         if (bytes > c->count) bytes = c->count;
         unsigned first = RECEIVE_BYTES - c->head;
         if (first > bytes) first = (unsigned)bytes;
@@ -673,9 +670,9 @@ int32_t network_call(unsigned pid, struct vm_space *space, unsigned call, user_p
         if (c->pcb) tcp_recved(c->pcb, (u16_t)bytes);
         return (int32_t)bytes;
     }
-    if (c->state == NET_FAILED) return c->error;
-    if (c->state != NET_CONNECTED) return USER_EAGAIN;
-    if (call == SYS_NET_RECV) return c->eof ? 0 : USER_EAGAIN;
+    if (c->state == USER_NET_FAILED) return c->error;
+    if (c->state != USER_NET_CONNECTED) return USER_EAGAIN;
+    if (call == SYS_NET_READ) return c->eof ? 0 : USER_EAGAIN;
     if (bytes > tcp_sndbuf(c->pcb)) bytes = tcp_sndbuf(c->pcb);
     if (!bytes) return USER_EAGAIN;
     if (!vm_copy_from_user(space, io_buffer, b, bytes)) return USER_EFAULT;

@@ -2,6 +2,7 @@
 #include "wifi_setup.h"
 #include "remote_desktop.h"
 #include "page_host.h"
+#include "display.h"
 #include "screen_keyboard.h"
 #include "haptics.h"
 #include "platform.h"
@@ -37,7 +38,7 @@ enum {
  * space apart. Remote is the remote desktop's switch (remote_desktop.h):
  * while on, its label shows the password once ready. */
 enum {
-    HEADER_Y = WEB_TOP + DESKTOP_GAP,
+    HEADER_Y = SURFACE_TOP + DESKTOP_GAP,
     TITLE_Y = HEADER_Y + 2,
     STATUS_Y = HEADER_Y + 20,
     STATUS_HEIGHT = 16,
@@ -45,14 +46,14 @@ enum {
     SAVED_Y = HEADER_Y + CONTROL_HEIGHT + DESKTOP_SPACE,
     CARD_HEIGHT = PAGE_CARD_HEIGHT,
     CARD_PITCH = PAGE_CARD_PITCH,
-    PAGING_Y = WEB_TOP + WEB_HEIGHT - DESKTOP_SPACE - CONTROL_HEIGHT,
+    PAGING_Y = SURFACE_TOP + USER_SURFACE_HEIGHT - DESKTOP_SPACE - CONTROL_HEIGHT,
     NOTE_Y = PAGING_Y - DESKTOP_GAP - 7, /* small text, a gap above the buttons */
     LABEL_Y = SAVED_Y,
     FIELD_Y = LABEL_Y + 7 + DESKTOP_GAP,
     ACTION_Y = FIELD_Y + CONTROL_HEIGHT + DESKTOP_SPACE,
     /* Most cards a page shows: the widest desktop's columns in every row
      * above Previous and Next, as without a saved network. */
-    CARDS_MAX = PAGE_CARD_COLUMNS(WEB_WIDTH_MAX) * ((PAGING_Y - SAVED_Y) / CARD_PITCH)
+    CARDS_MAX = PAGE_CARD_COLUMNS(USER_SURFACE_WIDTH_MAX) * ((PAGING_Y - SAVED_Y) / CARD_PITCH)
 };
 
 static unsigned screen_w(void) { return page_host_surface_width(); }
@@ -351,14 +352,14 @@ void desktop_wifi_pointer(const struct pointer_event *event, bool press, bool re
     if (!event->down) pressed = -1;
 }
 
-void desktop_wifi_key(const struct user_input_event *event, char text) {
-    if (!visible || !detail || !(event->flags & INPUT_DOWN)) return;
+void desktop_wifi_key(const struct user_event *event, char text) {
+    if (!visible || !detail || !(event->flags & USER_EVENT_DOWN)) return;
     if (event->code == 28 || event->code == 96) {
         action(CONNECT);
         return;
     }
     if (!editing || security == WIFI_OPEN) return;
-    if (event->code == 30 && (event->modifiers & INPUT_CTRL)) {
+    if (event->code == 30 && (event->modifiers & USER_KEY_CTRL)) {
         all = true;
         redraw_password();
         return;
@@ -531,7 +532,7 @@ void desktop_wifi_render(struct framebuffer *s) {
     if (!visible) return;
     const struct wifi_setup_view *v = wifi_setup_view();
     unsigned w = screen_w();
-    gfx_rect(s, 0, WEB_TOP, w, WEB_HEIGHT, 0x17232c);
+    gfx_rect(s, 0, SURFACE_TOP, w, USER_SURFACE_HEIGHT, 0x17232c);
     if (!detail) {
         gfx_text(s, DESKTOP_MARGIN, TITLE_Y, "WI-FI", 2, 0xf1f5f6);
         const char *remote = remote_desktop_password();

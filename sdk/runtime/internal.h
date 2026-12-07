@@ -1,7 +1,8 @@
 #ifndef SOS2_RUNTIME_INTERNAL_H
 #define SOS2_RUNTIME_INTERNAL_H
 #include <sos2/features.h>
-#include <sos2/services.h>
+#include <sos2.h>
+#include <sos2/system.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <time.h>
@@ -23,15 +24,15 @@
 #endif
 
 static inline sos2_status sos2_map(unsigned pages, unsigned permissions) {
-    return call4(SYS_VM_ALLOC_RANGE, USER_HEAP_BASE, SOS2_BRK_BASE, pages, permissions);
+    return call4(SYS_MEMORY_MAP, USER_HEAP_BASE, SOS2_BRK_BASE, pages, permissions);
 }
 
 struct sos2_thread {
     uint32_t used, tid, completion, detached, joining;
     void *(*entry)(void *);
     void *argument, *result;
-    void *mapping, *tls;
-    unsigned pages, tls_pages;
+    void *mapping, *tls, *stack;
+    unsigned pages, tls_pages, stack_size;
     struct _reent reent;
     const void *keys[SOS2_KEYS];
     uint32_t key_generations[SOS2_KEYS];
@@ -40,6 +41,8 @@ struct sos2_thread {
 struct sos2_lock {
     uint32_t owner, depth, waiters;
 };
+/* The kernel's start block (start.c): sos2_start() without the call. */
+extern const struct user_start *sos2_start_block;
 struct sos2_thread *sos2_self(void);
 void sos2_threads_init(void);
 void sos2_lock(struct sos2_lock *);

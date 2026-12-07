@@ -13,7 +13,6 @@
 #include "PlatformMediaEngineConfigurationFactory.h"
 #include "MediaSourcePrivateClient.h"
 #include "MediaSourcePrivateSOS2.h"
-#include "ProcessCapabilities.h"
 #include "VideoPlaybackQualityMetrics.h"
 #include <wtf/ASCIICType.h>
 #include <wtf/NativePromise.h>
@@ -357,12 +356,11 @@ void MediaPlayerPrivateSOS2::paint(GraphicsContext& context, const FloatRect& re
     context.drawNativeImage(*frame, FloatRect { roundedIntPoint(rect.location()), rect.size() }, source);
 }
 
-// SOS2's CPU compositor gives video a layer and draws the current frame into
-// it (programs/browser/web_compositor.h). WebKit's GPU compositor, which
-// accelerated buffers mean, takes video painted.
+// SOS2's compositor gives video a layer and draws the current frame into it
+// (programs/browser/web_compositor.h).
 bool MediaPlayerPrivateSOS2::supportsAcceleratedRendering() const
 {
-    return !ProcessCapabilities::canUseAcceleratedBuffers();
+    return true;
 }
 
 DestinationColorSpace MediaPlayerPrivateSOS2::colorSpace()

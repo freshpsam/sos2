@@ -113,6 +113,49 @@ Indexes must be integers in range. For `var grid = [[10, 20], [30, 40]];`,
 `array(h, array(w, 0))` shares one row. Create each row separately if its
 elements should change independently.
 
+## Grammar
+
+A source file is a `program` and a prompt entry is a `submission`. `{ x }`
+repeats `x` zero or more times, `[ x ]` makes it optional, and `|` separates
+alternatives.
+
+```text
+program    = { function | import } ;
+submission = { function | import | statement | ";" } ;
+
+function   = "func" name "(" [ name { "," name } ] ")" block ;
+import     = "import" string ";" ;
+block      = "{" { statement } "}" ;
+statement  = "var" name "=" expr ";"
+           | target "=" expr ";"
+           | "return" expr ";"
+           | expr ";"
+           | "if" expr block [ "else" block ]
+           | "while" expr block ;
+target     = name | postfix "[" expr "]" ;
+
+expr       = unary { binary unary } ;
+binary     = "*" | "/" | "%" | "+" | "-" | ">" | ">=" | "<" | "<="
+           | "==" | "!=" | "&&" | "||" ;
+unary      = ( "!" | "-" | "+" ) unary | postfix ;
+postfix    = ( call | primary ) { "[" expr "]" } ;
+call       = name "(" [ expr { "," expr } ] ")" ;
+primary    = integer | float | string | "true" | "false" | "nil"
+           | name | "(" expr ")" | "[" [ expr { "," expr } ] "]" ;
+
+name       = ( letter | "_" ) { letter | digit | "_" } ;
+integer    = digit { digit } ;
+float      = integer [ "." integer ] "f" ;
+string     = '"' { character | escape } '"' ;
+```
+
+Binary operators group by the precedence table above and associate to the
+left. The words `func`, `var`, `if`, `else`, `while`, `return`, `import`,
+`true`, `false`, and `nil` are reserved. A string may span lines.
+
+`return` requires a value and `else` requires a block, so write
+`return nil;` and `else { if ... }`.
+
 ## Built-ins
 
 | Function                          | Result or action                                                                 |
@@ -136,7 +179,7 @@ elements should change independently.
 | `mouse()`                         | Packed pointer state. A finger on the screen is the left button                  |
 | `sleep(ms)`                       | Wait for `ms` milliseconds. Nonpositive durations return immediately             |
 | `ticks()`                         | Milliseconds since boot, wrapping after about 24.9 days                          |
-| `socket("tcp")`                   | Descriptor or `nil`. There are two; `socket("udp")` is always `nil`              |
+| `socket("tcp")`                   | Descriptor or `nil`. There are eight; `socket("udp")` is always `nil`            |
 | `connect(sd, "host:port")`        | `true` when connected, `false` while pending, `nil` on failure                   |
 | `send(sd, text)`                  | `true` on success, `false` on error. May wait                                    |
 | `recv(sd)`                        | Text, `""` if nothing is ready, or `nil` on closure or error                     |
@@ -196,5 +239,6 @@ bounded. Prompt declarations occupy storage until Rabbit closes.
 - **Network.** TCP only, to host names as well as addresses.
 - **Sources.** The interpreter lives in `apps/rabbit/rabbit.c`, and
   `apps/rabbit/main.c` starts the prompt. Rabbit and Filer share the SDK's
-  terminal library (`sdk/console/terminal.c`) for console, keyboard,
-  pointer, file and socket access.
+  terminal library (`sdk/terminal/terminal.c`) for the console, the
+  keyboard and the pointer; files and sockets are the C library's and
+  `<sos2.h>`'s.

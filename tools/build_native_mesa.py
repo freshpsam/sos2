@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build Mesa's EGL, OpenGL ES and its Gallium drivers as static archives for
-SOS2 pages: virgl, with the libdrm shim (sdk/drm) that serves Mesa's
-virtio-gpu render node over SYS_GPU; softpipe, the CPU renderer that WebGL
-falls back to; and on ARM32, freedreno for the phones' Adreno 3xx."""
+SOS2 pages' WebGL: softpipe, the CPU renderer, and on ARM32 freedreno for the
+phones' Adreno 3xx, with the libdrm shim (sdk/drm) that serves its msm render
+node over SYS_GPU."""
 import argparse
 import hashlib
 import json
@@ -27,7 +27,7 @@ OPTIONS = [
     '--buildtype=release', '-Ddefault_library=static', '-Db_staticpic=false',
     '-Dplatforms=', '-Degl-native-platform=surfaceless', '-Degl=enabled', '-Dgles1=disabled', '-Dgles2=enabled',
     '-Dopengl=false', '-Dglx=disabled', '-Dgbm=disabled', '-Dglvnd=disabled', '-Dllvm=disabled',
-    '-Dgallium-drivers=virgl,softpipe' + (',freedreno' if arch.ARCH == 'arm32' else ''), '-Dfreedreno-kmds=msm',
+    '-Dgallium-drivers=softpipe' + (',freedreno' if arch.ARCH == 'arm32' else ''), '-Dfreedreno-kmds=msm',
     '-Dvulkan-drivers=', '-Dvideo-codecs=', '-Dgallium-va=disabled',
     '-Dgallium-rusticl=false', '-Dteflon=false', '-Dmicrosoft-clc=disabled', '-Dmesa-clc=auto',
     '-Dspirv-tools=disabled', '-Dshader-cache=disabled', '-Dzlib=disabled', '-Dzstd=disabled',
@@ -53,11 +53,6 @@ def libraries():
     """Static archives a GLES program links, inside one group."""
     return [BUILD/'src/egl/libEGL.a', BUILD/'src/mesa/glapi/es2api/libGLESv2.a',
             BUILD/'src/gallium/targets/dri'/('libgallium-'+RECORDS['mesa']['version']+'.a'), SHIM/'libdrm.a']
-
-
-def include_directories():
-    """EGL and GLES headers, and the shim's drm_status.h."""
-    return [MESA/'include', ROOT/'sdk/drm']
 
 
 def archive(record):
@@ -116,7 +111,6 @@ def shim():
     run([arch.tool('gcc'), *compile_flags(), '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
          # Mesa's own uapi headers first: freedreno's msm structures must match.
          '-I'+str(MESA/'include/drm-uapi'), '-I'+str(LIBDRM), '-I'+str(LIBDRM/'include/drm'),
-         '-I'+str(MESA/'src/virtio/virtio-gpu'),
          '-c', ROOT/'sdk/drm/drm.c', '-o', SHIM/'drm.o'], 'drm-shim')
     (SHIM/'libdrm.a').unlink(missing_ok=True)
     run([arch.tool('ar'), 'rcs', SHIM/'libdrm.a', SHIM/'drm.o'], 'drm-shim-archive')

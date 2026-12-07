@@ -19,7 +19,6 @@ enum {
     INDEXES = 4,
     NODES = 512,
     NONE = 0xffff,
-    NOT_EMPTY = -39, /* littlefs's LFS_ERR_NOTEMPTY */
 };
 
 _Static_assert(INDEXES * SLOTS * (uint64_t)PAGE == RAMFS_FILE_MAX, "four index pages");
@@ -284,20 +283,14 @@ static void describe(unsigned id, const char *name, struct ramfs_entry *e) {
 
 int ramfs_read_dir(unsigned node, uint64_t *position, struct ramfs_entry *e) {
     if (nodes[node].type != RAMFS_DIR) return USER_ENOTDIR;
-    if (*position < 2) {
-        describe(node, *position ? ".." : ".", e);
-        e->type = RAMFS_DIR;
-        ++*position;
-        return 1;
-    }
-    /* Past 2, the position is 2 plus the serial of the child given last: the
-     * next is the first older one. */
+    /* The position is 0 at the start, then 1 plus the serial of the child
+     * given last: the next is the first older one. */
     unsigned id = nodes[node].child;
-    if (*position > 2)
-        while (id != NONE && nodes[id].serial >= *position - 2) id = nodes[id].sibling;
+    if (*position)
+        while (id != NONE && nodes[id].serial >= *position - 1) id = nodes[id].sibling;
     if (id == NONE) return 0;
     describe(id, nodes[id].name, e);
-    *position = nodes[id].serial + 2;
+    *position = nodes[id].serial + 1;
     return 1;
 }
 
@@ -327,7 +320,7 @@ int ramfs_remove(const char *path) {
     if (err) return err;
     if (p.node == NONE) return USER_ENOENT;
     if (!p.node) return USER_EINVAL;
-    if (nodes[p.node].type == RAMFS_DIR && nodes[p.node].child != NONE) return NOT_EMPTY;
+    if (nodes[p.node].type == RAMFS_DIR && nodes[p.node].child != NONE) return USER_ENOTEMPTY;
     drop(p.node);
     return 0;
 }
@@ -369,7 +362,7 @@ int ramfs_rename(const char *from, const char *to) {
     if (b.node != NONE) {
         if (nodes[b.node].type == RAMFS_DIR) {
             if (nodes[a.node].type != RAMFS_DIR) return USER_EISDIR;
-            if (nodes[b.node].child != NONE) return NOT_EMPTY;
+            if (nodes[b.node].child != NONE) return USER_ENOTEMPTY;
         } else if (nodes[a.node].type == RAMFS_DIR) return USER_ENOTDIR;
         drop(b.node);
     }

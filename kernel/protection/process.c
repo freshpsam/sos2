@@ -37,14 +37,14 @@ enum thread_state {
     T_MEMORY,
     T_QUIESCE,
     T_GPU,
-    T_DONE
+    T_EVENT, /* In SYS_EVENT_READ until an event comes or its deadline passes */
+    T_DONE   /* Its process has stopped */
 };
 
 /* Unmappings of MEMORY_JOB_PAGES pages (1 MiB) or more take
  * MEMORY_SLICE_PAGES a turn of the kernel's loop, about 0.1 ms on the Nexus
  * 5, while their thread waits (T_MEMORY): one of 60 MiB held every other
- * call for CPU 0 and the desktop for tens of ms there. Mappings that large
- * start on a megabyte if one is free, where ARM32's sections fit. */
+ * call for CPU 0 and the desktop for tens of ms there. */
 #define MEMORY_JOB_PAGES   256
 #define MEMORY_SLICE_PAGES 32
 
@@ -63,10 +63,7 @@ struct thread {
     struct user_runtime runtime;
     enum thread_state state;
     uint32_t id;
-    user_ptr stack;
-    uint32_t size;
     user_ptr completion;
-    uint32_t result;
     user_ptr wait_address;
     uint64_t wait_epoch; /* vm_epoch() when wait_address was last found mapped */
     uint32_t suspended;
@@ -98,8 +95,8 @@ struct process {
     struct vm_space space;
     struct range_hint hints[2][RANGE_HINTS]; /* The heap's, then the JIT window's */
     unsigned next_hint[2];
-    struct gpu_client *gpu; /* SYS_GPU context and resources, if any */
-    struct thread threads[USER_THREAD_LIMIT];
+    struct gpu_client *gpu; /* SYS_GPU buffers and jobs, if any */
+    struct thread threads[USER_THREAD_MAX];
     unsigned next_thread, next_service_thread;
     uint32_t next_tid, peak_pages;
     struct fs_space files;
@@ -116,6 +113,7 @@ struct process {
     unsigned calls;        /* Threads in T_CALL */
     unsigned thread_end;   /* One past the last of threads[] in use since the start */
     unsigned memory_jobs;  /* Threads with a memory_job under way */
+    unsigned event_waits;  /* Threads in T_EVENT */
 };
 
 #define PROCESS_PAGES ((sizeof(struct process) + PAGE_SIZE - 1) / PAGE_SIZE)
@@ -134,7 +132,7 @@ static struct process *process_for(unsigned slot) {
  * the times. A thread is its CPU's from the moment that CPU takes it
  * (running_cpu) until it parks it again, both under the lock, the second
  * with the registers saved; CPU 0's while it is in T_CALL, T_SERVICE,
- * T_MEMORY, T_QUIESCE or T_GPU; otherwise the lock's holder's. Only CPU 0
+ * T_MEMORY, T_QUIESCE, T_GPU or T_EVENT; otherwise the lock's holder's. Only CPU 0
  * adds, removes and restarts processes, so it walks the list without the
  * lock, and it alone makes a thread unused or used. */
 static struct spinlock sched SPINLOCK_DATA;
@@ -222,8 +220,20 @@ extern char __image_start[], __image_end[];
 /* sos2.jsc=OPTIONS: JavaScriptCore options for every web page process,
  * comma-separated (programs/browser/web_main.cpp), to compare the engine's
  * tiers without rebuilding it. */
-static char engine_options[USER_ENGINE_OPTIONS_MAX];
+static char engine_options[USER_START_OPTIONS_MAX];
 static const char browser_program[] = "/bin/sos2-browser";
+
+/* The CPUs that run threads: CPU 0 keeps to the kernel's services when
+ * others run. */
+static unsigned thread_cpus(void) {
+    unsigned count = (unsigned)__builtin_popcount(smp_online());
+    return count > 1 ? count - 1 : 1;
+}
+
+/* When a wait of timeout microseconds that starts now ends. */
+static uint64_t deadline_after(uint32_t timeout) {
+    return timeout == USER_THREAD_WAIT_FOREVER ? UINT64_MAX : time_us() + timeout;
+}
 
 static void engine_options_init(const char *args) {
     (void)boot_argument_copy(args, "sos2.jsc=", engine_options, sizeof(engine_options));
@@ -264,35 +274,37 @@ static bool spawn(struct process *p, uint32_t pid, const struct app *app) {
     if (read) vm_cpu_free(read, read_pages);
     if (!loaded) goto failed;
     /* The stack takes its pages as it grows into them. */
-    user_ptr bottom = WEB_STACK_BOTTOM, top = WEB_STACK_TOP;
+    user_ptr bottom = USER_STACK_BOTTOM, top = USER_STACK_TOP;
     if (!vm_reserve(&p->space, bottom, (unsigned)((top - bottom) / PAGE_SIZE), VM_READ | VM_WRITE))
         goto failed;
-    user_ptr options = 0;
+    struct user_start start = {.stack = bottom,
+                               .stack_size = top - bottom,
+                               .process = pid,
+                               .cpus = thread_cpus(),
+                               .surface_width = page_host_surface_width(),
+                               .surface_height = USER_SURFACE_HEIGHT,
+#if defined(__x86_64__) || defined(__i386__)
+                               /* x86 user code cannot read the counter's. */
+                               .counter_frequency = arch_counter_frequency()
+#endif
+    };
     if (!app && engine_options[0]) {
         size_t n = strlen(engine_options) + 1;
         top = (top - n) & ~(user_ptr)(USER_STACK_ALIGN - 1);
-        options = top;
-        if (!vm_copy_to_user(&p->space, options, engine_options, n)) goto failed;
+        start.options = top;
+        if (!vm_copy_to_user(&p->space, top, engine_options, n)) goto failed;
     }
+    /* The start block (include/user_abi.h) tops the first thread's stack. */
+    top = (top - sizeof(start)) & ~(user_ptr)(USER_STACK_ALIGN - 1);
+    if (!vm_copy_to_user(&p->space, top, &start, sizeof(start))) goto failed;
     /* A desktop Close/Open can arrive while the worker yields. Keep the
      * partial image owned until reaping, and never run a cancelled load. */
     if (p->state != RUNNABLE) return true;
     p->next_tid = 2;
     p->peak_pages = p->space.mapped_pages;
     spin_lock(&sched);
-    p->threads[0] = (struct thread){.state = T_READY,
-                                    .id = 1,
-                                    .stack = bottom,
-                                    .size = (uint32_t)(top - bottom),
-                                    .context = {USER_CONTEXT_FIELDS(entry, top)}};
-    p->threads[0].context.r[0] = 0;
-    p->threads[0].context.r[1] = pid;
-    p->threads[0].context.r[2] = options;
-#if defined(__x86_64__) || defined(__i386__)
-    /* r10 (x86: esi): the counter's frequency, which x86 user code cannot
-     * read (sdk/runtime/start.S). */
-    p->threads[0].context.r[3] = arch_counter_frequency();
-#endif
+    p->threads[0] = (struct thread){
+        .state = T_READY, .id = 1, .context = {.r = {top}, USER_CONTEXT_FIELDS(entry, top)}};
     p->thread_end = 1;
     unsigned mask = claim_idle(1);
     spin_unlock(&sched);
@@ -334,7 +346,7 @@ bool process_init(struct platform_devices *devices, uintptr_t dtb) {
 #ifdef SOS2_BOARD_REDMI2
     /* Long-lived driver buffers belong to the system, not a browser process.
      * Finish loading-screen services before recording the reclamation baseline,
-     * including an Adreno arena retained after a failed hardware self-test. */
+     * including an Adreno arena retained after a failed start. */
     redmi2_startup_wait_wifi();
     redmi2_adreno_init();
 #endif
@@ -343,7 +355,7 @@ bool process_init(struct platform_devices *devices, uintptr_t dtb) {
 }
 
 static struct thread *thread_by_id(struct process *p, uint32_t id) {
-    for (unsigned i = 0; i < USER_THREAD_LIMIT; ++i)
+    for (unsigned i = 0; i < USER_THREAD_MAX; ++i)
         if (p->threads[i].state != T_UNUSED && p->threads[i].id == id) return &p->threads[i];
     return 0;
 }
@@ -385,7 +397,7 @@ static bool range_allows(const struct process *p, user_ptr address, size_t size,
     }
 }
 
-/* SYS_THREAD_CONTEXT's struct user_thread_context: the saved registers and,
+/* SYS_THREAD_SUSPEND's struct user_thread_context: the saved registers and,
  * on the 64-bit systems, the SIMD and floating-point state, which garbage
  * collectors also scan for pointers. */
 static bool copy_thread_context(struct process *p, user_ptr address, const struct thread *t) {
@@ -430,16 +442,14 @@ static int32_t create_thread(struct process *p, user_ptr address) {
          ((start.completion & 3) || !range_allows(p, start.completion, 4, VM_WRITE))))
         return USER_EINVAL;
     unsigned index = 0;
-    while (index < USER_THREAD_LIMIT && p->threads[index].state != T_UNUSED) ++index;
-    if (index == USER_THREAD_LIMIT || p->next_tid > INT32_MAX) return USER_EAGAIN;
+    while (index < USER_THREAD_MAX && p->threads[index].state != T_UNUSED) ++index;
+    if (index == USER_THREAD_MAX || p->next_tid > INT32_MAX) return USER_EAGAIN;
     uint32_t id = p->next_tid++;
     if (start.completion && !store_word(p, start.completion, id)) return USER_EFAULT;
     spin_lock(&sched);
     p->threads[index] =
         (struct thread){.state = T_READY,
                         .id = id,
-                        .stack = start.stack,
-                        .size = (uint32_t)start.size,
                         .completion = start.completion,
                         .runtime = {.thread_pointer = start.tls},
                         .context = {.r = {start.argument},
@@ -451,17 +461,19 @@ static int32_t create_thread(struct process *p, user_ptr address) {
     return (int32_t)id;
 }
 
-static void exit_thread(struct process *p, struct thread *t, uint32_t result) {
+/* The thread is gone at once: its completion word tells the process, which
+ * keeps what it wants of the thread itself. The last one ends the process. */
+static void exit_thread(struct process *p, struct thread *t) {
     /* The word first: a thread about to wait for it reads it under the lock. */
-    if (t->completion) store_word(p, t->completion, 0);
+    user_ptr completion = t->completion;
+    if (completion) store_word(p, completion, 0);
     spin_lock(&sched);
-    t->result = result;
-    t->state = T_DONE;
+    *t = (struct thread){0};
     unsigned mask = 0;
-    if (t->completion) wake_word(p, t->completion, USER_THREAD_LIMIT, &mask);
+    if (completion) wake_word(p, completion, USER_THREAD_MAX, &mask);
     bool last = true;
     for (unsigned i = 0; i < p->thread_end; ++i)
-        if (p->threads[i].state != T_UNUSED && p->threads[i].state != T_DONE) last = false;
+        if (p->threads[i].state != T_UNUSED) last = false;
     if (last) p->state = EXITED;
     spin_unlock(&sched);
     nudge(mask);
@@ -530,15 +542,6 @@ static user_ptr allocate_range(struct process *p, unsigned count, unsigned align
     return address;
 }
 
-/* A large range starts on a megabyte if one is free. */
-static user_ptr place(struct process *p, unsigned count, unsigned alignment, user_ptr lower,
-                      user_ptr upper, unsigned flags) {
-    user_ptr address = 0;
-    if (count >= MEMORY_JOB_PAGES && alignment < MEMORY_JOB_PAGES)
-        address = allocate_range(p, count, MEMORY_JOB_PAGES, lower, upper, flags);
-    return address ? address : allocate_range(p, count, alignment, lower, upper, flags);
-}
-
 /* The calling thread waits while memory_step runs its unmapping. */
 static void memory_defer(struct process *p, user_ptr address, unsigned count) {
     current_thread->memory = (struct memory_job){.address = address, .count = count};
@@ -546,20 +549,44 @@ static void memory_defer(struct process *p, user_ptr address, unsigned count) {
     ++p->memory_jobs;
 }
 
-/* SYS_VM_MAP and SYS_VM_CHECK on the calling thread's CPU, the first with
- * the space's ranges lock held; the others on CPU 0, the process quiescent
- * (needs_quiescence). */
+/* SYS_MEMORY_MAP, on the calling thread's CPU: count pages in [lower, upper),
+ * at a multiple of the alignment its flags name. A range of just those pages
+ * is the place itself, which earlier searches say nothing about; a wider one
+ * is searched for the first fit. */
+/* Permissions a mapping may not have: writable code outside the JIT's
+ * window, or anything without read. */
+static bool permissions_refused(unsigned permissions, bool jit) {
+    return ((permissions & 6) == 6 && !jit) || (permissions && !(permissions & VM_READ));
+}
+
+static user_result memory_map(struct process *p, user_ptr lower, user_ptr upper, unsigned count,
+                              uint32_t flags) {
+    unsigned permissions = flags & 7u, shift = flags >> USER_MEMORY_ALIGN_SHIFT;
+    bool jit = jit_window(p, lower, upper);
+    if (((lower < USER_HEAP_BASE || upper > USER_HEAP_END) && !jit) || lower >= upper ||
+        ((lower | upper) & (PAGE_SIZE - 1)) || !count || count > (upper - lower) / PAGE_SIZE ||
+        shift > USER_MEMORY_ALIGN_MAX ||
+        ((flags >> 3) & ((1u << (USER_MEMORY_ALIGN_SHIFT - 3)) - 1)) ||
+        permissions_refused(permissions, jit))
+        return USER_EINVAL;
+    bool exact = count == (upper - lower) / PAGE_SIZE;
+    spin_lock(&p->space.ranges);
+    user_ptr address =
+        exact ? vm_reserve_range(&p->space, count, 1u << shift, lower, upper, permissions)
+              : allocate_range(p, count, 1u << shift, lower, upper, permissions);
+    spin_unlock(&p->space.ranges);
+    return address ? (user_result)address : USER_ENOMEM;
+}
+
+/* SYS_MEMORY_CHECK on the calling thread's CPU; the others on CPU 0, the
+ * process quiescent (needs_quiescence). */
 static user_result memory_call(struct process *p, uint32_t number, user_ptr address, unsigned count,
                                unsigned flags) {
     bool jit = jit_window(p, address, address + (user_ptr)count * PAGE_SIZE);
     if (!count || count > (USER_HEAP_END - USER_HEAP_BASE) / PAGE_SIZE || (flags & ~7u) ||
-        ((flags & 6) == 6 && !jit) || (flags && !(flags & VM_READ)))
+        permissions_refused(flags, jit))
         return USER_EINVAL;
-    if (number == SYS_VM_MAP && !address) {
-        address = place(p, count, 1, USER_HEAP_BASE, USER_HEAP_END, flags);
-        return address ? (user_result)address : USER_ENOMEM;
-    }
-    if (number == SYS_VM_CHECK) {
+    if (number == SYS_MEMORY_CHECK) {
         if ((address & (PAGE_SIZE - 1)) || address < USER_BASE || address >= USER_END ||
             count > (USER_END - address) / PAGE_SIZE)
             return USER_EINVAL;
@@ -571,19 +598,14 @@ static user_result memory_call(struct process *p, uint32_t number, user_ptr addr
         (!jit && (address < USER_HEAP_BASE || address >= USER_HEAP_END ||
                   count > (USER_HEAP_END - address) / PAGE_SIZE)))
         return USER_EINVAL;
-    for (unsigned i = 0; i < count; ++i) {
-        user_ptr at = address + i * PAGE_SIZE;
-        if (number == SYS_VM_MAP ? vm_occupied(&p->space, at) : !vm_mapped(&p->space, at))
-            return USER_EINVAL;
-    }
-    if (number == SYS_VM_MAP)
-        return vm_reserve(&p->space, address, count, flags) ? (user_result)address : USER_ENOMEM;
-    if (number == SYS_VM_UNMAP && count >= MEMORY_JOB_PAGES) {
+    for (unsigned i = 0; i < count; ++i)
+        if (!vm_mapped(&p->space, address + i * PAGE_SIZE)) return USER_EINVAL;
+    if (number == SYS_MEMORY_UNMAP && count >= MEMORY_JOB_PAGES) {
         if (!vm_unmap_begin(&p->space, address, count)) return USER_EINVAL;
         memory_defer(p, address, count);
         return 0;
     }
-    if (number == SYS_VM_UNMAP) {
+    if (number == SYS_MEMORY_UNMAP) {
         /* One release, not a page at a time: it frees emptied tables once. */
         if (!vm_release(&p->space, address, count)) return USER_EINVAL;
         lower_hints(p, address);
@@ -593,8 +615,8 @@ static user_result memory_call(struct process *p, uint32_t number, user_ptr addr
      * one keep their change, as POSIX allows. */
     for (unsigned i = 0; i < count; ++i) {
         user_ptr at = address + i * PAGE_SIZE;
-        bool changed = number == SYS_VM_DISCARD ? vm_clear(&p->space, at)
-                                                : vm_protect(&p->space, at, flags);
+        bool changed = number == SYS_MEMORY_DISCARD ? vm_clear(&p->space, at)
+                                                    : vm_protect(&p->space, at, flags);
         if (!changed) return USER_EINVAL;
     }
     return 0;
@@ -608,36 +630,11 @@ static void syscall(struct process *p) {
     struct thread *t = current_thread;
     user_reg *r = t->context.r;
     switch (r[SYSCALL_NUMBER]) {
-        case SYS_EXIT: set_state(p, EXITED); break;
+        case SYS_PROCESS_EXIT: set_state(p, EXITED); break;
         case SYS_THREAD_CREATE: r[0] = (user_reg)create_thread(p, r[0]); break;
-        case SYS_THREAD_EXIT: exit_thread(p, t, (uint32_t)r[0]); break;
-        case SYS_THREAD_JOIN: {
-            struct thread *target = thread_by_id(p, (uint32_t)r[0]);
-            if (!target) {
-                r[0] = (user_reg)USER_ESRCH;
-                break;
-            }
-            if (target == t) {
-                r[0] = (user_reg)USER_EDEADLK;
-                break;
-            }
-            if (target->state != T_DONE) {
-                r[0] = (user_reg)USER_EAGAIN;
-                break;
-            }
-            if (r[1] && !vm_copy_to_user(&p->space, r[1], &target->result, 4)) {
-                r[0] = (user_reg)USER_EFAULT;
-                break;
-            }
-            spin_lock(&sched);
-            *target = (struct thread){0};
-            spin_unlock(&sched);
-            r[0] = 0;
-            break;
-        }
+        case SYS_THREAD_EXIT: exit_thread(p, t); break;
         case SYS_THREAD_SUSPEND:
-        case SYS_THREAD_RESUME:
-        case SYS_THREAD_CONTEXT: {
+        case SYS_THREAD_RESUME: {
             struct thread *target = thread_by_id(p, (uint32_t)r[0]);
             if (!target || target->state == T_DONE) {
                 r[0] = (user_reg)USER_ESRCH;
@@ -647,25 +644,27 @@ static void syscall(struct process *p) {
                 r[0] = (user_reg)USER_EDEADLK;
                 break;
             }
-            /* Suspending and reading find the process quiescent; resuming
-             * need not. */
+            /* Suspending finds the process quiescent, the thread's registers
+             * saved for the caller that asks for them; resuming need not. */
             if (r[SYSCALL_NUMBER] == SYS_THREAD_SUSPEND) {
                 if (target->suspended == 16) r[0] = (user_reg)USER_EAGAIN;
+                else if (r[1] && !copy_thread_context(p, r[1], target))
+                    r[0] = (user_reg)USER_EFAULT;
                 else {
                     ++target->suspended;
                     r[0] = 0;
                 }
             } else if (!target->suspended) r[0] = (user_reg)USER_EINVAL;
-            else if (r[SYSCALL_NUMBER] == SYS_THREAD_RESUME) {
+            else {
                 spin_lock(&sched);
                 unsigned mask = --target->suspended ? 0 : claim_for(target);
                 spin_unlock(&sched);
                 nudge(mask);
                 r[0] = 0;
-            } else r[0] = copy_thread_context(p, r[1], target) ? 0 : (user_reg)USER_EFAULT;
+            }
             break;
         }
-        case SYS_RANDOM: {
+        case SYS_RANDOM_READ: {
             uint32_t size = (uint32_t)r[1];
             if (size > 256) {
                 r[0] = (user_reg)USER_EINVAL;
@@ -694,64 +693,57 @@ static void syscall(struct process *p) {
             for (unsigned i = 0; i < sizeof(bytes); ++i) wipe[i] = 0;
             break;
         }
-        case SYS_VM_PROTECT:
-        case SYS_VM_UNMAP:
-        case SYS_VM_DISCARD:
+        case SYS_MEMORY_PROTECT:
+        case SYS_MEMORY_UNMAP:
+        case SYS_MEMORY_DISCARD:
             r[0] = (user_reg)memory_call(p, (uint32_t)r[SYSCALL_NUMBER], r[0], (uint32_t)r[1],
                                          (uint32_t)r[2]);
             break;
-        case SYS_AUDIO:
-            r[0] = (user_reg)audio_call(p->pid, &p->space, (uint32_t)r[0], r[1], (uint32_t)r[2]);
+        case SYS_AUDIO_WRITE:
+        case SYS_AUDIO_PAUSE:
+        case SYS_AUDIO_FLUSH:
+        case SYS_AUDIO_STATUS:
+        case SYS_AUDIO_CLOSE:
+            r[0] = (user_reg)audio_call(p->pid, &p->space, (uint32_t)r[SYSCALL_NUMBER], r[0],
+                                        (uint32_t)r[1]);
             break;
-        case SYS_PRESENT:
-            r[0] = (user_reg)page_host_present(p->pid - 1, &p->space, r[0], (uint32_t)r[1]);
-            break;
-        case SYS_PRESENT_DAMAGE: {
-            struct user_present_damage damage;
-            if (r[1] != sizeof(damage)) {
-                r[0] = (user_reg)USER_EINVAL;
-                break;
-            }
-            if (!vm_copy_from_user(&p->space, &damage, r[0], sizeof(damage))) {
-                r[0] = (user_reg)USER_EFAULT;
-                break;
-            }
-            r[0] = (user_reg)page_host_present_damage(p->pid - 1, &p->space, &damage);
-            break;
-        }
-        case SYS_SURFACE_STATE: r[0] = page_host_surface_state(p->pid - 1); break;
-        case SYS_PRESENT_FRAME: {
-            struct user_present_frame frame;
-            if (r[1] != sizeof(frame)) {
-                r[0] = (user_reg)USER_EINVAL;
-                break;
-            }
+        case SYS_SURFACE_PRESENT: {
+            struct user_surface_frame frame;
             if (!vm_copy_from_user(&p->space, &frame, r[0], sizeof(frame))) {
                 r[0] = (user_reg)USER_EFAULT;
                 break;
             }
-            r[0] = (user_reg)page_host_present_frame(p->pid - 1, &p->space, &frame);
+            r[0] = (user_reg)page_host_surface_present(p->pid - 1, &p->space, &frame);
             break;
         }
-        case SYS_INPUT_METHOD:
-            r[0] = (user_reg)page_host_input_method(p->pid - 1, (uint32_t)r[0]);
+        case SYS_SURFACE_KEYBOARD:
+            r[0] = (user_reg)page_host_surface_keyboard(p->pid - 1, (uint32_t)r[0]);
             break;
+        case SYS_EVENT_READ: {
+            int32_t count = page_host_event_read(p->pid - 1, &p->space, r[0], (uint32_t)r[1]);
+            uint32_t timeout = (uint32_t)r[2];
+            if (count || !timeout) {
+                r[0] = (user_reg)count;
+                break;
+            }
+            /* event_step has the thread from here. */
+            t->deadline = deadline_after(timeout);
+            t->state = T_EVENT;
+            ++p->event_waits;
+            break;
+        }
         case SYS_HAPTIC_TAP: r[0] = (user_reg)page_host_haptic_tap(p->pid - 1); break;
         case SYS_UPDATE:
             /* The system's updater's alone; INFO and APPS need no I/O. */
             if (!p->app || p->app != apps_updater()) r[0] = (user_reg)USER_ENOSYS;
             else if ((uint32_t)r[0] == USER_UPDATE_INFO)
-                r[0] = (user_reg)system_update_info(&p->space, r[1], (uint32_t)r[2]);
+                r[0] = (user_reg)system_update_info(&p->space, r[1]);
             else if ((uint32_t)r[0] == USER_UPDATE_APPS)
                 r[0] = (user_reg)system_update_apps(&p->space, r[1], (uint32_t)r[2]);
             else t->state = T_SERVICE;
             break;
         case SYS_BROWSER_COMMAND: {
             struct user_browser_command command;
-            if (r[1] != sizeof(command)) {
-                r[0] = (user_reg)USER_EINVAL;
-                break;
-            }
             if (!vm_accessible(&p->space, r[0], sizeof(command), VM_WRITE)) {
                 r[0] = (user_reg)USER_EFAULT;
                 break;
@@ -767,10 +759,6 @@ static void syscall(struct process *p) {
         }
         case SYS_BROWSER_STATE: {
             struct user_browser_state state;
-            if (r[1] != sizeof(state)) {
-                r[0] = (user_reg)USER_EINVAL;
-                break;
-            }
             if (!vm_copy_from_user(&p->space, &state, r[0], sizeof(state))) {
                 r[0] = (user_reg)USER_EFAULT;
                 break;
@@ -779,43 +767,21 @@ static void syscall(struct process *p) {
             break;
         }
         case SYS_NET_INFO:
-        case SYS_NET_CONNECT:
-        case SYS_NET_STATUS:
-        case SYS_NET_SEND:
-        case SYS_NET_RECV:
+        case SYS_NET_OPEN:
         case SYS_NET_CLOSE:
+        case SYS_NET_READ:
+        case SYS_NET_WRITE:
+        case SYS_NET_STATUS:
             r[0] = (user_reg)network_call(p->pid, &p->space, (uint32_t)r[SYSCALL_NUMBER], r[0],
                                           r[1], r[2]);
-            break;
-        case SYS_NEXT_EVENT: {
-            struct user_input_event event;
-            if (r[1] != sizeof(event)) {
-                r[0] = (user_reg)USER_EINVAL;
-                break;
-            }
-            if (!vm_accessible(&p->space, r[0], sizeof(event), VM_WRITE)) {
-                r[0] = (user_reg)USER_EFAULT;
-                break;
-            }
-            if (!page_host_next(p->pid - 1, &event)) {
-                r[0] = 0;
-                break;
-            }
-            r[0] =
-                vm_copy_to_user(&p->space, r[0], &event, sizeof(event)) ? 1 : (user_reg)USER_EFAULT;
-            break;
-        }
-        case SYS_FILE_SEEK:
-            r[0] = (user_reg)fs_seek(&p->files, (uint32_t)r[0], (uint32_t)r[1]);
             break;
         case SYS_GPU:
             /* A wait for the GPU is a thread's own, not the service worker's,
              * which every process's file requests share. */
-            if ((uint32_t)r[0] == USER_GPU_A3XX_WAIT) {
+            if ((uint32_t)r[0] == USER_GPU_ADRENO_WAIT) {
                 uint32_t fence = 0;
                 uint64_t deadline = 0;
-                int result =
-                    gpu_client_wait(p->gpu, &p->space, r[1], (uint32_t)r[2], &fence, &deadline);
+                int result = gpu_client_wait(p->gpu, &p->space, r[1], &fence, &deadline);
                 if (result == 1) {
                     t->state = T_GPU;
                     t->gpu_fence = fence;
@@ -826,20 +792,19 @@ static void syscall(struct process *p) {
             }
             __attribute__((fallthrough));
         case SYS_FILE_OPEN:
-        case SYS_FILE_READ:
-        case SYS_FILE_SIZE:
         case SYS_FILE_CLOSE:
+        case SYS_FILE_READ:
         case SYS_FILE_WRITE:
+        case SYS_FILE_SIZE:
         case SYS_FILE_TRUNCATE:
         case SYS_FILE_SYNC:
-        case SYS_PATH_MKDIR:
-        case SYS_FILE_LOCK:
-        case SYS_PATH_REMOVE:
-        case SYS_PATH_RENAME:
-        case SYS_FILE_INFO:
         case SYS_FILE_NEXT:
         case SYS_PATH_INFO:
-        case SYS_FS_INFO: t->state = T_SERVICE; break;
+        case SYS_PATH_MKDIR:
+        case SYS_PATH_REMOVE:
+        case SYS_PATH_RENAME:
+        case SYS_PATH_LOCK:
+        case SYS_VOLUME_INFO: t->state = T_SERVICE; break;
         default: r[0] = (user_reg)USER_ENOSYS; break;
     }
 }
@@ -851,11 +816,10 @@ static void syscall(struct process *p) {
  * the space's lock. */
 static bool needs_quiescence(const user_reg *r) {
     switch ((uint32_t)r[SYSCALL_NUMBER]) {
-        case SYS_VM_PROTECT:
-        case SYS_VM_UNMAP:
-        case SYS_VM_DISCARD:
-        case SYS_THREAD_SUSPEND:
-        case SYS_THREAD_CONTEXT: return true;
+        case SYS_MEMORY_PROTECT:
+        case SYS_MEMORY_UNMAP:
+        case SYS_MEMORY_DISCARD:
+        case SYS_THREAD_SUSPEND: return true;
         default: return false;
     }
 }
@@ -939,7 +903,7 @@ static void memory_slice(struct process *p, struct thread *t) {
 static void memory_step(void) {
     for (struct process *p = processes; p; p = p->next) {
         if (!p->memory_jobs || p->state != RUNNABLE) continue;
-        for (unsigned i = 0; i < USER_THREAD_LIMIT; ++i)
+        for (unsigned i = 0; i < USER_THREAD_MAX; ++i)
             if (p->threads[i].state == T_MEMORY) memory_slice(p, &p->threads[i]);
     }
 }
@@ -948,7 +912,7 @@ static void service_work(void *argument) {
     struct process *p = argument;
     if (io_thread) {
         user_reg *r = io_thread->context.r;
-        if (r[SYSCALL_NUMBER] == SYS_RANDOM) {
+        if (r[SYSCALL_NUMBER] == SYS_RANDOM_READ) {
             unsigned char bytes[256];
             size_t n = entropy_read(bytes, (uint32_t)r[1]);
             if (!n) {
@@ -961,8 +925,7 @@ static void service_work(void *argument) {
             volatile unsigned char *wipe = bytes;
             for (unsigned i = 0; i < sizeof(bytes); ++i) wipe[i] = 0;
         } else if (r[SYSCALL_NUMBER] == SYS_GPU)
-            r[0] = (user_reg)gpu_client_call(&p->gpu, &p->space, p->pid - 1, (uint32_t)r[0], r[1],
-                                             (uint32_t)r[2]);
+            r[0] = (user_reg)gpu_client_call(&p->gpu, &p->space, (uint32_t)r[0], r[1]);
         else if (r[SYSCALL_NUMBER] == SYS_UPDATE)
             r[0] = (user_reg)system_update_call(p->pid, &p->space, (uint32_t)r[0], r[1],
                                                 (uint32_t)r[2]);
@@ -1003,7 +966,7 @@ static void service_work(void *argument) {
     }
     if (p->parked) return;
     remove_process(p);
-    unsigned held = gpu_client_quarantined_pages() + network_held_pages();
+    unsigned held = gpu_client_kept_pages() + network_held_pages();
 #ifdef SOS2_BOARD_GTA7LITE
     held += system_update_boot_held_pages(); /* a fastboot download, no process's */
 #endif
@@ -1062,12 +1025,12 @@ static void service_step(void) {
                     break;
                 }
                 if (p->state != RUNNABLE) continue;
-                for (unsigned i = 0; i < USER_THREAD_LIMIT; ++i) {
-                    unsigned index = (p->next_service_thread + i) % USER_THREAD_LIMIT;
+                for (unsigned i = 0; i < USER_THREAD_MAX; ++i) {
+                    unsigned index = (p->next_service_thread + i) % USER_THREAD_MAX;
                     if (p->threads[index].state == T_SERVICE) {
                         io_thread = &p->threads[index];
                         io_owner = p;
-                        p->next_service_thread = (index + 1) % USER_THREAD_LIMIT;
+                        p->next_service_thread = (index + 1) % USER_THREAD_MAX;
                         break;
                     }
                 }
@@ -1318,32 +1281,20 @@ static enum outcome local_call(unsigned cpu, struct process *p, struct thread *t
     user_reg *r = slice->trap.context.r;
     uint32_t number = (uint32_t)r[SYSCALL_NUMBER];
     switch (number) {
-        case SYS_YIELD:
-            r[0] = 0;
-            return PARK;
-        case SYS_SLEEP: {
+        case SYS_THREAD_SLEEP: {
             uint32_t us = (uint32_t)r[0];
             if (us > 1000000) {
                 r[0] = (user_reg)USER_EINVAL;
                 return GO_ON;
             }
             r[0] = 0;
+            if (!us) return PARK; /* a yield: ready, behind the others */
             save(t, slice);
             spin_lock(&sched);
             t->deadline = time_us() + us;
             block(cpu, p, t, T_SLEEP);
             return BLOCKED;
         }
-        case SYS_GETPID: r[0] = p->pid; return GO_ON;
-        case SYS_CPU_COUNT: {
-            unsigned mask = smp_online(), count = 0;
-            for (unsigned i = 0; i < CPU_MAX; ++i)
-                if (mask & (1u << i)) ++count;
-            /* CPU 0 keeps to the kernel's services when other CPUs run. */
-            r[0] = count > 1 ? count - 1 : 1;
-            return GO_ON;
-        }
-        case SYS_THREAD_ID: r[0] = t->id; return GO_ON;
         case SYS_THREAD_TLS:
             /* r[1], if set, is the thread's completion word, as a created
              * thread's: the first thread's comes this way. */
@@ -1359,25 +1310,8 @@ static enum outcome local_call(unsigned cpu, struct process *p, struct thread *t
                 r[0] = 0;
             }
             return GO_ON;
-        case SYS_THREAD_INFO: {
-            struct user_thread_info info = {0};
-            spin_lock(&sched);
-            const struct thread *target = (uint32_t)r[0] ? thread_by_id(p, (uint32_t)r[0]) : t;
-            if (target)
-                info = (struct user_thread_info){.id = target->id,
-                                                 .stack = target->stack,
-                                                 .size = target->size,
-                                                 .tls = target->runtime.thread_pointer};
-            spin_unlock(&sched);
-            if (!target) r[0] = (user_reg)USER_ESRCH;
-            else
-                r[0] = vm_copy_to_user(&p->space, r[1], &info, sizeof(info))
-                           ? 0
-                           : (user_reg)USER_EFAULT;
-            return GO_ON;
-        }
-        case SYS_WAIT_WORD:
-        case SYS_WAKE_WORD: {
+        case SYS_THREAD_WAIT:
+        case SYS_THREAD_WAKE: {
             user_ptr address = r[0];
             uint32_t expected = (uint32_t)r[1], timeout = (uint32_t)r[2];
             const uint32_t *word = (const uint32_t *)vm_resolve(&p->space, address, VM_READ);
@@ -1385,7 +1319,7 @@ static enum outcome local_call(unsigned cpu, struct process *p, struct thread *t
                 r[0] = (user_reg)USER_EFAULT;
                 return GO_ON;
             }
-            if (number == SYS_WAKE_WORD) {
+            if (number == SYS_THREAD_WAKE) {
                 unsigned mask;
                 spin_lock(&sched);
                 unsigned woken = wake_word(p, address, expected, &mask);
@@ -1416,71 +1350,49 @@ static enum outcome local_call(unsigned cpu, struct process *p, struct thread *t
             t->context.r[0] = 0;
             t->wait_address = address;
             t->wait_epoch = vm_epoch();
-            t->deadline = timeout == USER_WAIT_FOREVER ? UINT64_MAX : time_us() + timeout;
+            t->deadline = deadline_after(timeout);
             block(cpu, p, t, T_WAIT);
             return BLOCKED;
         }
-        case SYS_CLOCK: {
+        case SYS_CLOCK_READ: {
             uint32_t clock = (uint32_t)r[0];
-            if (clock > 3) {
+            if (clock > USER_CLOCK_THREAD) {
                 r[0] = (user_reg)USER_EINVAL;
                 return GO_ON;
             }
             uint64_t value = time_us();
-            if (clock == 1) {
+            if (clock == USER_CLOCK_REALTIME) {
                 if (!system_clock_read(&value)) {
                     r[0] = (user_reg)USER_ENODEV;
                     return GO_ON;
                 }
-            } else if (clock == 2) {
+            } else if (clock == USER_CLOCK_PROCESS) {
                 /* With this thread's time so far; its siblings' on other
                  * CPUs since they last parked comes when they do. */
                 spin_lock(&sched);
                 settle_time(cpu, p);
                 value = p->cpu_us;
                 spin_unlock(&sched);
-            } else if (clock == 3) value = t->cpu_us;
+            } else if (clock == USER_CLOCK_THREAD) value = t->cpu_us;
             r[0] = vm_copy_to_user(&p->space, r[1], &value, 8) ? 0 : (user_reg)USER_EFAULT;
             return GO_ON;
         }
-        case SYS_VM_MAP:
-            spin_lock(&p->space.ranges);
-            r[0] = (user_reg)memory_call(p, number, r[0], (uint32_t)r[1], (uint32_t)r[2]);
-            spin_unlock(&p->space.ranges);
+        case SYS_MEMORY_MAP:
+            r[0] = (user_reg)memory_map(p, r[0], r[1], (uint32_t)r[2], (uint32_t)r[3]);
             return GO_ON;
-        case SYS_VM_CHECK:
+        case SYS_MEMORY_CHECK:
             r[0] = (user_reg)memory_call(p, number, r[0], (uint32_t)r[1], (uint32_t)r[2]);
             return GO_ON;
-        case SYS_VM_ALLOC_RANGE: {
-            user_ptr lower = r[0], upper = r[1];
-            unsigned count = (uint32_t)r[2], flags = (uint32_t)r[3] & 7u;
-            unsigned shift = (uint32_t)r[3] >> USER_MAP_ALIGN_SHIFT;
-            bool jit = jit_window(p, lower, upper);
-            if (((lower < USER_HEAP_BASE || upper > USER_HEAP_END) && !jit) || lower >= upper ||
-                ((lower | upper) & (PAGE_SIZE - 1)) || !count ||
-                count > (upper - lower) / PAGE_SIZE || shift > USER_MAP_ALIGN_MAX ||
-                (((uint32_t)r[3] >> 3) & ((1u << (USER_MAP_ALIGN_SHIFT - 3)) - 1)) ||
-                ((flags & 6) == 6 && !jit) || (flags && !(flags & VM_READ))) {
-                r[0] = (user_reg)USER_EINVAL;
-                return GO_ON;
-            }
-            spin_lock(&p->space.ranges);
-            user_ptr address = place(p, count, 1u << shift, lower, upper, flags);
-            spin_unlock(&p->space.ranges);
-            r[0] = address ? address : (user_reg)USER_ENOMEM;
-            return GO_ON;
-        }
         case SYS_MEMORY_INFO: {
             unsigned mapped = p->space.mapped_pages;
-            unsigned available = mapped < USER_PAGE_QUOTA ? USER_PAGE_QUOTA - mapped : 0;
+            unsigned available = mapped < USER_MEMORY_QUOTA ? USER_MEMORY_QUOTA - mapped : 0;
             if (available > pages_available()) available = pages_available();
-            struct user_memory_info info = {PAGE_SIZE, mapped, p->peak_pages, USER_PAGE_QUOTA,
+            struct user_memory_info info = {PAGE_SIZE, mapped, p->peak_pages, USER_MEMORY_QUOTA,
                                             available};
             r[0] =
                 vm_copy_to_user(&p->space, r[0], &info, sizeof(info)) ? 0 : (user_reg)USER_EFAULT;
             return GO_ON;
         }
-        case SYS_SURFACE_WIDTH: r[0] = page_host_surface_width(); return GO_ON;
         default: return KERNEL;
     }
 }
@@ -1588,6 +1500,24 @@ static void kernel_calls(void) {
     }
 }
 
+/* The threads that wait in SYS_EVENT_READ: their events, once there are
+ * some, or nothing at their deadline. */
+static void event_step(void) {
+    for (struct process *p = processes; p; p = p->next) {
+        if (!p->event_waits || p->state != RUNNABLE) continue;
+        for (unsigned i = 0; i < p->thread_end; ++i) {
+            struct thread *t = &p->threads[i];
+            if (t->state != T_EVENT) continue;
+            user_reg *r = t->context.r;
+            int32_t count = page_host_event_read(p->pid - 1, &p->space, r[0], (uint32_t)r[1]);
+            if (!count && loop_time_us() < t->deadline) continue;
+            r[0] = (user_reg)count;
+            --p->event_waits;
+            make_ready(t);
+        }
+    }
+}
+
 /* Sleeps and waits that have ended make their threads ready, with the lock
  * held. A waiting thread's word was mapped when it began to wait; only a
  * mapping change since (vm_epoch) can have removed it, so the table walk
@@ -1658,12 +1588,16 @@ uint32_t process_idle_us(uint32_t poll_us) {
     for (struct process *p = processes; p; p = p->next) {
         if (p->running_mask || p->reap_pending) return 0;
         if (p->state != RUNNABLE) continue;
-        for (unsigned i = 0; i < USER_THREAD_LIMIT; ++i) {
+        for (unsigned i = 0; i < USER_THREAD_MAX; ++i) {
             struct thread *t = &p->threads[i];
             if (t->state == T_SLEEP || t->state == T_WAIT) {
                 if (t->deadline < deadline) deadline = t->deadline;
+            } else if (t->state == T_EVENT) {
+                if (page_host_event_pending(p->pid - 1)) return 0;
+                if (t->deadline < deadline) deadline = t->deadline;
             } else if (t->state != T_UNUSED && t->state != T_DONE &&
-                       !(t->state == T_READY && t->suspended)) return 0;
+                       !(t->state == T_READY && t->suspended))
+                return 0;
         }
     }
     if (background_pending()) return 0;
@@ -1689,6 +1623,7 @@ void process_turnaround(void) {
 
 void process_step(void) {
     process_turnaround();
+    event_step();
     memory_step();
     network_poll();
     gpu_client_poll();

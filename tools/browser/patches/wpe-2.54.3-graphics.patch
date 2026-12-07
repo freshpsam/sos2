@@ -2,11 +2,10 @@ Painting, compositing and text on SOS2.
 
 - Skia's NEON code, with explicit vector casts where bare-metal GCC's NEON
   lanes are long and SOS2's int32_t is int.
-- GPU drawing through Mesa's EGL (statically linked) without multisampling,
-  painting threads (a layer's tiles are painted on the thread that records
-  them) or deferred display lists, which TextureMapper's backing store does
-  not draw, with a 32 MiB texture cache; WebCore paints the scrollbars (no
-  scrolling thread).
+- WebKit's own GPU painting and compositing are built (WebCore's layer
+  rules follow Coordinated Graphics) but never run: Skia's GL interface comes
+  from the statically linked Mesa's EGL so that they link, and WebCore
+  paints the scrollbars (no scrolling thread).
 - Filters: wide Gaussian blurs run on a reduced copy (YouTube's poster blur
   took 250 ms on the Nexus 5), and NEON blends never read or write past
   their pixel buffers.
@@ -14,21 +13,17 @@ Painting, compositing and text on SOS2.
   precision, as in later WebKit: given none (a transition of infinite
   duration), it spun the page forever.
 - Compositing: the RenderView paints into its own layer, as with
-  Coordinated Graphics; fixed elements' layers follow page scrolling; a
-  blend-mode change schedules a layer flush.
+  Coordinated Graphics; fixed elements' layers follow page scrolling.
 - Text: fallback fonts from Skia's directory manager that cover a whole
   cluster (emoji first where asked), supplementary characters shaped by
   HarfBuzz, and emoji pages resolved character by character.
 - WebGL: ANGLE's OpenGL ES backend on the phones' Adrenos (freedreno
   through SOS2's render node) when the kernel offers them, else on the
-  statically linked Mesa's software device (softpipe); never on virgl,
-  which has no cube maps, 3D or array textures. ANGLE takes SOS2 for Linux
+  statically linked Mesa's software device (softpipe). ANGLE takes SOS2 for Linux
   without a loader (Mesa's eglGetProcAddress), futexes, signals or uname.
   Multisampled renderbuffers, which ES 3.0 and so WebGL 2 require, are
   stored single-sampled. The canvas paints into its layer from pixels read
-  back, as a 2D canvas does. WebGL can leave ANGLE's context current on the
-  thread that composites, so the texture pool releases textures only in a
-  native context.
+  back, as a 2D canvas does.
 
 --- a/Source/ThirdParty/ANGLE/src/common/SimpleMutex.h
 +++ b/Source/ThirdParty/ANGLE/src/common/SimpleMutex.h
@@ -134,7 +129,7 @@ Painting, compositing and text on SOS2.
  #endif  // defined(ANGLE_HAS_LIBDRM)
  
 +#if defined(__sos2__)
-+#include <sos2/services.h>
++#include <sos2/system.h>
 +#endif
 +
  namespace
@@ -155,17 +150,16 @@ Painting, compositing and text on SOS2.
      if (mEGLDisplay == EGL_NO_DISPLAY)
      {
          return egl::Error(EGL_NOT_INITIALIZED, "Failed to get system egl display");
-@@ -435,6 +442,55 @@ EGLDisplay FunctionsEGL::getPlatformDisplay(EGLAttrib platformType,
+@@ -435,6 +442,54 @@ EGLDisplay FunctionsEGL::getPlatformDisplay(EGLAttrib platformType,
      }
  
      ASSERT(IsValidPlatformTypeForPlatformDisplayConnection(platformType));
 +#if defined(__sos2__)
-+    // SOS2 draws WebGL with Mesa's software device (softpipe), also in pages
-+    // whose own display is virgl: SOS2's virgl has no cube maps, 3D or array
-+    // textures. On the Nexus 5's Adreno (USER_GPU_ADRENO) it draws with the
-+    // render node's device, freedreno, which has them, unless that display
-+    // does not start. The device is the native display, since the EXT entry
-+    // point's EGLint attributes cannot carry a pointer on 64-bit systems.
++    // SOS2 draws WebGL with Mesa's software device (softpipe), and on the
++    // phones' Adrenos (USER_GPU_ADRENO) with the render node's device,
++    // freedreno, unless that display does not start. The device is the native
++    // display, since the EXT entry point's EGLint attributes cannot carry a
++    // pointer on 64-bit systems.
 +    if (platformType == EGL_PLATFORM_SURFACELESS_MESA)
 +    {
 +        PFNEGLQUERYDEVICESTRINGEXTPROC queryDeviceStringEXTPtr;
@@ -177,7 +171,7 @@ Painting, compositing and text on SOS2.
 +        }
 +        int major = 0;
 +        int minor = 0;
-+        const bool hardware = sos2_gpu(USER_GPU_INFO, 0, 0) == USER_GPU_ADRENO;
++        const bool hardware = sos2_gpu(USER_GPU_INFO, 0) == USER_GPU_ADRENO;
 +        const std::vector<EGLDeviceEXT> devices = queryDevices(&major, &minor);
 +        for (int pass = hardware ? 0 : 1; pass < 2; ++pass)
 +        {
@@ -740,129 +734,6 @@ Painting, compositing and text on SOS2.
  #else
          GrGLInterfaces::MakeEGL()
  #endif
-@@ -205,6 +214,12 @@ static unsigned initializeMSAASampleCount(GrDirectContext* grContext)
-     static int sampleCount = s_defaultSampleCount;
- 
-     std::call_once(onceFlag, [grContext] {
-+#if OS(SOS2)
-+        // SYS_GPU has no multisampled resources.
-+        UNUSED_PARAM(grContext);
-+        sampleCount = 0;
-+        return;
-+#endif
-         // Let the user override the default sample count if they want to.
-         String envString = String::fromLatin1(getenv("WEBKIT_SKIA_MSAA_SAMPLE_COUNT"));
-         if (!envString.isEmpty())
-@@ -248,12 +263,17 @@ static std::optional<size_t> glyphCacheTextureMaximumBytes()
- 
- static size_t initializeMaxResourceCacheBytes(GrDirectContext* grContext)
- {
-+#if OS(SOS2)
-+    // Uploaded textures keep a shadow copy in page memory, which has a quota.
-+    grContext->setResourceCacheLimit(32 * MB);
-+#else
-     size_t memorySize = WTF::ramSize();
-     if (memorySize < s_lowEndDeviceMemoryThresholdBytes)
-         grContext->setResourceCacheLimit(s_lowEndMaxResourceCacheBytes);
-     else if (memorySize < s_highEndDeviceMemoryThresholdBytes)
-         grContext->setResourceCacheLimit(s_maxResourceCacheBytes);
-     // Use GrDirectContext default (256MB) for high end devices.
-+#endif
-     return grContext->getResourceCacheLimit();
- }
- 
-@@ -346,8 +366,13 @@ private:
-         // lookup which is a slow-path in certain tiled GPUs (such as Vivante/etnaviv). Since we
-         // don't use any mipmapping, it's safe to disable that, and avoid performance hits.
-         options.fSharpenMipmappedTextures = false;
-+#if OS(SOS2)
-+        // SYS_GPU has no multisampled resources, and pages paint on one thread.
-+        options.fInternalMultisampleCount = 0;
-+#else
-         thread_local std::unique_ptr<SkExecutor> s_executor = SkExecutor::MakeFIFOThreadPool(2);
-         options.fExecutor = s_executor.get();
-+#endif
-         if (auto bytes = glyphCacheTextureMaximumBytes())
-             options.fGlyphCacheTextureMaximumBytes = *bytes;
- 
-@@ -369,7 +394,7 @@ private:
- 
- GLContext* PlatformDisplay::skiaGLContext()
- {
--#if PLATFORM(GTK) || PLATFORM(WPE) || (PLATFORM(PLAYSTATION) && !USE(COORDINATED_GRAPHICS))
-+#if PLATFORM(GTK) || PLATFORM(WPE) || OS(SOS2) || (PLATFORM(PLAYSTATION) && !USE(COORDINATED_GRAPHICS))
-     if (!s_skiaGLContext) {
-         s_skiaGLContext = SkiaGLContext::create(*this);
-         m_skiaGLContexts.add(*s_skiaGLContext);
---- a/Source/WebCore/platform/graphics/skia/SkiaPaintingEngine.cpp
-+++ b/Source/WebCore/platform/graphics/skia/SkiaPaintingEngine.cpp
-@@ -257,7 +257,7 @@ Ref<CoordinatedTileBuffer> SkiaPaintingEngine::replay(const GraphicsLayerCoordin
-     auto buffer = createBuffer(renderingMode, bufferSize, recording->contentsOpaque());
-     buffer->beginPainting();
- 
--    m_paintingWorkerPool->postTask([platformLayer = WTF::move(platformLayer), buffer = Ref { buffer }, tileRect, dirtyRect, recording = WTF::move(recording), threadSafeGrContext = WTF::move(threadSafeGrContext)]() mutable {
-+    auto paint = [platformLayer = WTF::move(platformLayer), buffer = Ref { buffer }, tileRect, dirtyRect, recording = WTF::move(recording), threadSafeGrContext = WTF::move(threadSafeGrContext)]() mutable {
-         if (auto* canvas = buffer->canvas()) {
-             auto replayPicture = [](const sk_sp<SkPicture>& picture, SkCanvas* canvas, const IntRect& recordRect, const IntRect& tileRect, const IntRect& dirtyRect, bool isDDLBuffer) {
-                 canvas->save();
-@@ -288,7 +288,15 @@ Ref<CoordinatedTileBuffer> SkiaPaintingEngine::replay(const GraphicsLayerCoordin
- 
-         buffer->completePainting();
-         platformLayer->didPaintTile();
--    });
-+    };
-+#if OS(SOS2)
-+    // Without painting threads the tile is painted here, on the calling thread.
-+    if (!m_paintingWorkerPool) {
-+        paint();
-+        return buffer;
-+    }
-+#endif
-+    m_paintingWorkerPool->postTask(WTF::move(paint));
- 
-     return buffer;
- }
-@@ -299,7 +307,12 @@ unsigned SkiaPaintingEngine::numberOfCPUPaintingThreads()
-     static unsigned numberOfThreads = 0;
- 
-     std::call_once(onceFlag, [] {
-+#if OS(SOS2)
-+        // Tiles are painted on the calling thread, which then composites them.
-+        numberOfThreads = 0;
-+#else
-         numberOfThreads = std::max(1, std::min(8, WTF::numberOfProcessorCores() / 2)); // By default, use half the CPU cores, capped at 8.
-+#endif
- 
-         if (const char* envString = getenv("WEBKIT_SKIA_CPU_PAINTING_THREADS")) {
-             auto newValue = parseInteger<unsigned>(StringView::fromLatin1(envString));
-@@ -319,8 +332,13 @@ unsigned SkiaPaintingEngine::numberOfGPUPaintingThreads()
-     static unsigned numberOfThreads = 0;
- 
-     std::call_once(onceFlag, [] {
-+#if OS(SOS2)
-+        // Pages paint and composite their tiles on one thread.
-+        numberOfThreads = 0;
-+#else
-         // By default, use 2 GPU worker threads if there are four or more CPU cores, otherwise use 1 thread only.
-         numberOfThreads = WTF::numberOfProcessorCores() >= 4 ? 2 : 1;
-+#endif
- 
-         if (const char* envString = getenv("WEBKIT_SKIA_GPU_PAINTING_THREADS")) {
-             auto newValue = parseInteger<unsigned>(StringView::fromLatin1(envString));
-@@ -395,7 +413,13 @@ bool SkiaPaintingEngine::shouldUseVivanteSuperTiledTileTextures()
- bool SkiaPaintingEngine::isDDLEnabled()
- {
-     static std::once_flag onceFlag;
-+#if OS(SOS2)
-+    // SOS2 composites with TextureMapper, whose backing store takes painted
-+    // textures, not deferred display lists (SkiaBackingStore draws those).
-+    static bool isDDLEnabled = false;
-+#else
-     static bool isDDLEnabled = true;
-+#endif
- 
-     std::call_once(onceFlag, [] {
-         if (const char* envString = getenv("WEBKIT_SKIA_ENABLE_DDL")) {
 --- a/Source/WebCore/platform/graphics/skia/SkiaSystemFallbackFontCache.cpp
 +++ b/Source/WebCore/platform/graphics/skia/SkiaSystemFallbackFontCache.cpp
 @@ -26,7 +26,7 @@
@@ -897,19 +768,6 @@ Painting, compositing and text on SOS2.
  
 -#endif // USE(SKIA) && !OS(ANDROID) && !PLATFORM(WIN)
 +#endif // USE(SKIA) && !OS(ANDROID) && !OS(SOS2) && !PLATFORM(WIN)
---- a/Source/WebCore/platform/graphics/texmap/BitmapTexturePool.cpp
-+++ b/Source/WebCore/platform/graphics/texmap/BitmapTexturePool.cpp
-@@ -184,7 +184,9 @@ void BitmapTexturePool::releaseUnusedTexturesTimerFired()
- #endif
-     };
- 
--    if (GLContextWrapper::currentContext())
-+    // WebGL can leave ANGLE's context current on the thread that composites
-+    // (SOS2's main thread): the textures live in a native one.
-+    if (GLContext::current())
-         releaseTexturesIfNeeded();
- #if !PLATFORM(WIN)
-     else if (auto* context = PlatformDisplay::sharedDisplay().sharingGLContext()) {
 --- a/Source/WebCore/platform/graphics/texmap/TextureMapperGLHeaders.h
 +++ b/Source/WebCore/platform/graphics/texmap/TextureMapperGLHeaders.h
 @@ -36,6 +36,10 @@
@@ -923,23 +781,6 @@ Painting, compositing and text on SOS2.
  #ifndef GL_TEXTURE_RECTANGLE_ARB
  #define GL_TEXTURE_RECTANGLE_ARB 0x84F5
  #endif
---- a/Source/WebCore/rendering/RenderLayer.cpp
-+++ b/Source/WebCore/rendering/RenderLayer.cpp
-@@ -1640,8 +1640,13 @@ void RenderLayer::updateBlendMode()
-     }
- 
-     BlendMode newBlendMode = renderer().style().blendMode();
--    if (newBlendMode != static_cast<BlendMode>(m_blendMode))
-+    if (newBlendMode != static_cast<BlendMode>(m_blendMode)) {
-         m_blendMode = static_cast<unsigned>(newBlendMode);
-+#if OS(SOS2)
-+        // TextureMapper needs a rendering update to switch to or from page painting.
-+        page().scheduleRenderingUpdate(RenderingUpdateStep::LayerFlush);
-+#endif
-+    }
- }
- 
- void RenderLayer::willRemoveChildWithBlendMode()
 --- a/Source/WebCore/rendering/RenderLayerBacking.cpp
 +++ b/Source/WebCore/rendering/RenderLayerBacking.cpp
 @@ -3994,7 +3994,9 @@ LayoutSize RenderLayerBacking::offsetRelativeToRendererOriginForDescendantLayers

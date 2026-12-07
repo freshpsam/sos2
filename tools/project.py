@@ -39,8 +39,8 @@ nexus5 arm32, gta7lite arm64, x64 and x86 their own.
   ENGINE=path     the engine bundle; run takes none for an empty desktop
   JOBS=8          parallel jobs for make engine
   RUN_ARGS='...'  run, x64-run, x86-run: tools/run_qemu.py --help,
-                  such as --cpus 1, --accel tcg, --graphics virgl,
-                  --screen 1920x1200, --jsc useJIT=false, --audio none
+                  such as --cpus 1, --accel tcg, --screen 1920x1200,
+                  --jsc useJIT=false, --audio none
   PUBLISH=x64     publish only these: redmi2, gta7lite, nexus5, x64, x86
   WPT_ARCH, WPT_PATHS, WPT_JOBS, WPT_UPDATE=1: docs/wpt.md
 

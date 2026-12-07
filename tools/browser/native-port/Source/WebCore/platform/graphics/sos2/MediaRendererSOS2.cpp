@@ -4,7 +4,7 @@
 #if ENABLE(MEDIA_SOURCE)
 
 #include "MediaSampleSOS2.h"
-#include <sos2/services.h>
+#include <sos2.h>
 #include <unistd.h>
 #include <wtf/MainThread.h>
 #include <wtf/Seconds.h>
@@ -46,10 +46,11 @@ int64_t microseconds(const MediaTime& time)
 Lock audioOwnerLock;
 const void* audioOwner WTF_GUARDED_BY_LOCK(audioOwnerLock);
 
-bool acquireAudio(const void* renderer)
+// The stream starts with the pause that says whether it plays yet.
+bool acquireAudio(const void* renderer, bool paused)
 {
     Locker locker { audioOwnerLock };
-    if (audioOwner || sos2_audio(USER_AUDIO_OPEN, 0, 0) < 0)
+    if (audioOwner || sos2_audio_pause(paused) < 0)
         return false;
     audioOwner = renderer;
     return true;
@@ -60,14 +61,14 @@ void releaseAudio(const void* renderer)
     Locker locker { audioOwnerLock };
     if (audioOwner != renderer)
         return;
-    sos2_audio(USER_AUDIO_CLOSE, 0, 0);
+    sos2_audio_close();
     audioOwner = nullptr;
 }
 
 user_audio_status audioStatus()
 {
     user_audio_status status { };
-    sos2_audio(USER_AUDIO_STATUS, reinterpret_cast<uintptr_t>(&status), 0);
+    sos2_audio_status(&status);
     return status;
 }
 
@@ -104,11 +105,8 @@ Ref<MediaRendererSOS2::Track> MediaRendererSOS2::addTrack(const ISOBMFFParserSOS
         m_audio = track.ptr();
         m_audioDrained = false;
         m_audioFinished = false;
-        if (!m_audioOpen) {
-            m_audioOpen = acquireAudio(this);
-            if (m_audioOpen && !m_playing)
-                sos2_audio(USER_AUDIO_PAUSE, 1, 0);
-        }
+        if (!m_audioOpen)
+            m_audioOpen = acquireAudio(this, !m_playing);
     }
     m_tracks.append(track);
     track->start();
@@ -128,7 +126,7 @@ void MediaRendererSOS2::removeTrack(Track& track)
             followMonotonicTime();
             m_audio = nullptr;
             if (m_audioOpen)
-                sos2_audio(USER_AUDIO_FLUSH, 0, 0);
+                sos2_audio_flush();
             m_audioAnchored = false;
             m_resumed.notifyAll();
         }
@@ -163,7 +161,7 @@ void MediaRendererSOS2::play()
     Locker locker { m_lock };
     m_playing = true;
     if (m_audioOpen)
-        sos2_audio(USER_AUDIO_PAUSE, 0, 0);
+        sos2_audio_pause(0);
     m_resumed.notifyAll();
 }
 
@@ -176,7 +174,7 @@ void MediaRendererSOS2::pause()
     }
     m_playing = false;
     if (m_audioOpen)
-        sos2_audio(USER_AUDIO_PAUSE, 1, 0);
+        sos2_audio_pause(1);
 }
 
 void MediaRendererSOS2::seek(const MediaTime& time)
@@ -369,7 +367,7 @@ bool MediaRendererSOS2::writeAudio(Track& track, unsigned generation, int64_t ti
                 m_audioAnchored = true;
             }
             m_audioDrained = false;
-            int result = sos2_audio(USER_AUDIO_WRITE, reinterpret_cast<uintptr_t>(pcm.data()), pcm.size() / USER_AUDIO_CHANNELS);
+            int result = sos2_audio_write(pcm.data(), pcm.size() / USER_AUDIO_CHANNELS);
             if (result < 0)
                 return false;
             written = static_cast<size_t>(result) * USER_AUDIO_CHANNELS;
@@ -403,7 +401,7 @@ void MediaRendererSOS2::flushAudio()
     // The clock waits where it is for the audio enqueued next.
     m_anchorTime = clockTime();
     if (m_audioOpen)
-        sos2_audio(USER_AUDIO_FLUSH, 0, 0);
+        sos2_audio_flush();
     m_audioAnchored = false;
     m_audioDrained = false;
     if (std::exchange(m_audioFinished, false))

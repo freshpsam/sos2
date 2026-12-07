@@ -3,8 +3,8 @@
 #include "PlatformScreen.h"
 #include "DestinationColorSpace.h"
 #include "FloatRect.h"
-// Last: the native ABI header defines generic macros (FILE_READ, SYS_*).
-#include <sos2/services.h>
+// Last: the native ABI header defines generic macros (USER_FILE_READ, SYS_*).
+#include <user_abi.h>
 
 namespace WebCore {
 // The screen is the page's view, so screen.width and screen.height, the
@@ -15,7 +15,7 @@ static float viewWidth;
 
 void setScreenWidthSOS2(unsigned width) { viewWidth = width; }
 
-static FloatRect pageScreen() { return {0, 0, viewWidth, WEB_HEIGHT}; }
+static FloatRect pageScreen() { return {0, 0, viewWidth, USER_SURFACE_HEIGHT}; }
 
 int screenDepth(Widget *) { return 24; }
 

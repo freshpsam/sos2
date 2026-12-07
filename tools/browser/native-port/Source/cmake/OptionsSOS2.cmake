@@ -41,8 +41,10 @@ find_library(SOS2_MBEDX509 mbedx509 REQUIRED)
 
 # WebCore also gates native mouse selection/autoscroll behind DRAG_SUPPORT.
 # The embedding's empty DragClient still declines OS data-transfer sessions.
-# Coordinated graphics brings WebKit's Skia compositor, which pages with a GPU
-# use (programs/browser/web_gpu_compositor.h); EGL and OpenGL ES come from static Mesa.
+# Texture mapper and coordinated graphics are on for WebCore's layer rules
+# (which elements get layers, tiled contents, scrollbars), which SOS2's
+# compositor (programs/browser/web_compositor.h) follows; their GPU code is
+# built and never runs. EGL and OpenGL ES come from static Mesa.
 foreach (feature USE_SKIA USE_HARFBUZZ USE_FONT_VARIANT_VIA_FEATURES USE_THEME_ADWAITA ENABLE_DRAG_SUPPORT
                  USE_TEXTURE_MAPPER USE_COORDINATED_GRAPHICS)
     SET_AND_EXPOSE_TO_BUILD(${feature} TRUE)

@@ -16,14 +16,9 @@ Open work; the other documents describe what exists.
    stores, and every device's update writes, still go a sector at a time:
    give them multi-block transfers, as the Nexus 5's driver has (updates
    leave the drivers' `write_many` unused).
-4. **Compositing and GPU drawing.** In the CPU compositor: composited fixed
-   and overflow-scrolling elements, masks and blend modes. In the GPU
-   compositor: damage tracking and worker-thread tiles. With virgl: fewer
-   device requests per frame. Measure the power use of
-   [WebGL on the Redmi 2's Adreno 306](gpu.md#redmi-2-adreno). On the
-   Nexus 5, play video on GPU pages through the video presenter, as on the
-   CPU: reading the page's frames back loses 9% of the video's frames
-   ([GPU rasterization](gpu.md#gpu-rasterization)).
+4. **Compositing and GPU drawing.** In the compositor: composited fixed
+   and overflow-scrolling elements, masks and blend modes. Measure the
+   power use of [WebGL on the Redmi 2's Adreno 306](gpu.md#redmi-2-adreno).
 5. **A 64-bit device.** The AArch64 system runs on the
    [Galaxy Tab A7 Lite](gta7lite.md); the Redmi 2 cannot leave 32-bit mode.
    Next: the tablet's chip asleep in standby, through MediaTek's power
@@ -48,7 +43,7 @@ Open work; the other documents describe what exists.
    (about 25-30 ms each) in steps instead of holding CPU 0's loop. In the
    browser, sound from more than one element at a time (a second video plays
    silently), and volume and mute that reach the half second already
-   queued, which needs `SYS_AUDIO` to take them.
+   queued, which needs the audio calls to take them.
 9. **Power.** The Redmi 2's CPU rail below the fused open-loop voltage (the
    stock CPR's closed loop); Wi-Fi's share in power save; the display's
    power domain; the Nexus 5's cores below their 1497.6 MHz floor while
@@ -107,6 +102,5 @@ Open work; the other documents describe what exists.
     | Fastboot's `flash:boot`; restart into the bootloader from the updater, as on the tablet | Nexus 5 |
     | The command-mode panel in the display-delay estimate (its frames show at a later poll) | Nexus 5 |
     | The video scaler in SSE2, as in NEON on ARM | x64, x86 |
-    | virgl tried, as on the ARM machines | x64, x86 |
     | USB keyboards and mice tried (so far a keyboard on the Redmi 2, and QEMU's PC) | Nexus 5, tablet |
     | USB hubs behind the device's ports; an on-screen keyboard that stays shut beside a physical one | every device |

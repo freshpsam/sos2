@@ -1,5 +1,5 @@
-/* Static x86 programs: ELF32 in the image window WEB_IMAGE_BASE to
- * WEB_IMAGE_END (include/user_abi.h), as sdk/runtime/linker-x64.ld for x64.
+/* Static x86 programs: ELF32 in the image window USER_IMAGE_BASE to
+ * USER_IMAGE_END (include/user_abi.h), as sdk/runtime/linker-x64.ld for x64.
  * The code is at fixed addresses but for the distro's position-independent
  * libgcc, whose GOT the linker fills and keeps with the data. TLS is x86's
  * variant 2 (sdk/runtime/threads.c). */

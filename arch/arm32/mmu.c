@@ -19,14 +19,8 @@
  * write-back attributes. Scanout and DMA remain non-cacheable.
  * The allocator's free pages are non-cacheable; transitions happen only while
  * no CPU can execute the owning address space. No device uses user pages as DMA.
- * The shared engine is mapped with 1 MiB sections (vm_map_shared), and so is
- * every whole aligned megabyte of a private mapping, the heaps', whose first
- * touch finds contiguous memory (vm_fault): with 4 KiB pages alone the
- * Nexus 5 spent a large part of its time walking tables. Software reads
- * every private megabyte's table through vm_space.tables, never through the
- * root, where a section may stand for it (folded) and an entry is briefly
- * absent while it changes size; whatever changes an entry of a folded table
- * unfolds it first.
+ * The shared engine is mapped with 1 MiB sections (vm_map_shared); private
+ * memory has 4 KiB pages alone.
  * Translation tables are cached, and so are the table walks (TTBR0's TTB
  * flags, those of Linux's ARMv7 SMP setup): with the Multiprocessing
  * Extensions a write-back, inner shareable walk is coherent with the data
@@ -70,7 +64,6 @@ enum {
     SECTION_CACHED = (1 << 12) | (3 << 2),
     SECTION_SHARED = 1 << 16,
     SECTION_USER_RO = (1 << 15) | (2 << 10),
-    SECTION_USER_RW = 3 << 10,
     SECTION_XN = 1 << 4,
     SECTION_PAGES = 256
 };
@@ -487,23 +480,16 @@ void vm_shared_trim(void) {
 
 bool vm_create(struct vm_space *s) {
     *s = (struct vm_space){0};
-    _Static_assert((USER_END - USER_BASE) >> 20 <= PAGE_SIZE / sizeof(pte_t),
-                   "the tables' directory: a page");
     s->root = table_alloc(4);
     if (!s->root) return false;
-    s->tables = table_alloc(1);
-    if (!s->tables) {
-        vm_cpu_free(s->root, 4);
-        s->root = 0;
-        return false;
-    }
     memcpy(s->root, kernel_root, sizeof(kernel_root));
     return true;
 }
 
 static uint32_t *user_table(const struct vm_space *s, uint32_t address) {
     if (!s->root || address < USER_BASE || address >= USER_END) return 0;
-    return (uint32_t *)(uintptr_t)s->tables[(address - USER_BASE) >> 20];
+    uint32_t descriptor = s->root[address >> 20];
+    return (descriptor & 3) == TABLE ? (uint32_t *)(uintptr_t)(descriptor & ~1023u) : 0;
 }
 
 /* Links a megabyte's new table: zeroed before, as a mapping may add tables
@@ -513,18 +499,16 @@ static uint32_t *new_user_table(struct vm_space *s, uint32_t address) {
     uint32_t *table = table_alloc(1);
     if (!table) return 0;
     __asm__ volatile("dsb ishst" ::: "memory");
-    s->tables[(address - USER_BASE) >> 20] = (uintptr_t)table;
-    s->root[address >> 20] = (uintptr_t)table | 1 | 4;
+    s->root[address >> 20] = (uintptr_t)table | TABLE | 4;
     return table;
 }
 
-/* Section bits for permissions, as user_pte's for a page. */
+/* A read-only section's bits for permissions, as user_pte's for a page. */
 static uint32_t section_bits(unsigned permissions) {
     uint32_t features;
     __asm__ volatile("mrc p15, 0, %0, c0, c1, 4" : "=r"(features)); /* ID_MMFR0 */
     return SECTION | SECTION_CACHED | SECTION_SHARED | ((features & 15) >= 4 ? SECTION_PXN : 0) |
-           ((permissions & VM_WRITE) ? SECTION_USER_RW : SECTION_USER_RO) |
-           ((permissions & VM_EXEC) ? 0 : SECTION_XN);
+           SECTION_USER_RO | ((permissions & VM_EXEC) ? 0 : SECTION_XN);
 }
 
 /* TLBIALLIS: every CPU's entries of any size, and its walk caches', after
@@ -535,30 +519,6 @@ static void tlb_invalidate_all_cpus(void) {
                      :
                      : "r"(zero)
                      : "memory");
-}
-
-/* Changes a first-level entry that CPUs may have cached: break, every CPU's
- * invalidation, then make. A thread that touches the megabyte meanwhile
- * faults, and vm_fault has it wait for the space's lock, which the caller
- * holds unless the space is quiescent. */
-static void root_replace(struct vm_space *s, uint32_t address, uint32_t descriptor) {
-    uint32_t at = address & ~0xfffffu;
-    s->root[at >> 20] = 0;
-    tlb_invalidate_all_cpus();
-    s->root[at >> 20] = descriptor;
-    __asm__ volatile("dsb ishst" ::: "memory");
-}
-
-/* Whether a section stands for a private megabyte's table. */
-static bool folded(const struct vm_space *s, uint32_t address) {
-    return user_table(s, address) && (s->root[address >> 20] & 3) != TABLE;
-}
-
-/* Before any entry of a private section changes: the space is quiescent. */
-static void unfold(struct vm_space *s, uint32_t address) {
-    if (!folded(s, address)) return;
-    root_replace(s, address, (uintptr_t)user_table(s, address) | 1 | 4);
-    epoch_advance();
 }
 
 /* The section over a user address, or 0. */
@@ -576,7 +536,6 @@ static uint32_t *unlink_empty_table(struct vm_space *s, uint32_t address) {
     for (unsigned i = 0; i < 256; ++i)
         if (table[i]) return 0;
     s->root[address >> 20] = 0;
-    s->tables[(address - USER_BASE) >> 20] = 0;
     return table;
 }
 
@@ -609,7 +568,6 @@ void vm_destroy(struct vm_space *s) {
         for (uint32_t address = USER_BASE; address < USER_END; address += 0x100000) {
             uint32_t *table = user_table(s, address);
             if (!table) continue;
-            /* A private section's hardware entry goes before its pages do. */
             s->root[address >> 20] = 0;
             for (unsigned i = 0; i < 256; ++i)
                 /* Also the pages that an unmapping in progress holds. */
@@ -623,7 +581,6 @@ void vm_destroy(struct vm_space *s) {
             vm_cpu_free(table, 1);
         }
         vm_cpu_free(s->root, 4);
-        vm_cpu_free(s->tables, 1);
         epoch_advance();
         if (s->shared) {
             if (!shared_users) panic("shared page block reference count");
@@ -644,7 +601,7 @@ static void *private_page(void) {
 
 bool vm_map(struct vm_space *s, user_ptr address, unsigned permissions) {
     if (!s->root || (address & (PAGE_SIZE - 1)) || address < USER_BASE || address >= USER_END ||
-        s->mapped_pages >= USER_PAGE_QUOTA || (permissions & ~7u) ||
+        s->mapped_pages >= USER_MEMORY_QUOTA || (permissions & ~7u) ||
         (permissions && (!(permissions & VM_READ) || !user_permissions(permissions))))
         return false;
     uint32_t *table = user_table(s, address);
@@ -713,56 +670,11 @@ static void instruction_sync_all(void) {
                      : "memory");
 }
 
-/* Whether a megabyte awaits its first touch whole, with one set of
- * permissions the process has: then a section can stand for it. */
-static bool whole_lazy(const uint32_t *table) {
-    if (!lazy(table[0]) || !lazy_permissions(table[0])) return false;
-    for (unsigned i = 1; i < SECTION_PAGES; ++i)
-        if (table[i] != table[0]) return false;
-    return true;
-}
-
-/* A megabyte's first touch: all of it, on one run of pages under a section,
- * if such a run is free and memory is not short. */
-static bool commit_section(struct vm_space *s, uint32_t address) {
-    uint32_t base = address & ~0xfffffu, *table = user_table(s, base);
-    if (base < USER_HEAP_BASE || USER_HEAP_END - base < 0x100000u ||
-        pages_available() < SECTION_PAGES + PAGES_SHORT ||
-        s->mapped_pages + SECTION_PAGES + PAGES_SHORT > USER_PAGE_QUOTA || !whole_lazy(table))
-        return false;
-    uintptr_t run = (uintptr_t)pages_reserve_run(SECTION_PAGES);
-    if (!run) return false;
-    /* Zeroed and made cached outside the lock, as vm_fault's single page. */
-    for (unsigned i = 0; i < SECTION_PAGES; ++i) {
-        pages_zero((void *)(run + i * PAGE_SIZE));
-        user_alias(run + i * PAGE_SIZE, true);
-    }
-    spin_lock(&s->lock);
-    bool commit = whole_lazy(table) && s->mapped_pages + SECTION_PAGES <= USER_PAGE_QUOTA;
-    unsigned permissions = lazy_permissions(table[0]);
-    if (commit) {
-        /* The table goes out of the walks before its entries turn valid, so
-         * that no CPU sees both sizes. */
-        root_replace(s, base, run | section_bits(permissions));
-        for (unsigned i = 0; i < SECTION_PAGES; ++i)
-            table[i] = user_pte(run + i * PAGE_SIZE, permissions);
-        s->mapped_pages += SECTION_PAGES;
-    }
-    spin_unlock(&s->lock);
-    if (!commit)
-        for (unsigned i = 0; i < SECTION_PAGES; ++i) free_user_page(run + i * PAGE_SIZE);
-    else if (permissions & VM_EXEC) instruction_sync_all();
-    return commit;
-}
-
 bool vm_fault(struct vm_space *s, user_ptr address) {
     uint32_t *table = user_table(s, address);
     if (!table) return user_section(s, address) != 0;
     uint32_t *pte = &table[(address >> 12) & 255];
-    /* Past any change another CPU is making to this megabyte. */
-    spin_lock(&s->lock);
-    spin_unlock(&s->lock);
-    if (lazy(*pte) && !commit_section(s, address) && lazy(*pte)) {
+    if (lazy(*pte)) {
         /* The page is made ready outside the lock, which then holds only
          * the entry's change; one that lost the race to another CPU goes
          * back. */
@@ -770,7 +682,7 @@ bool vm_fault(struct vm_space *s, user_ptr address) {
         if (!page) return false;
         spin_lock(&s->lock);
         uint32_t entry = *pte;
-        bool commit = lazy(entry) && s->mapped_pages < USER_PAGE_QUOTA;
+        bool commit = lazy(entry) && s->mapped_pages < USER_MEMORY_QUOTA;
         if (commit) {
             *pte = user_pte((uintptr_t)page, lazy_permissions(entry));
             __asm__ volatile("dsb ishst" ::: "memory");
@@ -780,8 +692,7 @@ bool vm_fault(struct vm_space *s, user_ptr address) {
         if (!commit) free_user_page((uintptr_t)page);
         else if (lazy_permissions(entry) & VM_EXEC) instruction_sync_all();
     }
-    /* Present: also a megabyte that another CPU was turning into a section
-     * when this one faulted on it; that CPU held the lock until it had. */
+    /* Present: also a page that another CPU committed first. */
     spin_lock(&s->lock);
     bool present = (*pte & SMALL) != 0;
     spin_unlock(&s->lock);
@@ -847,7 +758,6 @@ bool vm_protect(struct vm_space *s, user_ptr address, unsigned permissions) {
         return true;
     }
     if (!(*pte & SMALL) || shared_page(*pte & ~4095u) || device_entry(*pte)) return false;
-    unfold(s, address);
     if (permissions & VM_EXEC) clean_user_page(*pte & ~4095u);
     *pte = user_pte(*pte & ~4095u, permissions);
     epoch_advance();
@@ -862,16 +772,6 @@ bool vm_clear(struct vm_space *s, user_ptr address) {
     if (lazy(entry)) return true;
     uintptr_t physical = entry & ~4095u;
     if (!(entry & SMALL) || shared_page(physical) || device_entry(entry)) return false;
-    if (folded(s, address)) {
-        /* A section keeps its pages, and with them its one TLB entry for
-         * the megabyte: zeroed in place. */
-        memset((void *)physical, 0, PAGE_SIZE);
-        if (!(entry & XN)) {
-            clean_user_page(physical);
-            epoch_advance();
-        }
-        return true;
-    }
     /* The page goes back to the pool; the next touch commits a new one. */
     *pte = lazy_entry(entry_permissions(entry));
     free_user_page(physical);
@@ -952,7 +852,6 @@ bool vm_release(struct vm_space *s, user_ptr address, unsigned count) {
     }
     for (unsigned i = 0; i < count; ++i) {
         uint32_t at = address + i * PAGE_SIZE;
-        unfold(s, at);
         uint32_t *pte = &user_table(s, at)[(at >> 12) & 255], entry = *pte;
         *pte = 0;
         if (lazy(entry)) continue;
@@ -1016,11 +915,6 @@ static user_ptr find_range(const struct vm_space *s, unsigned count, unsigned al
         }
     }
     return 0;
-}
-
-bool vm_occupied(const struct vm_space *s, user_ptr address) {
-    uint32_t *table = user_table(s, address);
-    return table ? table[(address >> 12) & 255] != 0 : user_section(s, address) != 0;
 }
 
 /* The second-level tables count pages from address need, those missing
@@ -1126,7 +1020,6 @@ bool vm_unmap_begin(struct vm_space *s, user_ptr address, unsigned count) {
     }
     for (uint32_t at = address, n; at < end; at += n) {
         n = table_stretch(at, end);
-        unfold(s, at);
         uint32_t *entry = &user_table(s, at)[(at >> 12) & 255];
         for (unsigned i = 0; i < n / PAGE_SIZE; ++i)
             entry[i] = lazy(entry[i]) ? RETIRED : (entry[i] & ~4095u) | FREEING;

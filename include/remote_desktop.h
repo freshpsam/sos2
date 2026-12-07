@@ -30,10 +30,6 @@ void remote_desktop_settings_service(void);
 bool remote_desktop_set(bool on);
 /* Enabled, including while the password is pending. */
 bool remote_desktop_on(void);
-/* A viewer is connected: pages then present CPU frames, which the
- * composition holds (QEMU's virgl shows GPU frames past it; a page open
- * there gives up its GPU, for as long as it stays open). */
-bool remote_desktop_viewing(void);
 /* The password, or "" while it is being prepared or the server is off. */
 const char *remote_desktop_password(void);
 /* The desktop's status line while a viewer is connected, with its address;
@@ -56,7 +52,7 @@ void remote_desktop_damage(const struct framebuffer *source, unsigned x, unsigne
 /* The desktop has just taken a page's frame that began with this scroll, in
  * the page's coordinates, top rows down the desktop: the viewer moves the
  * pixels it has instead of receiving them again. */
-void remote_desktop_scroll(const struct user_pixel_scroll *, unsigned top);
+void remote_desktop_scroll(const struct user_surface_scroll *, unsigned top);
 /* Each network poll once lwIP runs, at the main loop's time: addressed, the
  * network has an address. */
 void remote_desktop_poll(uint64_t now, bool addressed);

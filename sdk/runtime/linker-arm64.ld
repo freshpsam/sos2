@@ -1,5 +1,5 @@
-/* Static arm64 programs: ELF64 in the image window WEB_IMAGE_BASE to
- * WEB_IMAGE_END (include/user_abi.h), as sdk/runtime/linker-arm32.ld for ARM32. */
+/* Static arm64 programs: ELF64 in the image window USER_IMAGE_BASE to
+ * USER_IMAGE_END (include/user_abi.h), as sdk/runtime/linker-arm32.ld for ARM32. */
 ENTRY(_start)
 
 PHDRS

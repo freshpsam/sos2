@@ -1,21 +1,20 @@
 /* Calculator: a native SOS2 app (include/apps.h). It draws with the desktop's
- * 5x7 font (kernel/graphics.c) into its page surface and takes touch
- * and keyboard input from the page host. Multiplication and division come
- * before addition and subtraction: 12+3*4= is 24. */
+ * 5x7 font (<sos2/graphics.h>) into its surface and takes touch and keyboard
+ * input as events (<sos2.h>). Multiplication and division come before
+ * addition and subtraction: 12+3*4= is 24. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <sos2/services.h>
-#include "graphics.h"
+#include <sos2.h>
+#include <sos2/graphics.h>
 
 /* The keys on the right, the display filling the width left of them: the
- * surface's (SYS_SURFACE_WIDTH), measured at the start. Keys are 96 pixels
+ * surface's (sos2_surface_width), measured at the start. Keys are 96 pixels
  * wide, narrower on a narrow screen, down to 64, to leave the display
  * DISPLAY_MIN. */
 enum {
-    HEIGHT = WEB_HEIGHT,
+    HEIGHT = USER_SURFACE_HEIGHT,
     DISPLAY_X = 16,
     DISPLAY_Y = 16,
     DISPLAY_H = HEIGHT - 32,
@@ -40,7 +39,7 @@ enum {
     EQUALS = 0x61e0bd,
 };
 
-static uint32_t pixels[WEB_WIDTH_MAX * HEIGHT];
+static uint32_t pixels[USER_SURFACE_WIDTH_MAX * HEIGHT];
 static int width, keys_x, display_w, key_w;
 /* ARGB so that every pixel is opaque. */
 static struct framebuffer screen;
@@ -115,7 +114,9 @@ static void format_number(double value, char *out, size_t size) {
 }
 
 static void present(int x, int y, int width, int height) {
-    (void)sos2_present_damage(pixels, (unsigned)x, (unsigned)y, (unsigned)width, (unsigned)height);
+    struct user_surface_rect changed = {(uint32_t)x, (uint32_t)y, (uint32_t)width,
+                                        (uint32_t)height};
+    (void)sos2_surface_present(pixels, 0, &changed, 1);
 }
 
 /* The main line: the operand being typed, the computed one or the last number. */
@@ -335,9 +336,9 @@ static void show_pressed(int index) {
     }
 }
 
-static void pointer(const struct user_input_event *event) {
+static void pointer(const struct user_event *event) {
     int hit = key_at(event->x, event->y);
-    if (event->flags & INPUT_CANCEL) {
+    if (event->flags & USER_EVENT_CANCEL) {
         armed = -1;
         show_pressed(-1);
         return;
@@ -355,7 +356,7 @@ static void pointer(const struct user_input_event *event) {
         if (key >= 0 && key == hit) act(keys[key / COLUMNS][key % COLUMNS].label);
         return;
     }
-    if (event->flags & INPUT_DOWN) show_pressed(hit == armed ? armed : -1);
+    if (event->flags & USER_EVENT_DOWN) show_pressed(hit == armed ? armed : -1);
 }
 
 /* US layout, main keys and keypad. */
@@ -393,12 +394,12 @@ static char key_action(unsigned code, bool shift) {
     }
 }
 
-static void handle(const struct user_input_event *event) {
-    if (event->type == INPUT_POINTER) pointer(event);
-    else if (event->type == INPUT_KEY && (event->flags & INPUT_DOWN)) {
-        char c = key_action(event->code, event->modifiers & INPUT_SHIFT);
-        if (c && (!(event->flags & INPUT_REPEAT) || c == '<')) act(c);
-    } else if (event->type == INPUT_RESET || event->type == INPUT_FOCUS) {
+static void handle(const struct user_event *event) {
+    if (event->type == USER_EVENT_POINTER) pointer(event);
+    else if (event->type == USER_EVENT_KEY && (event->flags & USER_EVENT_DOWN)) {
+        char c = key_action(event->code, event->modifiers & USER_KEY_SHIFT);
+        if (c && (!(event->flags & USER_EVENT_REPEAT) || c == '<')) act(c);
+    } else if (event->type == USER_EVENT_RESET || event->type == USER_EVENT_FOCUS) {
         armed = -1;
         show_pressed(-1);
     }
@@ -409,14 +410,11 @@ int main(void) {
     gfx_rect(&screen, 0, 0, width, HEIGHT, BACKGROUND);
     render_display();
     for (int i = 0; i < ROWS * COLUMNS; ++i) render_key(i, false);
-    sos2_present(pixels, (uint32_t)width * HEIGHT * 4);
+    (void)sos2_surface_present(pixels, 0, 0, 0);
+    /* Asleep until something happens. */
     for (;;) {
-        struct user_input_event event;
-        if (sos2_next_event(&event) == 1) {
-            handle(&event);
-            continue;
-        }
-        struct timespec pause = {0, 16 * 1000 * 1000};
-        nanosleep(&pause, 0);
+        struct user_event events[16];
+        int count = sos2_event_read(events, 16, USER_THREAD_WAIT_FOREVER);
+        for (int i = 0; i < count; ++i) handle(&events[i]);
     }
 }

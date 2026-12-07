@@ -1,0 +1,62 @@
+#ifndef SOS2_H
+#define SOS2_H
+/* An app's whole system interface: its surface, its events, sound and the
+ * network. Files, time, memory and threads are the C library's. Each function
+ * is its system call's name in lower case (include/user_abi.h) and returns 0
+ * or more, or a negative errno value such as -EAGAIN; none sets errno. */
+#include <stddef.h>
+#include <stdint.h>
+#include <user_abi.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* The surface's width in pixels, USER_SURFACE_WIDTH_MIN to
+ * USER_SURFACE_WIDTH_MAX, the same for the whole boot; its height is
+ * USER_SURFACE_HEIGHT. Read from the start block: no call. */
+unsigned sos2_surface_width(void);
+/* Shows pixels, the whole surface's (width * USER_SURFACE_HEIGHT of them,
+ * 0x00rrggbb). With rectangles (USER_SURFACE_RECT_MAX at most) only those
+ * changed; with a scroll the rows it names moved first. Neither: the whole
+ * surface changed. */
+int sos2_surface_present(const uint32_t *pixels, const struct user_surface_scroll *scroll,
+                         const struct user_surface_rect *rects, unsigned count);
+/* Asks for the touch keyboard (1) or lets it go (0). A surface event follows
+ * when the rows in view change. */
+int sos2_surface_keyboard(int wanted);
+/* Fills up to count events and returns how many. With none waiting it
+ * returns 0 at once for a timeout of 0, else waits up to timeout_us
+ * microseconds (USER_THREAD_WAIT_FOREVER: until one arrives). A new process
+ * finds a surface event waiting. */
+int sos2_event_read(struct user_event *events, unsigned count, uint32_t timeout_us);
+/* A short buzz of the phone's vibrator, for a finger landing on one of the
+ * app's own buttons: once for each press the app was sent (four at most
+ * wait), until 250 ms after the latest. -EAGAIN when no press waits for it. */
+int sos2_haptic_tap(void);
+
+/* Sound: one stream a process, USER_AUDIO_RATE Hz, USER_AUDIO_CHANNELS
+ * interleaved signed 16-bit samples a frame. It starts at the first write or
+ * pause and lasts until close. Write returns the frames taken, fewer than
+ * count (or 0) while the device's queue is full; -EAGAIN when every stream
+ * is taken. Status without a stream reports the device's figures. */
+int sos2_audio_write(const int16_t *frames, unsigned count);
+int sos2_audio_pause(int paused);
+int sos2_audio_flush(void);
+int sos2_audio_status(struct user_audio_status *status);
+int sos2_audio_close(void);
+
+/* The network: TCP connections by host name or address, USER_NET_HANDLE_MAX
+ * a process. No call blocks. Open returns a handle at once: ask status until
+ * its state is USER_NET_CONNECTED or USER_NET_FAILED (its error is a negative
+ * errno value). Read and write move at most USER_NET_IO_MAX bytes a call and
+ * may move fewer; -EAGAIN means try again after a sleep. Read returns 0 at
+ * the end of the stream. Close ends the connection gracefully when it can. */
+int sos2_net_info(struct user_net_info *info);
+int sos2_net_open(const char *host, unsigned port);
+int sos2_net_close(int handle);
+int sos2_net_read(int handle, void *buffer, size_t size);
+int sos2_net_write(int handle, const void *data, size_t size);
+int sos2_net_status(int handle, struct user_net_status *status);
+#ifdef __cplusplus
+}
+#endif
+#endif

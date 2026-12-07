@@ -6,7 +6,7 @@ system like the browser: the bundle gets them as /bin/sos2-updater and
 /bin/sos2-filer, and the desktop's FILER and UPDATER buttons open them
 (include/apps.h). Each app is a directory apps/<id>/ holding app.json
 ({"name": ...}, optionally "libraries": SDK libraries from `make engine` to
-link, such as mbedtls or console, the terminal of sdk/console, which Filer
+link, such as mbedtls or terminal, the terminal of sdk/terminal, which Filer
 has too), icon.txt and its C sources. icon.txt is square pixel art scaled to
 48x48: "# " starts a comment, "color <character> <RRGGBB>" defines a cell
 color, "." is transparent, and the other lines are the rows of cells. The bundle gets /apps/<id>/program, /apps/<id>/icon and
@@ -33,7 +33,7 @@ OUT = runtime.BASE/'apps'
 UPDATER = ROOT/'programs/updater'
 UPDATER_LIBRARIES = ['mbedtls', 'mbedx509', 'mbedcrypto']
 FILER = ROOT/'programs/filer'
-FILER_LIBRARIES = ['console']
+FILER_LIBRARIES = ['terminal']
 SOURCES_SUFFIX = '.sources'
 # The kernel's limits: APP_LIMIT, APP_ID_MAX, APP_NAME_MAX and APP_ICON_SIZE.
 LIMITS = dict(re.findall(r'#define APP_(\w+)\s+(\d+)u?\b', (ROOT/'include/apps.h').read_text()))
@@ -118,7 +118,7 @@ def app_directories():
 def sources():
     """The files the programs come from: what the compiler reads for the
     updater, Filer and each app (its -MM list, system headers aside), the
-    apps' app.json and icon.txt, and the SDK, libsos2's and the console's
+    apps' app.json and icon.txt, and the SDK, libsos2's and the terminal's
     sources included. The packer fixes the browser executable's guest path
     and alignment, which must match the kernel consuming the bundle."""
     found = {ROOT/'tools/runtime_bundle.py'}

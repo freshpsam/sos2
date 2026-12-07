@@ -30,7 +30,7 @@ own files).
  #include <wtf/Vector.h>
 +
 +#if OS(SOS2)
-+#include <sos2/services.h>
++#include <sos2/system.h>
 +#endif
  #include <stdint.h>
  
@@ -40,7 +40,7 @@ own files).
  #elif OS(WINDOWS)
          FlushInstructionCache(GetCurrentProcess(), code, size);
 +#elif OS(SOS2)
-+        sos2_icache_sync(code, size);
++        sos2_memory_sync(code, size);
  #else
  #error "The cacheFlush support is missing on this platform."
  #endif
@@ -252,7 +252,7 @@ own files).
  
  #include "config.h"
 +#if OS(SOS2)
-+#include <sos2/services.h>
++#include <sos2/system.h>
 +#endif
  #include <wtf/FastMalloc.h>
  
@@ -447,7 +447,7 @@ own files).
  
  #include "config.h"
 +#if OS(SOS2)
-+#include <sos2/services.h>
++#include <sos2/system.h>
 +#endif
  #include <bmalloc/bmalloc.h>
  #include <wtf/AvailableMemory.h>
@@ -490,26 +490,39 @@ own files).
      // subspan to exclude the trailing guard pages.
 --- a/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
 +++ b/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
-@@ -75,7 +75,9 @@
+@@ -75,7 +75,11 @@
  
  #if !OS(DARWIN) && OS(UNIX)
  
-+#if !OS(SOS2)
++#if OS(SOS2)
++#include <sos2/system.h>
++#else
  #include <semaphore.h>
 +#endif
  #include <sys/mman.h>
  #include <unistd.h>
  #include <pthread.h>
-@@ -99,7 +101,7 @@ namespace WTF {
+@@ -97,9 +101,18 @@
  
+ namespace WTF {
+ 
++#if OS(SOS2)
++// The registers a suspension fills in: allocated with the thread, since
++// nothing may allocate while another thread is stopped.
++Thread::~Thread()
++{
++    delete m_platformRegisters;
++}
++#else
  Thread::~Thread() = default;
++#endif
  
 -#if !OS(DARWIN)
 +#if !OS(DARWIN) && !OS(SOS2)
  class Semaphore final {
      WTF_MAKE_NONCOPYABLE(Semaphore);
      WTF_DEPRECATED_MAKE_FAST_ALLOCATED(Semaphore);
-@@ -206,7 +208,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+@@ -206,7 +219,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
      }
      g_wtfConfig.isThreadSuspendResumeSignalConfigured = true;
  
@@ -518,7 +531,7 @@ own files).
      globalSemaphoreForSuspendResume.construct(0);
  
      // Signal handlers are process global configuration.
-@@ -247,7 +249,7 @@ ThreadIdentifier Thread::currentID()
+@@ -247,7 +260,7 @@ ThreadIdentifier Thread::currentID()
  
  void Thread::initializeCurrentThreadEvenIfNonWTFCreated()
  {
@@ -527,7 +540,7 @@ own files).
      RELEASE_ASSERT(g_wtfConfig.isThreadSuspendResumeSignalConfigured);
      sigset_t mask;
      sigemptyset(&mask);
-@@ -565,17 +567,30 @@ Thread& Thread::initializeCurrentTLS()
+@@ -565,17 +578,31 @@ Thread& Thread::initializeCurrentTLS()
  
  bool Thread::signal(int signalNumber)
  {
@@ -549,9 +562,10 @@ own files).
 -#if OS(DARWIN)
 +#if OS(SOS2)
 +    if (!m_suspendCount) {
-+        int error = sos2_thread_suspend(m_handle);
++        // One call stops the thread and reads its registers.
++        int error = sos2_thread_suspend(m_handle, &m_platformRegisters->native);
 +        if (error)
-+            return makeUnexpected(error);
++            return makeUnexpected(-error);
 +    }
 +    ++m_suspendCount;
 +    return { };
@@ -559,7 +573,7 @@ own files).
      kern_return_t result = thread_suspend(m_platformThread);
      if (result != KERN_SUCCESS)
          return makeUnexpected(result);
-@@ -604,7 +619,11 @@ auto Thread::suspend(const ThreadSuspendLocker&) -> Expected<void, PlatformSuspe
+@@ -604,7 +631,11 @@ auto Thread::suspend(const ThreadSuspendLocker&) -> Expected<void, PlatformSuspe
  
  void Thread::resume(const ThreadSuspendLocker&)
  {
@@ -572,21 +586,31 @@ own files).
      thread_resume(m_platformThread);
  #else
      if (m_suspendCount == 1) {
-@@ -661,7 +680,12 @@ static ThreadStateMetadata NODELETE threadStateMetadata()
+@@ -661,7 +692,12 @@ static ThreadStateMetadata NODELETE threadStateMetadata()
  
  size_t Thread::getRegisters(const ThreadSuspendLocker&, PlatformRegisters& registers)
  {
 -#if OS(DARWIN)
 +#if OS(SOS2)
 +    RELEASE_ASSERT(m_suspendCount);
-+    RELEASE_ASSERT(!sos2_thread_context(m_handle, &registers.native));
++    registers = *m_platformRegisters;
 +    registers.stackPointer = reinterpret_cast<void*>(registers.native.sp);
 +    return sizeof(registers);
 +#elif OS(DARWIN)
      auto metadata = threadStateMetadata();
      kern_return_t result = thread_get_state(m_platformThread, metadata.flavor, (thread_state_t)&registers, &metadata.userCount);
      if (result != KERN_SUCCESS) {
-@@ -792,7 +816,14 @@ bool ThreadCondition::timedWait(Mutex& mutex, WallTime absoluteTime)
+@@ -683,6 +719,9 @@ void Thread::establishPlatformSpecificHandle(pthread_t handle)
+     m_handle = handle;
+ #if OS(DARWIN)
+     m_platformThread = pthread_mach_thread_np(handle);
++#elif OS(SOS2)
++    if (!m_platformRegisters)
++        m_platformRegisters = new PlatformRegisters;
+ #endif
+ }
+ 
+@@ -792,7 +831,14 @@ bool ThreadCondition::timedWait(Mutex& mutex, WallTime absoluteTime)
          return true;
      }
  
@@ -601,7 +625,7 @@ own files).
  
      time_t timeSeconds = static_cast<time_t>(rawSeconds);
      long timeNanoseconds = static_cast<long>((rawSeconds - timeSeconds) * 1E9);
-@@ -801,7 +832,11 @@ bool ThreadCondition::timedWait(Mutex& mutex, WallTime absoluteTime)
+@@ -801,7 +847,11 @@ bool ThreadCondition::timedWait(Mutex& mutex, WallTime absoluteTime)
      targetTime.tv_sec = timeSeconds;
      targetTime.tv_nsec = timeNanoseconds;
  

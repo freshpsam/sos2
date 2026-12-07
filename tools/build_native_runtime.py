@@ -122,19 +122,19 @@ def sdk():
     # and every program links all of libsos2.
     archive=build/'libsos2.a';archive.unlink(missing_ok=True)
     run([arch.tool('ar'),'rcs',str(archive),*objects],build,'sdk-archive')
-    console()
+    terminal()
 
 
-def console():
-    """libconsole: sdk/console's terminal, for the programs that ask for it
-    (apps by app.json's "libraries"). They bring the drawing code it calls,
+def terminal():
+    """libterminal: sdk/terminal, for the programs that ask for it (apps by
+    app.json's "libraries"). They bring the drawing code it calls,
     kernel/graphics.c."""
     build=BASE/'sdk';build.mkdir(parents=True,exist_ok=True)
     output=build/'terminal.c.o'
-    run([arch.tool('gcc'),*sdk_flags(),'-Wall','-Wextra','-Werror','-c',str(ROOT/'sdk/console/terminal.c'),'-o',str(output)],
+    run([arch.tool('gcc'),*sdk_flags(),'-Wall','-Wextra','-Werror','-c',str(ROOT/'sdk/terminal/terminal.c'),'-o',str(output)],
         build,'sdk-terminal.c')
-    archive=SYSROOT/'lib/libconsole.a';archive.unlink(missing_ok=True)
-    run([arch.tool('ar'),'rcs',str(archive),str(output)],build,'sdk-console-archive')
+    archive=SYSROOT/'lib/libterminal.a';archive.unlink(missing_ok=True)
+    run([arch.tool('ar'),'rcs',str(archive),str(output)],build,'sdk-terminal-archive')
 
 
 def unwind():

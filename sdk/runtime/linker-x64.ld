@@ -1,5 +1,5 @@
-/* Static x64 programs: ELF64 in the image window WEB_IMAGE_BASE to
- * WEB_IMAGE_END (include/user_abi.h), as sdk/runtime/linker-arm64.ld for
+/* Static x64 programs: ELF64 in the image window USER_IMAGE_BASE to
+ * USER_IMAGE_END (include/user_abi.h), as sdk/runtime/linker-arm64.ld for
  * arm64. The code is RIP-relative (-fpie); the linker resolves what remains
  * of the GOT, which stays with the data. TLS is x64's variant 2
  * (sdk/runtime/threads.c). */

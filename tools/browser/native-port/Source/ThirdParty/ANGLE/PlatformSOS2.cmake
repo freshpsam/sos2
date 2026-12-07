@@ -22,7 +22,7 @@ list(APPEND ANGLE_SOURCES
 list(APPEND ANGLEGLESv2_LIBRARIES Threads::Threads)
 
 # WebCore calls ANGLE's GL_* entry points only. ANGLE's own gl* functions
-# would collide with Mesa's, which Skia and TextureMapper call.
+# would collide with Mesa's, which WebKit's own GL code names.
 set(libglesv2_sources "")
 
 # Smaller code for the boot partitions (the Nexus 5's 22 MiB); WebGL's time

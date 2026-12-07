@@ -1,15 +1,13 @@
 SOS2 port of Mesa 26.2.0 (tools/build_native_mesa.py): a POSIX-like host
 system named 'sos2' with static EGL, GLES and Gallium archives, no regex,
 sockets, SA_SIGINFO or per-thread CPU clocks, and a 32-bit off_t. Futexes map
-to the SDK's sos2_wait/sos2_wake, so Mesa's many small locks never take one
-of the SDK's fixed pthread mutex slots. Like other systems with libdrm, SOS2
-asks the render node for PRIME support, which its libdrm shim provides for
-EGL's dma-buf export. The draw module, which softpipe uses, translates
-vertices with C rather than generated SSE code. freedreno is built with its
-a3xx backend alone, for the Adreno 3xx phones, and on the A306 flushes the
-HLSQ before indirect constant loads, which otherwise wedge it (Mesa MR
-!44653, mesa#12634; the A330 never hung so, and the flush slowed its WebGL);
-newlib names getline __getline.
+to the SDK's sos2_thread_wait and sos2_thread_wake, so Mesa's many small locks
+never take one of the SDK's fixed pthread mutex slots. The draw module, which
+softpipe uses, translates vertices with C rather than generated SSE code.
+freedreno is built with its a3xx backend alone, for the Adreno 3xx phones, and
+on the A306 flushes the HLSQ before indirect constant loads, which otherwise
+wedge it (Mesa MR !44653, mesa#12634; the A330 never hung so, and the flush
+slowed its WebGL); newlib names getline __getline.
 
 --- a/include/c99_alloca.h
 +++ b/include/c99_alloca.h
@@ -136,57 +134,6 @@ newlib names getline __getline.
     if (!sig_handled && signo != 0) {
        action.sa_sigaction = &signal_visible_handler;
        action.sa_flags = SA_SIGINFO;
---- a/src/gallium/auxiliary/util/u_screen.c
-+++ b/src/gallium/auxiliary/util/u_screen.c
-@@ -132,7 +132,7 @@
- 
-    caps->throttle = true;
- 
--#if defined(HAVE_LIBDRM) && (DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_MANAGARM)
-+#if defined(HAVE_LIBDRM) && (DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_MANAGARM || DETECT_OS_SOS2)
-    if (pscreen->get_screen_fd) {
-       uint64_t cap;
-       int fd = pscreen->get_screen_fd(pscreen);
---- a/src/gallium/auxiliary/target-helpers/inline_sw_helper.h
-+++ b/src/gallium/auxiliary/target-helpers/inline_sw_helper.h
-@@ -20,7 +20,7 @@
- #include "llvmpipe/lp_public.h"
- #endif
- 
--#ifdef GALLIUM_VIRGL
-+#if defined(GALLIUM_VIRGL) && !defined(__sos2__)
- #include "virgl/virgl_public.h"
- #include "virgl/vtest/virgl_vtest_public.h"
- #endif
-@@ -39,7 +39,7 @@
-       screen = llvmpipe_create_screen(winsys);
- #endif
- 
--#if defined(GALLIUM_VIRGL)
-+#if defined(GALLIUM_VIRGL) && !defined(__sos2__)
-    if (screen == NULL && strcmp(driver, "virpipe") == 0) {
-       struct virgl_winsys *vws;
-       vws = virgl_vtest_winsys_wrap(winsys);
---- a/src/gallium/auxiliary/target-helpers/sw_helper.h
-+++ b/src/gallium/auxiliary/target-helpers/sw_helper.h
-@@ -28,7 +28,7 @@
- #include "llvmpipe/lp_public.h"
- #endif
- 
--#ifdef GALLIUM_VIRGL
-+#if defined(GALLIUM_VIRGL) && !defined(__sos2__)
- #include "virgl/virgl_public.h"
- #include "virgl/vtest/virgl_vtest_public.h"
- #endif
-@@ -43,7 +43,7 @@
-       screen = llvmpipe_create_screen(winsys);
- #endif
- 
--#if defined(GALLIUM_VIRGL)
-+#if defined(GALLIUM_VIRGL) && !defined(__sos2__)
-    if (screen == NULL && strcmp(driver, "virpipe") == 0) {
-       struct virgl_winsys *vws;
-       vws = virgl_vtest_winsys_wrap(winsys);
 --- a/src/gallium/auxiliary/translate/translate.c
 +++ b/src/gallium/auxiliary/translate/translate.c
 @@ -38,7 +38,10 @@
@@ -340,32 +287,6 @@ newlib names getline __getline.
     default:
        mesa_loge("unsupported GPU generation: a%uxx", screen->gen);
        goto fail;
---- a/src/gallium/drivers/virgl/meson.build
-+++ b/src/gallium/drivers/virgl/meson.build
-@@ -27,7 +27,9 @@
- virgl_deps = [libvirgl]
- if not with_platform_windows
-   virgl_deps += libvirgldrm
--  virgl_deps += libvirglvtest
-+  if host_machine.system() != 'sos2'
-+    virgl_deps += libvirglvtest
-+  endif
- endif
- 
- driver_virgl = declare_dependency(
---- a/src/gallium/meson.build
-+++ b/src/gallium/meson.build
-@@ -172,7 +172,9 @@
-   subdir('winsys/virgl/common')
-   if not with_platform_windows
-     subdir('winsys/virgl/drm')
--    subdir('winsys/virgl/vtest')
-+    if host_machine.system() != 'sos2'
-+      subdir('winsys/virgl/vtest')
-+    endif
-   endif
-   subdir('drivers/virgl')
- else
 --- a/src/gallium/targets/dri/meson.build
 +++ b/src/gallium/targets/dri/meson.build
 @@ -39,9 +39,10 @@
@@ -437,11 +358,11 @@ newlib names getline __getline.
 +
 +#include <errno.h>
 +#include <time.h>
-+#include <sos2/services.h>
++#include <sos2/system.h>
 +
 +int futex_wake(uint32_t *addr, int32_t count)
 +{
-+   sos2_wake(addr, count < 0 ? 0u : (unsigned)count);
++   sos2_thread_wake(addr, count < 0 ? 0u : (unsigned)count);
 +   return 0;
 +}
 +
@@ -449,7 +370,7 @@ newlib names getline __getline.
 + * FUTEX_WAIT_BITSET; an SOS2 wait takes microseconds from now. */
 +int futex_wait(uint32_t *addr, int32_t value, const struct timespec *timeout)
 +{
-+   uint32_t us = USER_WAIT_FOREVER;
++   uint32_t us = USER_THREAD_WAIT_FOREVER;
 +   if (timeout) {
 +      struct timespec now;
 +      clock_gettime(CLOCK_MONOTONIC, &now);
@@ -459,12 +380,12 @@ newlib names getline __getline.
 +         errno = ETIMEDOUT;
 +         return -1;
 +      }
-+      us = left >= USER_WAIT_FOREVER ? USER_WAIT_FOREVER - 1 : (uint32_t)left;
++      us = left >= USER_THREAD_WAIT_FOREVER ? USER_THREAD_WAIT_FOREVER - 1 : (uint32_t)left;
 +   }
-+   int result = sos2_wait(addr, (uint32_t)value, us);
++   int result = sos2_thread_wait(addr, (uint32_t)value, us);
 +   if (result >= 0)
 +      return 0;
-+   errno = sos2_errno(result);
++   errno = -result;
 +   return -1;
 +}
 +

@@ -29,7 +29,7 @@
  * display scales a turn) and writes what TCP's send buffer takes. */
 enum {
     TILE = 16,
-    COLUMNS_MAX = (WEB_WIDTH_MAX + TILE - 1) / TILE,
+    COLUMNS_MAX = (USER_SURFACE_WIDTH_MAX + TILE - 1) / TILE,
     ROWS = (SCREEN_HEIGHT + TILE - 1) / TILE,
     TILES_MAX = COLUMNS_MAX * ROWS,
     STEP_TILES = 64,
@@ -98,7 +98,7 @@ struct format {
 };
 
 struct copy {
-    struct user_pixel_rect from, to;
+    struct user_surface_rect from, to;
 };
 
 static const char password_characters[] = "ACDEFHJKLMNPRTUVWXY23456789";
@@ -131,7 +131,7 @@ static struct {
     unsigned at, run_end;
     /* Scrolls to come, and those the shadow has had whose CopyRects wait for
      * the update's first bytes; SCROLLS in all. */
-    struct user_pixel_scroll scrolls[SCROLLS];
+    struct user_surface_scroll scrolls[SCROLLS];
     struct copy copies[SCROLLS];
     unsigned scroll_count, copy_count;
     uint8_t dirty[TILES_MAX], sending[TILES_MAX];
@@ -247,13 +247,13 @@ static void scan_again(void) {
     state.damaged = true;
 }
 
-void remote_desktop_scroll(const struct user_pixel_scroll *scroll, unsigned top) {
+void remote_desktop_scroll(const struct user_surface_scroll *scroll, unsigned top) {
     if (!state.viewer || !scroll->rect.width || !scroll->rect.height ||
         scroll->rect.x >= state.width || scroll->rect.width > state.width - scroll->rect.x ||
         top >= SCREEN_HEIGHT || scroll->rect.y >= SCREEN_HEIGHT - top ||
         scroll->rect.height > SCREEN_HEIGHT - top - scroll->rect.y)
         return;
-    struct user_pixel_scroll s = *scroll;
+    struct user_surface_scroll s = *scroll;
     s.rect.y += top;
     /* The desktop holds the scrolled pixels now, the display's damage for
      * them comes over the next turns: an update started between the two
@@ -418,7 +418,7 @@ static void update_begin(void) {
     bool forced = !state.copyrect;
     for (unsigned i = 0; i < state.tiles && !forced; ++i) forced = state.dirty[i] == FORCED;
     for (unsigned i = 0; i < state.scroll_count && !forced; ++i) {
-        const struct user_pixel_scroll *s = &state.scrolls[i];
+        const struct user_surface_scroll *s = &state.scrolls[i];
         struct copy *c = &state.copies[state.copy_count++];
         pixel_scroll_boxes(s, &c->from, &c->to);
         for (unsigned n = 0; n < c->to.height; ++n) {
@@ -507,7 +507,7 @@ static unsigned character_key(uint32_t keysym, int *shift) {
     return 0;
 }
 
-/* A keysym's key, as virtio-input numbers keys (user_input.h); shift: 1 or
+/* A keysym's key, as virtio-input numbers keys (user_abi.h); shift: 1 or
  * 0 when the key's character needs Shift so, -1 when Shift is the
  * viewer's. 0 for keys the desktop has none for. */
 static unsigned key_code(uint32_t keysym, int *shift) {
@@ -541,8 +541,9 @@ static unsigned key_code(uint32_t keysym, int *shift) {
 
 static unsigned modifiers(void) {
     const bool *held = state.held;
-    return (held[42] || held[54] ? INPUT_SHIFT : 0) | (held[29] || held[97] ? INPUT_CTRL : 0) |
-           (held[56] || held[100] ? INPUT_ALT : 0) | (held[125] || held[126] ? INPUT_META : 0);
+    return (held[42] || held[54] ? USER_KEY_SHIFT : 0) |
+           (held[29] || held[97] ? USER_KEY_CTRL : 0) | (held[56] || held[100] ? USER_KEY_ALT : 0) |
+           (held[125] || held[126] ? USER_KEY_META : 0);
 }
 
 static void key(unsigned code, bool down, int shift) {
@@ -552,12 +553,12 @@ static void key(unsigned code, bool down, int shift) {
     if (!code || (!down && !was) || (down && was && modifier)) return;
     state.held[code] = down;
     unsigned held = modifiers();
-    if (shift >= 0) held = (held & ~(unsigned)INPUT_SHIFT) | (shift ? INPUT_SHIFT : 0);
-    page_host_remote_key(&(struct user_input_event){.type = INPUT_KEY,
-                                                    .flags = (down ? INPUT_DOWN : 0) |
-                                                             (down && was ? INPUT_REPEAT : 0),
-                                                    .modifiers = held,
-                                                    .code = code});
+    if (shift >= 0) held = (held & ~(unsigned)USER_KEY_SHIFT) | (shift ? USER_KEY_SHIFT : 0);
+    page_host_remote_key(&(struct user_event){.type = USER_EVENT_KEY,
+                                              .flags = (down ? USER_EVENT_DOWN : 0) |
+                                                       (down && was ? USER_EVENT_REPEAT : 0),
+                                              .modifiers = held,
+                                              .code = code});
 }
 
 static void pointer(unsigned buttons, unsigned x, unsigned y) {
@@ -936,8 +937,6 @@ bool remote_desktop_password_right(const char *given) {
 
 bool remote_desktop_on(void) { return state.on; }
 
-bool remote_desktop_viewing(void) { return state.viewer != 0; }
-
 bool remote_desktop_set(bool on) {
     if (!state.desktop) return !on;
     if (!on) {
@@ -963,8 +962,8 @@ void remote_desktop_boot(const char *bootargs) {
 void remote_desktop_init(const struct framebuffer *desktop) {
     memset(&state, 0, sizeof(state));
     if (!desktop || desktop->format != PIXEL_XRGB8888 || desktop->turned ||
-        desktop->height != SCREEN_HEIGHT || !desktop->width || desktop->width > WEB_WIDTH_MAX ||
-        desktop->stride != desktop->width * 4)
+        desktop->height != SCREEN_HEIGHT || !desktop->width ||
+        desktop->width > USER_SURFACE_WIDTH_MAX || desktop->stride != desktop->width * 4)
         return;
     state.desktop = desktop;
     state.width = desktop->width;

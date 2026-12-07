@@ -1,6 +1,5 @@
 #include "internal.h"
-#include <user_input.h>
-#include <user_browser.h>
+#include <user_abi.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -19,7 +18,6 @@
 #include <poll.h>
 #include <syslog.h>
 #include <sys/ioctl.h>
-#include <sos2/device.h>
 #include <time.h>
 #include <stdarg.h>
 #include <signal.h>
@@ -29,73 +27,67 @@
 #define O_BINARY 0
 #endif
 
-int sos2_errno(int e) {
-    switch (e) {
-#define ERROR(name) \
-    case USER_##name: return name
-        ERROR(ENOENT);
-        ERROR(ESRCH);
-        ERROR(EIO);
-        ERROR(EBADF);
-        ERROR(EAGAIN);
-        ERROR(ENOMEM);
-        ERROR(EFAULT);
-        ERROR(EBUSY);
-        ERROR(EEXIST);
-        ERROR(EXDEV);
-        ERROR(ENODEV);
-        ERROR(ENOTDIR);
-        ERROR(EISDIR);
-        ERROR(EINVAL);
-        ERROR(EMFILE);
-        ERROR(EFBIG);
-        ERROR(ENOSPC);
-        ERROR(EROFS);
-        ERROR(EDEADLK);
-        ERROR(ENAMETOOLONG);
-        ERROR(ENOSYS);
-        ERROR(ENOTEMPTY);
-        ERROR(ETIMEDOUT);
-        ERROR(ENETDOWN);
-        ERROR(ENETUNREACH);
-        ERROR(ECONNABORTED);
-        ERROR(ECONNRESET);
-        ERROR(ECONNREFUSED);
-        ERROR(EHOSTUNREACH);
-#undef ERROR
-        default: return e < 0 ? EIO : 0;
-    }
-}
+/* The kernel's error values are the C library's errno values, negated
+ * (include/user_abi.h), so a failed call's result is -errno as it stands. */
+#define SAME(name) _Static_assert(USER_##name == -name, #name)
+SAME(ENOENT);
+SAME(ESRCH);
+SAME(EIO);
+SAME(EBADF);
+SAME(EAGAIN);
+SAME(ENOMEM);
+SAME(EFAULT);
+SAME(EBUSY);
+SAME(EEXIST);
+SAME(EXDEV);
+SAME(ENODEV);
+SAME(ENOTDIR);
+SAME(EISDIR);
+SAME(EINVAL);
+SAME(EMFILE);
+SAME(EFBIG);
+SAME(ENOSPC);
+SAME(EROFS);
+SAME(EDEADLK);
+SAME(ENAMETOOLONG);
+SAME(ENOSYS);
+SAME(ENOTEMPTY);
+SAME(ETIMEDOUT);
+SAME(ENETDOWN);
+SAME(ENETUNREACH);
+SAME(ECONNABORTED);
+SAME(ECONNRESET);
+SAME(ECONNREFUSED);
+SAME(EHOSTUNREACH);
+#undef SAME
 
+/* A call's result as the C library's functions return it. */
 int sos2_result(int result) {
     if (result < 0) {
-        errno = sos2_errno(result);
+        errno = -result;
         return -1;
     }
     return result;
 }
 
-int sos2_wait(uint32_t *word, uint32_t expected, uint32_t us) {
-    return call3(SYS_WAIT_WORD, sos2_ptr(word), expected, us);
+int sos2_thread_wait(uint32_t *word, uint32_t expected, uint32_t us) {
+    return call3(SYS_THREAD_WAIT, sos2_ptr(word), expected, us);
 }
 
-void sos2_wake(uint32_t *word, unsigned count) { call(SYS_WAKE_WORD, sos2_ptr(word), count); }
+int sos2_thread_wake(uint32_t *word, unsigned count) {
+    return call(SYS_THREAD_WAKE, sos2_ptr(word), count);
+}
 
 /* Monotonic time is the generic timer's virtual count, readable from user
  * mode (CNTKCTL.PL0VCTEN), converted as the kernel's time_us() converts it;
  * other clocks need the kernel. */
-#if defined(__x86_64__) || defined(__i386__)
-/* The counter's frequency, from r10 (x86: esi) at entry (start.S). */
-uint64_t sos2_counter_frequency;
-#endif
-
 static uint64_t monotonic_us(void) {
 #if defined(__x86_64__) || defined(__i386__)
     /* The TSC, which user mode may read, shifted as the kernel's counter. */
     uint32_t low, high;
     __asm__ volatile("lfence\n rdtsc" : "=a"(low), "=d"(high));
     return user_timer_us((((uint64_t)high << 32) | low) >> USER_COUNTER_SHIFT,
-                         (uint32_t)sos2_counter_frequency);
+                         sos2_start_block->counter_frequency);
 #elif defined(__aarch64__)
     uint64_t count, frequency;
     __asm__ volatile("isb\n mrs %0, cntvct_el0" : "=r"(count));
@@ -110,11 +102,11 @@ static uint64_t monotonic_us(void) {
 }
 
 int sos2_clock_read(int kind, uint64_t *out) {
-    if (kind == 0) {
+    if (kind == USER_CLOCK_MONOTONIC) {
         *out = monotonic_us();
         return 0;
     }
-    return call(SYS_CLOCK, kind, sos2_ptr(out));
+    return call(SYS_CLOCK_READ, kind, sos2_ptr(out));
 }
 
 uint64_t sos2_clock(int kind) {
@@ -124,42 +116,50 @@ uint64_t sos2_clock(int kind) {
 }
 
 int sos2_memory_info(struct user_memory_info *out) {
-    return sos2_result(call(SYS_MEMORY_INFO, sos2_ptr(out), 0));
+    return call(SYS_MEMORY_INFO, sos2_ptr(out), 0);
 }
 
-int sos2_present(const uint32_t *pixels, uint32_t bytes) {
-    return sos2_result(call(SYS_PRESENT, sos2_ptr(pixels), bytes));
-}
+unsigned sos2_surface_width(void) { return sos2_start_block->surface_width; }
 
-int sos2_present_damage(const uint32_t *pixels, unsigned x, unsigned y, unsigned width,
-                        unsigned height) {
-    struct user_present_damage damage = {sos2_ptr(pixels), x, y, width, height};
-    return sos2_result(call(SYS_PRESENT_DAMAGE, sos2_ptr(&damage), sizeof(damage)));
-}
-
-int sos2_present_frame(const uint32_t *pixels, const struct user_pixel_scroll *scroll,
-                       const struct user_pixel_rect *damage, unsigned count) {
-    if (count > USER_FRAME_RECTS || (!damage && count)) return sos2_result(USER_EINVAL);
-    struct user_present_frame frame = {.pixels = sos2_ptr(pixels), .count = count};
+int sos2_surface_present(const uint32_t *pixels, const struct user_surface_scroll *scroll,
+                         const struct user_surface_rect *rects, unsigned count) {
+    if (count > USER_SURFACE_RECT_MAX || (!rects && count)) return -EINVAL;
+    struct user_surface_frame frame = {.pixels = sos2_ptr(pixels), .count = count};
     if (scroll) frame.scroll = *scroll;
-    for (unsigned i = 0; i < count; ++i) frame.damage[i] = damage[i];
-    return sos2_result(call(SYS_PRESENT_FRAME, sos2_ptr(&frame), sizeof(frame)));
+    for (unsigned i = 0; i < count; ++i) frame.rects[i] = rects[i];
+    return call(SYS_SURFACE_PRESENT, sos2_ptr(&frame), 0);
 }
 
-int sos2_surface_state(void) { return sos2_result(call(SYS_SURFACE_STATE, 0, 0)); }
+int sos2_surface_keyboard(int wanted) { return call(SYS_SURFACE_KEYBOARD, wanted != 0, 0); }
 
-unsigned sos2_surface_width(void) { return (unsigned)call(SYS_SURFACE_WIDTH, 0, 0); }
-
-int sos2_gpu(unsigned op, uintptr_t argument, uint32_t size) {
-    return call3(SYS_GPU, op, argument, size);
+int sos2_event_read(struct user_event *events, unsigned count, uint32_t timeout_us) {
+    return call3(SYS_EVENT_READ, sos2_ptr(events), count, timeout_us);
 }
+
+int sos2_haptic_tap(void) { return call(SYS_HAPTIC_TAP, 0, 0); }
+
+int sos2_audio_write(const int16_t *frames, unsigned count) {
+    return call(SYS_AUDIO_WRITE, sos2_ptr(frames), count);
+}
+
+int sos2_audio_pause(int paused) { return call(SYS_AUDIO_PAUSE, paused != 0, 0); }
+
+int sos2_audio_flush(void) { return call(SYS_AUDIO_FLUSH, 0, 0); }
+
+int sos2_audio_status(struct user_audio_status *status) {
+    return call(SYS_AUDIO_STATUS, sos2_ptr(status), 0);
+}
+
+int sos2_audio_close(void) { return call(SYS_AUDIO_CLOSE, 0, 0); }
+
+int sos2_gpu(unsigned operation, uintptr_t argument) { return call(SYS_GPU, operation, argument); }
 
 #ifdef __aarch64__
 /* EL0 cache maintenance (SCTLR_EL1.UCI and UCT). Clean and invalidate to the
  * point of coherency rather than cleaning to unification: early Cortex-A53
  * revisions need the stronger operation (errata 819472, 826319, 827319,
  * 824069), and both reach the instruction side. Broadcast to every CPU. */
-void sos2_icache_sync(const void *code, size_t size) {
+void sos2_memory_sync(const void *code, size_t size) {
     uint64_t ctr;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
     uintptr_t data = (uintptr_t)4 << ((ctr >> 16) & 15), instruction = (uintptr_t)4 << (ctr & 15);
@@ -173,43 +173,33 @@ void sos2_icache_sync(const void *code, size_t size) {
 }
 #elif defined(__x86_64__)
 /* x86's instruction fetch sees stores by itself, on every CPU. */
-void sos2_icache_sync(const void *code, size_t size) {
+void sos2_memory_sync(const void *code, size_t size) {
     (void)code;
     (void)size;
 }
 #endif
 
-int sos2_next_event(struct user_input_event *event) {
-    return sos2_result(call(SYS_NEXT_EVENT, sos2_ptr(event), sizeof(*event)));
-}
-
-int sos2_input_method(int enabled) {
-    return sos2_result(call(SYS_INPUT_METHOD, (unsigned)enabled, 0));
-}
-
-int sos2_haptic_tap(void) { return sos2_result(call(SYS_HAPTIC_TAP, 0, 0)); }
-
-int sos2_update(unsigned op, void *data, uint32_t size) {
-    return call3(SYS_UPDATE, op, sos2_ptr(data), size);
-}
-
-int sos2_audio(unsigned op, uintptr_t argument, uint32_t count) {
-    return call3(SYS_AUDIO, op, argument, count);
+int sos2_update(unsigned operation, void *data, uint32_t size) {
+    return call3(SYS_UPDATE, operation, sos2_ptr(data), size);
 }
 
 int sos2_browser_command(struct user_browser_command *out) {
-    return sos2_result(call(SYS_BROWSER_COMMAND, sos2_ptr(out), sizeof(*out)));
+    return call(SYS_BROWSER_COMMAND, sos2_ptr(out), 0);
 }
 
 int sos2_browser_state(const struct user_browser_state *state) {
-    return sos2_result(call(SYS_BROWSER_STATE, sos2_ptr(state), sizeof(*state)));
+    return call(SYS_BROWSER_STATE, sos2_ptr(state), 0);
 }
 
-void _exit(int status) { finish(status); }
+/* The kernel keeps no exit status. */
+void _exit(int status) {
+    (void)status;
+    finish();
+}
 
-void abort(void) { finish(134); }
+void abort(void) { finish(); }
 
-int _getpid(void) { return call(SYS_GETPID, 0, 0); }
+int _getpid(void) { return sos2_start_block->process; }
 
 int _kill(int pid, int signal) {
     (void)pid;
@@ -236,9 +226,9 @@ void *_sbrk(ptrdiff_t change) {
     uintptr_t next = end + (uintptr_t)change, rounded = (next + 4095) & ~(uintptr_t)4095;
     if (rounded > mapped) {
         /* Success returns the address, so check the full-width status. */
-        sos2_status r = call3(SYS_VM_MAP, mapped, (rounded - mapped) / 4096, 3);
+        sos2_status r = call4(SYS_MEMORY_MAP, mapped, rounded, (rounded - mapped) / 4096, 3);
         if (sos2_failed(r)) {
-            errno = sos2_errno((int)r);
+            errno = -(int)r;
             return (void *)-1;
         }
     }
@@ -248,26 +238,30 @@ void *_sbrk(ptrdiff_t change) {
 }
 
 static struct sos2_lock files_lock;
-static char working_directory[128] = "/";
+static char working_directory[USER_PATH_MAX + 1] = "/";
 
+/* An open description: its kernel handle's USER_FILE_* flags, and the offset,
+ * which only the library keeps: every read and write names its own. After an
+ * appending write the offset is the file's end, asked for only when needed. */
+#define LIBRARY_APPEND 0x100u /* O_APPEND, beside the USER_FILE_* flags */
 static struct {
-    unsigned used, flags, offset;
-} files[USER_FILE_HANDLES];
+    unsigned used, flags, offset, at_end;
+} files[USER_FILE_HANDLE_MAX];
 
-#define DESCRIPTORS (USER_FILE_HANDLES + 3)
-#define CONSOLE_IN  (USER_FILE_HANDLES + 1)
-#define CONSOLE_OUT (USER_FILE_HANDLES + 2)
-#define CONSOLE_ERR (USER_FILE_HANDLES + 3)
+#define DESCRIPTORS (USER_FILE_HANDLE_MAX + 3)
+#define CONSOLE_IN  (USER_FILE_HANDLE_MAX + 1)
+#define CONSOLE_OUT (USER_FILE_HANDLE_MAX + 2)
+#define CONSOLE_ERR (USER_FILE_HANDLE_MAX + 3)
 /* libc descriptors reference open descriptions, whose offsets are shared by
  * dup. Kernel handles remain live until their last libc descriptor closes. */
 static unsigned descriptors[DESCRIPTORS] = {CONSOLE_IN, CONSOLE_OUT, CONSOLE_ERR};
 static unsigned descriptor_flags[DESCRIPTORS];
-/* User-space devices (sos2/device.h): their open descriptions are numbered
+/* User-space devices (sos2/system.h): their open descriptions are numbered
  * after the console's. A description holds one reference per descriptor and
  * one per call in progress, so release never runs under a device operation. */
 #define DEVICE_PATHS 4
 #define DEVICE_OPENS 16
-#define DEVICE_FIRST (USER_FILE_HANDLES + 4)
+#define DEVICE_FIRST (USER_FILE_HANDLE_MAX + 4)
 static const struct sos2_device *device_paths[DEVICE_PATHS];
 
 static struct {
@@ -293,25 +287,17 @@ static void device_put(int index) {
     if (device->release) device->release(state);
 }
 
-/* Only canonical names cross the native ABI. Relative paths are a libc feature. */
-static int canonical(const char *path, char out[128]) {
-    if (!path || !*path) {
-        errno = ENOENT;
-        return -1;
-    }
+/* Only canonical names cross the native ABI. Relative paths are a libc
+ * feature. Returns 0 or a negative errno value; caller holds files_lock. */
+static int absolute(const char *path, char out[USER_PATH_MAX + 1]) {
+    if (!path || !*path) return -ENOENT;
     char input[256];
     size_t length = strnlen(path, 256);
-    if (length == 256) {
-        errno = ENAMETOOLONG;
-        return -1;
-    }
+    if (length == 256) return -ENAMETOOLONG;
     if (path[0] == '/') memcpy(input, path, length + 1);
     else {
         size_t cwd = strlen(working_directory);
-        if (cwd + 1 + length >= sizeof(input)) {
-            errno = ENAMETOOLONG;
-            return -1;
-        }
+        if (cwd + 1 + length >= sizeof(input)) return -ENAMETOOLONG;
         memcpy(input, working_directory, cwd);
         input[cwd++] = '/';
         memcpy(input + cwd, path, length + 1);
@@ -329,21 +315,19 @@ static int canonical(const char *path, char out[128]) {
             continue;
         }
         if (used > 1) {
-            if (used == 127) {
-                errno = ENAMETOOLONG;
-                return -1;
-            }
+            if (used == USER_PATH_MAX) return -ENAMETOOLONG;
             out[used++] = '/';
         }
-        if (n > 127 - used) {
-            errno = ENAMETOOLONG;
-            return -1;
-        }
+        if (n > USER_PATH_MAX - used) return -ENAMETOOLONG;
         memcpy(out + used, first, n);
         used += n;
     }
     out[used] = 0;
     return 0;
+}
+
+static int canonical(const char *path, char out[USER_PATH_MAX + 1]) {
+    return sos2_result(absolute(path, out));
 }
 
 static unsigned description(int fd) {
@@ -356,7 +340,7 @@ static unsigned description(int fd) {
 
 static int index_of(int fd) {
     unsigned item = description(fd);
-    if (!item || item > USER_FILE_HANDLES) {
+    if (!item || item > USER_FILE_HANDLE_MAX) {
         errno = EBADF;
         return -1;
     }
@@ -378,7 +362,7 @@ static int close_locked(int fd) {
     unsigned item = description(fd);
     if (!item) return -1;
     descriptors[fd] = descriptor_flags[fd] = 0;
-    if (item <= USER_FILE_HANDLES && !--files[item - 1].used)
+    if (item <= USER_FILE_HANDLE_MAX && !--files[item - 1].used)
         return sos2_result(call(SYS_FILE_CLOSE, item, 0));
     int device = device_index(item);
     if (device >= 0) device_put(device);
@@ -419,15 +403,15 @@ int sos2_device_register(const struct sos2_device *device) {
         error = 0;
     }
     sos2_unlock(&files_lock);
-    if (error) errno = error;
-    return error ? -1 : 0;
+    return -error;
 }
 
-/* Caller holds files_lock; state NULL asks the device to open one. */
-static int open_device(const struct sos2_device *device, void *state, int fd, int flags) {
+/* Caller holds files_lock. */
+static int open_device(const struct sos2_device *device, int fd, int flags) {
     for (unsigned i = 0; i < DEVICE_OPENS; ++i)
         if (!device_opens[i].used) {
-            if (!state && !(state = device->open(flags))) return -1;
+            void *state = device->open(flags);
+            if (!state) return -1;
             device_opens[i].device = device;
             device_opens[i].state = state;
             device_opens[i].used = 1;
@@ -438,28 +422,6 @@ static int open_device(const struct sos2_device *device, void *state, int fd, in
         }
     errno = ENFILE;
     return -1;
-}
-
-int sos2_device_open_state(const struct sos2_device *device, void *state, int flags) {
-    if (!device || !state) {
-        errno = EINVAL;
-        return -1;
-    }
-    sos2_lock(&files_lock);
-    int fd = vacant(0), result = fd < 0 ? -1 : open_device(device, state, fd, flags);
-    sos2_unlock(&files_lock);
-    return result;
-}
-
-void *sos2_device_state(int fd, const struct sos2_device *device) {
-    sos2_lock(&files_lock);
-    unsigned item = description(fd);
-    int index = item ? device_index(item) : -1;
-    void *state = NULL;
-    if (index >= 0 && device_opens[index].device == device) state = device_opens[index].state;
-    else if (item) errno = ENODEV;
-    sos2_unlock(&files_lock);
-    return state;
 }
 
 int ioctl(int fd, unsigned long request, ...) {
@@ -493,7 +455,7 @@ static int duplicate(int from, int minimum, int target, unsigned flags) {
                 if (descriptors[fd]) close_locked(fd);
                 descriptors[fd] = item;
                 descriptor_flags[fd] = flags;
-                if (item <= USER_FILE_HANDLES) ++files[item - 1].used;
+                if (item <= USER_FILE_HANDLE_MAX) ++files[item - 1].used;
                 else if (device_index(item) >= 0) ++device_opens[device_index(item)].used;
                 result = fd;
             }
@@ -504,24 +466,6 @@ static int duplicate(int from, int minimum, int target, unsigned flags) {
 }
 
 int dup(int fd) { return duplicate(fd, 0, -1, 0); }
-
-ssize_t pread(int fd, void *buffer, size_t size, off_t offset) {
-    if (offset < 0) {
-        errno = EINVAL;
-        return -1;
-    }
-    sos2_lock(&files_lock);
-    off_t saved = lseek(fd, 0, SEEK_CUR);
-    ssize_t result = -1;
-    if (saved >= 0 && lseek(fd, offset, SEEK_SET) >= 0) {
-        result = read(fd, buffer, size);
-        int error = errno;
-        if (lseek(fd, saved, SEEK_SET) < 0) result = -1;
-        else errno = error;
-    }
-    sos2_unlock(&files_lock);
-    return result;
-}
 
 int dup2(int from, int to) {
     if (to < 0) {
@@ -552,37 +496,39 @@ int fcntl(int fd, int operation, ...) {
             if (flags & ~FD_CLOEXEC) errno = EINVAL;
             else result = 0, descriptor_flags[fd] = flags;
         } else if (operation == F_GETFL) {
-            unsigned flags = device_index(item) >= 0 ? FILE_READ | FILE_WRITE
-                             : item > USER_FILE_HANDLES
-                                 ? (item == CONSOLE_IN ? FILE_READ : FILE_WRITE)
+            unsigned flags = device_index(item) >= 0 ? USER_FILE_READ | USER_FILE_WRITE
+                             : item > USER_FILE_HANDLE_MAX
+                                 ? (item == CONSOLE_IN ? USER_FILE_READ : USER_FILE_WRITE)
                                  : files[item - 1].flags;
-            result = (flags & FILE_WRITE) ? ((flags & FILE_READ) ? O_RDWR : O_WRONLY) : O_RDONLY;
-            if (flags & FILE_APPEND) result |= O_APPEND;
+            result = (flags & USER_FILE_WRITE) ? ((flags & USER_FILE_READ) ? O_RDWR : O_WRONLY)
+                                               : O_RDONLY;
+            if (flags & LIBRARY_APPEND) result |= O_APPEND;
         } else errno = ENOTSUP;
     }
     sos2_unlock(&files_lock);
     return result;
 }
 
-int sos2_absolute_path(const char *path, char out[128]) {
+int sos2_path_absolute(const char *path, char out[USER_PATH_MAX + 1]) {
     sos2_lock(&files_lock);
-    int result = canonical(path, out);
+    int result = absolute(path, out);
     sos2_unlock(&files_lock);
     return result;
 }
 
-int sos2_file_lock(const char *path, int locked) {
-    char name[128];
-    if (sos2_absolute_path(path, name)) return -1;
-    return sos2_result(call3(SYS_FILE_LOCK, sos2_ptr(name), strlen(name), (unsigned)locked));
+int sos2_path_lock(const char *path, int locked) {
+    char name[USER_PATH_MAX + 1];
+    int result = sos2_path_absolute(path, name);
+    if (result) return result;
+    return call3(SYS_PATH_LOCK, sos2_ptr(name), strlen(name), locked != 0);
 }
 
 int _open(const char *path, int flags, ...) {
     unsigned native;
     switch (flags & O_ACCMODE) {
-        case O_RDONLY: native = FILE_READ; break;
-        case O_WRONLY: native = FILE_WRITE; break;
-        case O_RDWR: native = FILE_READ | FILE_WRITE; break;
+        case O_RDONLY: native = USER_FILE_READ; break;
+        case O_WRONLY: native = USER_FILE_WRITE; break;
+        case O_RDWR: native = USER_FILE_READ | USER_FILE_WRITE; break;
         default: errno = EINVAL; return -1;
     }
     if (flags &
@@ -590,25 +536,24 @@ int _open(const char *path, int flags, ...) {
         errno = ENOTSUP;
         return -1;
     }
-    if (flags & O_CREAT) native |= FILE_CREATE;
-    if (flags & O_EXCL) native |= FILE_EXCLUSIVE;
-    if (flags & O_TRUNC) native |= FILE_TRUNCATE;
-    if (flags & O_APPEND) native |= FILE_APPEND;
-    if (flags & O_DIRECTORY) native |= FILE_DIRECTORY;
+    if (flags & O_CREAT) native |= USER_FILE_CREATE;
+    if (flags & O_EXCL) native |= USER_FILE_EXCLUSIVE;
+    if (flags & O_TRUNC) native |= USER_FILE_TRUNCATE;
+    if (flags & O_DIRECTORY) native |= USER_FILE_DIRECTORY;
     sos2_lock(&files_lock);
-    char name[128];
+    char name[USER_PATH_MAX + 1];
     int result = -1;
     int fd = vacant(0), named = fd >= 0 && !canonical(path, name);
     const struct sos2_device *device = NULL;
     for (unsigned i = 0; named && i < DEVICE_PATHS; ++i)
         if (device_paths[i] && !strcmp(device_paths[i]->path, name)) device = device_paths[i];
-    if (device) result = open_device(device, NULL, fd, flags);
+    if (device) result = open_device(device, fd, flags);
     else if (named) {
         int handle = sos2_result(call3(SYS_FILE_OPEN, sos2_ptr(name), strlen(name), native));
         if (handle > 0) {
             files[handle - 1].used = 1;
-            files[handle - 1].flags = native;
-            files[handle - 1].offset = 0;
+            files[handle - 1].flags = native | (flags & O_APPEND ? LIBRARY_APPEND : 0);
+            files[handle - 1].offset = files[handle - 1].at_end = 0;
             descriptors[fd] = handle;
             descriptor_flags[fd] = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
             result = fd;
@@ -625,7 +570,22 @@ int _close(int fd) {
     return result;
 }
 
-static int transfer(int fd, void *buffer, size_t length, int writing) {
+/* A description's offset; caller holds files_lock. Negative on failure,
+ * with errno set. */
+static int position(int index) {
+    if (files[index].at_end) {
+        int size = sos2_result(call(SYS_FILE_SIZE, index + 1, 0));
+        if (size < 0) return -1;
+        files[index].offset = size;
+        files[index].at_end = 0;
+    }
+    return files[index].offset;
+}
+
+/* Reads or writes at the descriptor's offset, which then moves, or at the
+ * offset `at` when it is not negative (pread, pwrite), which leaves the
+ * descriptor's alone. One call for each USER_FILE_IO_MAX bytes. */
+static int transfer(int fd, void *buffer, size_t length, int writing, off_t at) {
     if (length > INT_MAX) {
         errno = EINVAL;
         return -1;
@@ -634,6 +594,11 @@ static int transfer(int fd, void *buffer, size_t length, int writing) {
     unsigned item = description(fd);
     if (!item) {
         sos2_unlock(&files_lock);
+        return -1;
+    }
+    if (at >= 0 && item > USER_FILE_HANDLE_MAX) {
+        sos2_unlock(&files_lock);
+        errno = ESPIPE;
         return -1;
     }
     if (!writing && item == CONSOLE_IN) {
@@ -649,61 +614,81 @@ static int transfer(int fd, void *buffer, size_t length, int writing) {
     size_t total = 0;
     int r = -1;
     if (index >= 0) {
-        r = 0;
-        while (total < length) {
+        int own = at < 0, append = own && writing && (files[index].flags & LIBRARY_APPEND);
+        int64_t offset = !own ? at : append ? 0 : position(index);
+        r = offset < 0 ? -1 : 0;
+        while (!r && total < length) {
             unsigned n = length - total;
-            if (n > USER_FILE_READ_MAX) n = USER_FILE_READ_MAX;
-            r = sos2_result(call3(writing ? SYS_FILE_WRITE : SYS_FILE_READ, index + 1,
-                                  sos2_ptr((char *)buffer + total), n));
+            if (n > USER_FILE_IO_MAX) n = USER_FILE_IO_MAX;
+            if (!append && offset + total >= USER_FILE_END) {
+                errno = EFBIG;
+                r = -1;
+                break;
+            }
+            r = sos2_result(call4(writing ? SYS_FILE_WRITE : SYS_FILE_READ, index + 1,
+                                  sos2_ptr((char *)buffer + total), n,
+                                  append ? USER_FILE_END : (sos2_word)(offset + total)));
             if (r <= 0) break;
             total += r;
-            files[index].offset += r;
             if ((unsigned)r < n) break;
+            r = 0;
         }
-        if (writing && (files[index].flags & FILE_APPEND)) {
-            int size = call(SYS_FILE_SIZE, index + 1, 0);
-            if (size >= 0) files[index].offset = size;
-        }
+        if (append && total) files[index].at_end = 1;
+        else if (own) files[index].offset += total;
     }
     sos2_unlock(&files_lock);
     return total ? (int)total : r;
 }
 
-int _read(int fd, void *buf, size_t length) { return transfer(fd, buf, length, 0); }
+int _read(int fd, void *buf, size_t length) { return transfer(fd, buf, length, 0, -1); }
 
-int _write(int fd, const void *buf, size_t length) { return transfer(fd, (void *)buf, length, 1); }
+int _write(int fd, const void *buf, size_t length) {
+    return transfer(fd, (void *)buf, length, 1, -1);
+}
 
+ssize_t pread(int fd, void *buffer, size_t size, off_t offset) {
+    if (offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return transfer(fd, buffer, size, 0, offset);
+}
+
+ssize_t pwrite(int fd, const void *buffer, size_t size, off_t offset) {
+    if (offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return transfer(fd, (void *)buffer, size, 1, offset);
+}
+
+/* The offset is the library's: only a seek from the end asks the kernel. */
 off_t _lseek(int fd, off_t offset, int whence) {
     sos2_lock(&files_lock);
     int index = index_of(fd), result = -1;
     if (index >= 0) {
         int64_t base = 0;
-        if (whence == SEEK_CUR) base = files[index].offset;
+        if (whence == SEEK_CUR) base = position(index);
         else if (whence == SEEK_END) base = sos2_result(call(SYS_FILE_SIZE, index + 1, 0));
         else if (whence != SEEK_SET) {
             errno = EINVAL;
             base = -1;
         }
         int64_t next = base + offset;
-        if (base >= 0 && next >= 0 && next <= INT_MAX && next == files[index].offset &&
-            whence == SEEK_CUR)
+        if (base >= 0 && next >= 0 && next <= INT_MAX) {
+            files[index].offset = next;
+            files[index].at_end = 0;
             result = next;
-        else if (base >= 0 && next >= 0 && next <= INT_MAX) {
-            result = sos2_result(call(SYS_FILE_SEEK, index + 1, next));
-            if (result >= 0) {
-                files[index].offset = next;
-                result = next;
-            }
         } else if (base >= 0) errno = EINVAL;
     }
     sos2_unlock(&files_lock);
     return result;
 }
 
-static void fill_stat(struct stat *out, const struct user_file_info *info) {
+static void fill_stat(struct stat *out, const struct user_path_info *info) {
     memset(out, 0, sizeof(*out));
-    out->st_mode = (info->type == FILE_DIR ? S_IFDIR : S_IFREG) | 0600;
-    if (info->type == FILE_DIR) out->st_mode |= 0100;
+    out->st_mode = (info->type == USER_PATH_DIRECTORY ? S_IFDIR : S_IFREG) | 0600;
+    if (info->type == USER_PATH_DIRECTORY) out->st_mode |= 0100;
     out->st_size = info->size;
     out->st_nlink = 1;
     out->st_blksize = 4096;
@@ -713,16 +698,22 @@ static void fill_stat(struct stat *out, const struct user_file_info *info) {
 int _fstat(int fd, struct stat *out) {
     sos2_lock(&files_lock);
     unsigned item = description(fd);
-    if (item > USER_FILE_HANDLES) {
+    if (item > USER_FILE_HANDLE_MAX) {
         memset(out, 0, sizeof(*out));
         out->st_mode = S_IFCHR | 0600;
         sos2_unlock(&files_lock);
         return 0;
     }
+    /* The handle's type is the one it was opened as. */
     int index = index_of(fd), r = -1;
-    struct user_file_info info;
     if (index >= 0) {
-        r = sos2_result(call(SYS_FILE_INFO, index + 1, sos2_ptr(&info)));
+        struct user_path_info info = {.type = USER_PATH_DIRECTORY};
+        r = 0;
+        if (!(files[index].flags & USER_FILE_DIRECTORY)) {
+            info.type = USER_PATH_FILE;
+            r = sos2_result(call(SYS_FILE_SIZE, index + 1, 0));
+            if (r >= 0) info.size = r, r = 0;
+        }
         if (!r) fill_stat(out, &info);
     }
     sos2_unlock(&files_lock);
@@ -731,9 +722,9 @@ int _fstat(int fd, struct stat *out) {
 
 int _stat(const char *path, struct stat *out) {
     sos2_lock(&files_lock);
-    char name[128];
+    char name[USER_PATH_MAX + 1];
     int r = canonical(path, name);
-    struct user_file_info info;
+    struct user_path_info info;
     if (!r) {
         r = sos2_result(call3(SYS_PATH_INFO, sos2_ptr(name), strlen(name), sos2_ptr(&info)));
         if (!r) fill_stat(out, &info);
@@ -746,10 +737,10 @@ int lstat(const char *path, struct stat *out) { return _stat(path, out); }
 
 int statvfs(const char *path, struct statvfs *out) {
     sos2_lock(&files_lock);
-    char name[128];
+    char name[USER_PATH_MAX + 1];
     int r = canonical(path, name);
-    struct user_fs_info info;
-    if (!r) r = sos2_result(call3(SYS_FS_INFO, sos2_ptr(name), strlen(name), sos2_ptr(&info)));
+    struct user_volume_info info;
+    if (!r) r = sos2_result(call3(SYS_VOLUME_INFO, sos2_ptr(name), strlen(name), sos2_ptr(&info)));
     if (!r) {
         memset(out, 0, sizeof(*out));
         out->f_bsize = out->f_frsize = info.block_size;
@@ -764,8 +755,8 @@ int statvfs(const char *path, struct statvfs *out) {
 
 char *realpath(const char *path, char *out) {
     sos2_lock(&files_lock);
-    char name[128];
-    struct user_file_info info;
+    char name[USER_PATH_MAX + 1];
+    struct user_path_info info;
     int r = canonical(path, name);
     if (!r) r = sos2_result(call3(SYS_PATH_INFO, sos2_ptr(name), strlen(name), sos2_ptr(&info)));
     if (!r) {
@@ -808,7 +799,7 @@ int ftruncate(int fd, off_t length) {
 int mkdir(const char *path, mode_t mode) {
     (void)mode;
     sos2_lock(&files_lock);
-    char name[128];
+    char name[USER_PATH_MAX + 1];
     int r = canonical(path, name);
     if (!r) r = sos2_result(call(SYS_PATH_MKDIR, sos2_ptr(name), strlen(name)));
     sos2_unlock(&files_lock);
@@ -817,11 +808,11 @@ int mkdir(const char *path, mode_t mode) {
 
 static int remove_path(const char *path, int directory) {
     sos2_lock(&files_lock);
-    char name[128];
+    char name[USER_PATH_MAX + 1];
     int r = canonical(path, name);
-    struct user_file_info info;
+    struct user_path_info info;
     if (!r) r = sos2_result(call3(SYS_PATH_INFO, sos2_ptr(name), strlen(name), sos2_ptr(&info)));
-    if (!r && (info.type == FILE_DIR) != directory) {
+    if (!r && (info.type == USER_PATH_DIRECTORY) != directory) {
         errno = directory ? ENOTDIR : EISDIR;
         r = -1;
     }
@@ -836,7 +827,7 @@ int rmdir(const char *path) { return remove_path(path, 1); }
 
 int _rename(const char *old, const char *new) {
     sos2_lock(&files_lock);
-    char a[128], b[128];
+    char a[USER_PATH_MAX + 1], b[USER_PATH_MAX + 1];
     int r = canonical(old, a);
     if (!r) r = canonical(new, b);
     if (!r) r = sos2_result(call4(SYS_PATH_RENAME, sos2_ptr(a), strlen(a), sos2_ptr(b), strlen(b)));
@@ -848,11 +839,11 @@ int rename(const char *old, const char *new) { return _rename(old, new); }
 
 int chdir(const char *path) {
     sos2_lock(&files_lock);
-    char name[128];
+    char name[USER_PATH_MAX + 1];
     int r = canonical(path, name);
-    struct user_file_info info;
+    struct user_path_info info;
     if (!r) r = sos2_result(call3(SYS_PATH_INFO, sos2_ptr(name), strlen(name), sos2_ptr(&info)));
-    if (!r && info.type != FILE_DIR) {
+    if (!r && info.type != USER_PATH_DIRECTORY) {
         errno = ENOTDIR;
         r = -1;
     }
@@ -891,7 +882,7 @@ int access(const char *path, int mode) {
         return -1;
     }
     if (mode & W_OK) {
-        char name[128];
+        char name[USER_PATH_MAX + 1];
         sos2_lock(&files_lock);
         int r = canonical(path, name);
         sos2_unlock(&files_lock);
@@ -924,14 +915,14 @@ DIR *opendir(const char *path) {
 }
 
 struct dirent *readdir(DIR *dir) {
-    struct user_dir_entry entry;
+    struct user_file_entry entry;
     sos2_lock(&files_lock);
     int i = index_of(dir->fd);
     int r = i < 0 ? -1 : sos2_result(call(SYS_FILE_NEXT, i + 1, sos2_ptr(&entry)));
     sos2_unlock(&files_lock);
     if (r <= 0) return NULL;
     dir->entry.d_ino++;
-    dir->entry.d_type = entry.type == FILE_DIR ? DT_DIR : DT_REG;
+    dir->entry.d_type = entry.type == USER_PATH_DIRECTORY ? DT_DIR : DT_REG;
     strcpy(dir->entry.d_name, entry.name);
     return &dir->entry;
 }
@@ -945,10 +936,10 @@ int closedir(DIR *dir) {
 int clock_gettime(clockid_t clock, struct timespec *out) {
     int kind;
     switch (clock) {
-        case CLOCK_MONOTONIC: kind = 0; break;
-        case CLOCK_REALTIME: kind = 1; break;
-        case CLOCK_PROCESS_CPUTIME_ID: kind = 2; break;
-        case CLOCK_THREAD_CPUTIME_ID: kind = 3; break;
+        case CLOCK_MONOTONIC: kind = USER_CLOCK_MONOTONIC; break;
+        case CLOCK_REALTIME: kind = USER_CLOCK_REALTIME; break;
+        case CLOCK_PROCESS_CPUTIME_ID: kind = USER_CLOCK_PROCESS; break;
+        case CLOCK_THREAD_CPUTIME_ID: kind = USER_CLOCK_THREAD; break;
         default: errno = EINVAL; return -1;
     }
     if (!out) {
@@ -961,7 +952,7 @@ int clock_gettime(clockid_t clock, struct timespec *out) {
      * clock: callers such as libstdc++'s system_clock::now() ignore the
      * result, and timed waits take their deadlines from it (wait_end in
      * threads.c). */
-    if (status < 0) value = sos2_clock(0);
+    if (status < 0) value = sos2_clock(USER_CLOCK_MONOTONIC);
     out->tv_sec = value / 1000000;
     out->tv_nsec = (value % 1000000) * 1000;
     return status < 0 ? sos2_result(status) : 0;
@@ -984,8 +975,8 @@ int _gettimeofday(struct timeval *out, void *zone) {
         return -1;
     }
     uint64_t value;
-    int status = sos2_clock_read(1, &value);
-    if (status < 0) value = sos2_clock(0); /* as clock_gettime */
+    int status = sos2_clock_read(USER_CLOCK_REALTIME, &value);
+    if (status < 0) value = sos2_clock(USER_CLOCK_MONOTONIC); /* as clock_gettime */
     out->tv_sec = value / 1000000;
     out->tv_usec = value % 1000000;
     return status < 0 ? sos2_result(status) : 0;
@@ -996,7 +987,7 @@ int getrusage(int who, struct rusage *usage) {
         errno = ENOTSUP;
         return -1;
     }
-    uint64_t us = sos2_clock(who == RUSAGE_SELF ? 2 : 3);
+    uint64_t us = sos2_clock(who == RUSAGE_SELF ? USER_CLOCK_PROCESS : USER_CLOCK_THREAD);
     memset(usage, 0, sizeof(*usage));
     usage->ru_utime.tv_sec = us / 1000000;
     usage->ru_utime.tv_usec = us % 1000000;
@@ -1005,8 +996,8 @@ int getrusage(int who, struct rusage *usage) {
 
 clock_t _times(struct tms *times) {
     memset(times, 0, sizeof(*times));
-    times->tms_utime = sos2_clock(2) * CLOCKS_PER_SEC / 1000000;
-    return sos2_clock(0) * CLOCKS_PER_SEC / 1000000;
+    times->tms_utime = sos2_clock(USER_CLOCK_PROCESS) * CLOCKS_PER_SEC / 1000000;
+    return sos2_clock(USER_CLOCK_MONOTONIC) * CLOCKS_PER_SEC / 1000000;
 }
 
 int nanosleep(const struct timespec *duration, struct timespec *remaining) {
@@ -1017,7 +1008,7 @@ int nanosleep(const struct timespec *duration, struct timespec *remaining) {
     uint64_t us = sos2_timespec_us(duration);
     while (us) {
         unsigned n = us > 1000000 ? 1000000 : us;
-        call(SYS_SLEEP, n, 0);
+        call(SYS_THREAD_SLEEP, n, 0);
         us -= n;
     }
     if (remaining) *remaining = (struct timespec){0, 0};
@@ -1052,7 +1043,7 @@ int pthread_sigmask(int how, const sigset_t *set, sigset_t *old) {
 
 void sync(void) {
     sos2_lock(&files_lock);
-    for (unsigned i = 0; i < USER_FILE_HANDLES; ++i)
+    for (unsigned i = 0; i < USER_FILE_HANDLE_MAX; ++i)
         if (files[i].used) (void)call(SYS_FILE_SYNC, i + 1, 0);
     sos2_unlock(&files_lock);
 }
@@ -1083,9 +1074,9 @@ int getentropy(void *buffer, size_t length) {
         return -1;
     }
     for (size_t done = 0; done < length;) {
-        int n = call(SYS_RANDOM, sos2_ptr((char *)buffer + done), length - done);
-        if (n == USER_EAGAIN) {
-            call(SYS_YIELD, 0, 0);
+        int n = call(SYS_RANDOM_READ, sos2_ptr((char *)buffer + done), length - done);
+        if (n == -EAGAIN) {
+            sched_yield();
             continue;
         }
         if (sos2_result(n) < 0) return -1;
@@ -1098,23 +1089,24 @@ long sysconf(int name) {
     switch (name) {
         case _SC_PAGESIZE: return 4096;
         case _SC_NPROCESSORS_ONLN:
-        case _SC_NPROCESSORS_CONF: return sos2_result(call(SYS_CPU_COUNT, 0, 0));
-        case _SC_OPEN_MAX: return USER_FILE_HANDLES + 3;
-        case _SC_THREAD_THREADS_MAX: return USER_THREAD_LIMIT;
+        case _SC_NPROCESSORS_CONF: return sos2_start_block->cpus;
+        case _SC_OPEN_MAX: return USER_FILE_HANDLE_MAX + 3;
+        case _SC_THREAD_THREADS_MAX: return USER_THREAD_MAX;
         case _SC_THREAD_STACK_MIN: return 4096;
         case _SC_THREAD_KEYS_MAX: return SOS2_KEYS;
         case _SC_CLK_TCK: return CLOCKS_PER_SEC;
         case _SC_PHYS_PAGES:
         case _SC_AVPHYS_PAGES: {
             struct user_memory_info info;
-            if (sos2_memory_info(&info)) return -1;
+            if (sos2_result(sos2_memory_info(&info))) return -1;
             return name == _SC_PHYS_PAGES ? info.quota_pages : info.available_pages;
         }
         default: errno = EINVAL; return -1;
     }
 }
 
-int sched_yield(void) { return sos2_result(call(SYS_YIELD, 0, 0)); }
+/* A sleep of no time lets another ready thread run. */
+int sched_yield(void) { return sos2_result(call(SYS_THREAD_SLEEP, 0, 0)); }
 
 /* The longest mapping: the heap's span (include/user_abi.h). */
 #define MAPPING_MAX (USER_HEAP_END - USER_HEAP_BASE)
@@ -1125,7 +1117,7 @@ void *mmap(void *address, size_t length, int prot, int flags, int fd, off_t offs
     unsigned alignment = ((unsigned)flags & (unsigned)MAP_ALIGNMENT_MASK) >> MAP_ALIGNMENT_SHIFT;
     flags &= ~MAP_ALIGNMENT_MASK;
     if (alignment &&
-        (!(flags & MAP_ANONYMOUS) || alignment < 12 || alignment - 12 > USER_MAP_ALIGN_MAX)) {
+        (!(flags & MAP_ANONYMOUS) || alignment < 12 || alignment - 12 > USER_MEMORY_ALIGN_MAX)) {
         errno = EINVAL;
         return MAP_FAILED;
     }
@@ -1160,48 +1152,46 @@ void *mmap(void *address, size_t length, int prot, int flags, int fd, off_t offs
     int permissions = file ? PROT_READ | PROT_WRITE : prot;
     /* address is a hint, not authorization to replace existing allocations. */
     sos2_word hint = sos2_ptr(address);
-    sos2_status r = USER_EINVAL;
-    unsigned placed = permissions | align_pages << USER_MAP_ALIGN_SHIFT;
-    if (jit) r = call4(SYS_VM_ALLOC_RANGE, USER_JIT_BASE, USER_JIT_END, pages, placed);
+    sos2_status r = -EINVAL;
+    unsigned placed = permissions | align_pages << USER_MEMORY_ALIGN_SHIFT;
+    if (jit) r = call4(SYS_MEMORY_MAP, USER_JIT_BASE, USER_JIT_END, pages, placed);
+    /* A range exactly the mapping's size places it there. */
     if (!jit && hint >= USER_HEAP_BASE && hint < SOS2_BRK_BASE &&
         pages <= (SOS2_BRK_BASE - hint) / 4096 && !(hint & ((4096u << align_pages) - 1)))
-        r = call3(SYS_VM_MAP, hint, pages, permissions);
+        r = call4(SYS_MEMORY_MAP, hint, hint + (sos2_word)pages * 4096, pages, permissions);
     if (sos2_failed(r) && !jit) r = sos2_map(pages, placed);
     if (sos2_failed(r)) {
-        errno = sos2_errno((int)r);
+        errno = -(int)r;
         return MAP_FAILED;
     }
     void *mapped = (void *)(uintptr_t)r;
     if (file) {
         sos2_lock(&files_lock);
         int index = index_of(fd), error = index < 0 ? EBADF : 0;
-        if (!error && !(files[index].flags & FILE_READ)) error = EACCES;
+        if (!error && !(files[index].flags & USER_FILE_READ)) error = EACCES;
         int size = error ? -1 : call(SYS_FILE_SIZE, index + 1, 0);
-        if (!error && size < 0) error = sos2_errno(size);
+        if (!error && size < 0) error = -size;
         if (!error && (offset >= size || length > (((unsigned)(size - offset) + 4095u) & ~4095u)))
             error = EINVAL;
         if (!error) {
-            r = call(SYS_FILE_SEEK, index + 1, offset);
-            if (r < 0) error = sos2_errno(r);
             size_t count = size - offset;
             if (count > length) count = length;
             for (size_t done = 0; !error && done < count;) {
                 unsigned chunk = count - done;
-                if (chunk > USER_FILE_READ_MAX) chunk = USER_FILE_READ_MAX;
-                r = call3(SYS_FILE_READ, index + 1, sos2_ptr((char *)mapped + done), chunk);
-                if (r <= 0) error = r < 0 ? sos2_errno(r) : EIO;
+                if (chunk > USER_FILE_IO_MAX) chunk = USER_FILE_IO_MAX;
+                r = call4(SYS_FILE_READ, index + 1, sos2_ptr((char *)mapped + done), chunk,
+                          (sos2_word)offset + done);
+                if (r <= 0) error = r < 0 ? -(int)r : EIO;
                 else done += r;
             }
-            r = call(SYS_FILE_SEEK, index + 1, files[index].offset);
-            if (r < 0 && !error) error = sos2_errno(r);
         }
         sos2_unlock(&files_lock);
         if (!error) {
-            r = call3(SYS_VM_PROTECT, sos2_ptr(mapped), pages, prot);
-            if (r < 0) error = sos2_errno(r);
+            r = call3(SYS_MEMORY_PROTECT, sos2_ptr(mapped), pages, prot);
+            if (r < 0) error = -(int)r;
         }
         if (error) {
-            call3(SYS_VM_UNMAP, sos2_ptr(mapped), pages, 0);
+            call3(SYS_MEMORY_UNMAP, sos2_ptr(mapped), pages, 0);
             errno = error;
             return MAP_FAILED;
         }
@@ -1227,7 +1217,7 @@ int munmap(void *address, size_t length) {
         sos2_unlock(&files_lock);
         if (handled) return 0;
     }
-    return memory_op(SYS_VM_UNMAP, address, length, 0);
+    return memory_op(SYS_MEMORY_UNMAP, address, length, 0);
 }
 
 int poll(struct pollfd *fds, nfds_t count, int timeout) {
@@ -1324,11 +1314,11 @@ int dladdr(const void *address, Dl_info *info) {
 int mprotect(void *address, size_t length, int prot) {
     /* As Linux: an empty range at an aligned address changes nothing. */
     if (!length && !(sos2_ptr(address) & 4095)) return 0;
-    return memory_op(SYS_VM_PROTECT, address, length, prot);
+    return memory_op(SYS_MEMORY_PROTECT, address, length, prot);
 }
 
 int madvise(void *address, size_t length, int advice) {
-    if (advice == MADV_DONTNEED) return memory_op(SYS_VM_DISCARD, address, length, 0);
+    if (advice == MADV_DONTNEED) return memory_op(SYS_MEMORY_DISCARD, address, length, 0);
     if (advice >= MADV_NORMAL && advice <= MADV_WILLNEED) return 0;
     errno = ENOTSUP;
     return -1;
@@ -1341,7 +1331,7 @@ int msync(void *address, size_t length, int flags) {
         return -1;
     }
     /* Only private mappings are supported. They have no writeback obligation. */
-    return memory_op(SYS_VM_CHECK, address, length, 0);
+    return memory_op(SYS_MEMORY_CHECK, address, length, 0);
 }
 
 int mincore(void *address, size_t length, unsigned char *resident) {
@@ -1354,7 +1344,7 @@ int mincore(void *address, size_t length, unsigned char *resident) {
         return -1;
     }
     unsigned pages = (length + 4095) / 4096;
-    if (call3(SYS_VM_CHECK, sos2_ptr(address), pages, 0) < 0) {
+    if (call3(SYS_MEMORY_CHECK, sos2_ptr(address), pages, 0) < 0) {
         errno = ENOMEM;
         return -1;
     }

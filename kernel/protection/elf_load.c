@@ -119,8 +119,8 @@ static bool parse(const void *image, size_t size, struct elf_header *out,
             if (p->type == 2 || p->type == 3) return false;
             continue;
         }
-        bool browser = p->vaddr >= WEB_IMAGE_BASE && p->vaddr < WEB_IMAGE_END &&
-                       p->memsz <= WEB_IMAGE_END - p->vaddr;
+        bool browser = p->vaddr >= USER_IMAGE_BASE && p->vaddr < USER_IMAGE_END &&
+                       p->memsz <= USER_IMAGE_END - p->vaddr;
         if (!p->memsz || p->filesz > p->memsz || p->offset > size || p->filesz > size - p->offset ||
             !browser || (p->vaddr & (PAGE_SIZE - 1)) || p->align != PAGE_SIZE ||
             (p->offset & (PAGE_SIZE - 1)) || !(p->flags & 4) || (p->flags & ~7u) ||

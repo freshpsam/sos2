@@ -3,7 +3,7 @@
 #include "web_browser.h"
 #include <skia/core/SkCanvas.h>
 #include <skia/core/SkPaint.h>
-#include <sos2/services.h>
+#include <sos2.h>
 
 namespace SOS2 {
 
@@ -43,31 +43,31 @@ SideBar::Button SideBar::buttonAt(int x, int y) {
     return Button::None;
 }
 
-bool SideBar::route(user_input_event &event, WebCore::Page &page) {
-    if (event.type == INPUT_KEY) return true;
-    if (event.type != INPUT_POINTER) {
+bool SideBar::route(user_event &event, WebCore::Page &page) {
+    if (event.type == USER_EVENT_KEY) return true;
+    if (event.type != USER_EVENT_POINTER) {
         // A wheel's place, or the surface's width in the others.
-        if (event.type == INPUT_WHEEL && event.x < barWidth) return false;
-        if (event.type != INPUT_WHEEL && event.type != INPUT_VIEWPORT) m_held = false;
+        if (event.type == USER_EVENT_WHEEL && event.x < barWidth) return false;
+        if (event.type != USER_EVENT_WHEEL && event.type != USER_EVENT_SURFACE) m_held = false;
         event.x -= barWidth;
         return true;
     }
-    bool pressed = event.flags & INPUT_DOWN;
-    if (event.flags & INPUT_CANCEL) m_held = false;
+    bool pressed = event.flags & USER_EVENT_DOWN;
+    if (event.flags & USER_EVENT_CANCEL) m_held = false;
     else if (pressed && event.code == 1) {
         m_held = event.x < barWidth;
         if (m_held) {
             m_press = buttonAt(event.x, event.y);
             if (m_press == Button::Back && !browserCanGoBack()) m_press = Button::None;
             if (m_press != Button::None) sos2_haptic_tap();
-            event.flags = INPUT_CANCEL;
+            event.flags = USER_EVENT_CANCEL;
         }
     } else if (m_held) {
         if (pressed) return false;
         m_held = false;
         if (m_press != Button::None && buttonAt(event.x, event.y) == m_press) {
             // The page that asked for the keyboard is about to go.
-            sos2_input_method(false);
+            sos2_surface_keyboard(false);
             if (m_press == Button::Back) browserBack(page);
             else browserReload(page);
         }

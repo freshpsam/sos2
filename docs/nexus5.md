@@ -35,7 +35,7 @@ make nexus5
 | --- | --- |
 | `NEXUS5_WIFI_FIRMWARE=folder` | The [Wi-Fi](#wi-fi) firmware to carry (default `third_party/nexus5-firmware`). Empty: the phone reads it from its Android system partition (`boards/nexus5/system_files.c`), and `make publish` refuses the build. |
 | `NEXUS5_WIFI_PROFILE=file` | A network (open or WPA2) to join at boot, made by `tools/redmi2_wifi.py` ([provisioning](redmi2.md#provisioning)). The image then holds the network's key: keep it private. |
-| `NEXUS5_ADRENO_FIRMWARE=folder` | The Adreno 330's firmware (default `build/nexus5-adreno` once `make fetch` has filled it), with which pages paint and draw WebGL on the [GPU](gpu.md#nexus-5-adreno). Empty: on the CPU. |
+| `NEXUS5_ADRENO_FIRMWARE=folder` | The Adreno 330's firmware (default `build/nexus5-adreno` once `make fetch` has filled it), with which pages draw WebGL on the [GPU](gpu.md#nexus-5-adreno). Empty: on the CPU. |
 | `NEXUS5_JSC=options` | JavaScriptCore options for pages, as [`REDMI2_JSC`](redmi2.md#packaging-options). |
 
 ## Starting
@@ -198,7 +198,7 @@ codec, whose class-D driver drives the speaker (`boards/nexus5/audio.c`, with
   plays the stock "speaker" path.
 - **Buffering:** the DSP takes 16-bit mono at 48 kHz from a ring in uncached
   RAM, in 20 ms periods, and holds 240 ms, which media playback's clock
-  subtracts (SYS_AUDIO's latency) up to the last period with the streams'
+  subtracts (`SYS_AUDIO_STATUS`'s latency) up to the last period with the streams'
   frames: the silence that follows does not hold the clock back once a stream
   has ended. The speaker and stream shut down 3 s after
   the last frame. A failure powers down what came up and is retried 10 s later, three
@@ -234,7 +234,8 @@ the stock sources they follow.
   (`bootreason=wdog_reset` in Android's next command line). So once BSS is
   clear, `arch/arm32/boot.S` turns the MMU on with tables of the kernel alone
   (`arch/arm32/boot_cache.c`), and only then the instruction cache and branch
-  prediction. The data cache is on only while the resources expand.
+  prediction. The data cache is on only while the resources expand; without
+  it the phone reaches its first page in 71 s instead of 27 s.
 - **Other cores** (`smp.c`) start as the stock kernel starts them, through
   TrustZone's legacy SCM boot address and each core's ACC (0xF9088000 +
   n × 0x10000). With no work, Krait's SAW2 stops the core clocks during

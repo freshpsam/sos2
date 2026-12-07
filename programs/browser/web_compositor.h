@@ -5,12 +5,11 @@
 // or fading a layer then costs a composite instead of a repaint. Pages without
 // composited layers keep the direct paint path.
 //
-// On the CPU (LayerCompositor), each layer the viewport shows paints into its
-// own Skia bitmap during WebCore's layer flush, and each frame draws the layer
-// tree with its transforms, opacity and clips where it changed. A video has a
-// layer of its own, into which the compositor draws the player's current
-// frame, so new frames repaint nothing. Pages painting on the GPU use WebKit's
-// own compositor instead (GPUCompositor, web_gpu_compositor.h).
+// Each layer the viewport shows paints into its own Skia bitmap during
+// WebCore's layer flush, and each frame draws the layer tree with its
+// transforms, opacity and clips where it changed. A video has a layer of its
+// own, into which the compositor draws the player's current frame, so new
+// frames repaint nothing.
 #include <WebCore/Color.h>
 #include <WebCore/FloatRect.h>
 #include <WebCore/GraphicsLayer.h>
@@ -68,38 +67,6 @@ struct VideoPresentation {
     RefPtr<WebCore::MediaRendererSOS2> renderer;
     bool overlaid{false};               // overlay() holds layers over rect
     RefPtr<WebCore::NativeImage> shown; // the frame the surface holds in rect
-};
-
-// What web_main.cpp drives each frame, on either compositor.
-class Compositor {
-public:
-    virtual ~Compositor() = default;
-    virtual WebCore::GraphicsLayerFactory &factory() = 0;
-    virtual void setRoot(WebCore::GraphicsLayer *) = 0;
-
-    bool active() const { return !!m_root; }
-
-    virtual bool needsComposite() const = 0;
-
-    // A composite is due without a WebCore rendering update (animations the
-    // compositor runs itself).
-    virtual bool compositesWithoutUpdate() const { return false; }
-
-    // Strip paints after scrolling are redone in one paint once movement stops.
-    virtual bool refinementDue(uint64_t) const { return false; }
-
-    // The surface lost its contents (the GPU was lost): draw everything again.
-    virtual void redrawAll() = 0;
-
-    // After WebCore's layer flush: take the layers' new state.
-    virtual void commit() { }
-
-    // Draws the layers into the canvas where they changed since the last
-    // composite, or leaves that damage to the caller to paint flattened.
-    virtual Composition composite(SkCanvas &) = 0;
-
-protected:
-    RefPtr<WebCore::GraphicsLayer> m_root;
 };
 
 // A layer's contents live in one bitmap ("cover") while the viewport shows any
@@ -187,20 +154,18 @@ private:
     WebCore::FloatRect m_drawnBounds; // m_subtreeBounds at the last composite
 };
 
-class LayerCompositor final : public Compositor {
+// What web_main.cpp drives each frame.
+class LayerCompositor {
 public:
     LayerCompositor(unsigned width, unsigned height);
 
-    WebCore::GraphicsLayerFactory &factory() final { return m_factory; }
+    WebCore::GraphicsLayerFactory &factory() { return m_factory; }
 
-    void setRoot(WebCore::GraphicsLayer *) final;
+    void setRoot(WebCore::GraphicsLayer *);
+
+    bool active() const { return !!m_root; }
 
     void changed() { m_changed = true; }
-
-    void redrawAll() final {
-        m_changed = true;
-        m_damage = WebCore::Region(WebCore::IntRect(WebCore::IntPoint(), m_viewport));
-    }
 
     // Under surfaceLock(), as is the overlay.
     VideoPresentation &presentation() { return m_presentation; }
@@ -210,18 +175,19 @@ public:
     // Main thread, when the presented video's layer goes or cannot be drawn.
     void invalidatePresentation();
 
-    bool needsComposite() const final;
+    bool needsComposite() const;
 
     // New video frames alone are drawn without a WebCore rendering update.
-    bool compositesWithoutUpdate() const final { return !m_changed; }
+    bool compositesWithoutUpdate() const { return !m_changed; }
 
-    bool refinementDue(uint64_t nowUs) const final {
-        return m_refineAfter && nowUs >= m_refineAfter;
-    }
+    // Strip paints after scrolling are redone in one paint once movement stops.
+    bool refinementDue(uint64_t nowUs) const { return m_refineAfter && nowUs >= m_refineAfter; }
 
-    // Flattened when a layer needs a feature this compositor lacks (mask,
-    // replica, blend mode) or the backings would exceed the memory budget.
-    Composition composite(SkCanvas &) final;
+    // Draws the layers into the canvas where they changed since the last
+    // composite. Flattened when a layer needs a feature this compositor lacks
+    // (mask, replica, blend mode) or the backings would exceed the memory
+    // budget: that damage is then left to the caller to paint.
+    Composition composite(SkCanvas &);
 
 private:
     friend class CompositingLayer;
@@ -258,6 +224,7 @@ private:
                    const CompositingLayer &video, bool &above, bool &drew);
 
     Factory m_factory{*this};
+    RefPtr<WebCore::GraphicsLayer> m_root;
     WebCore::IntSize m_viewport;
     uint64_t m_fullCoverPixels;
     uint64_t m_refineAfter{0};
@@ -279,5 +246,4 @@ private:
     bool m_presentationStale{false};             // damage reached its rectangle
     SkBitmap m_overlay; // the surface's size, transparent but over the video
 };
-
 }

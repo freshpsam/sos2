@@ -1,6 +1,6 @@
 /* SQLite's native SOS2 VFS. Rollback journals and WAL are durable. Locks
  * coordinate the connections in this process, and a database with a lock in
- * this process also holds a kernel lock (sos2_file_lock): the pages sharing the
+ * this process also holds a kernel lock (sos2_path_lock): the pages sharing the
  * browser profile take turns, and a lock ends with its process. Taking the
  * kernel lock brings this process's open file up to what another process
  * wrote, and releasing it commits this process's writes. The WAL index lives
@@ -8,7 +8,7 @@
  * Dynamic loading is deliberately unavailable.
  */
 #include <sqlite3.h>
-#include <sos2/services.h>
+#include <sos2/system.h>
 #include <pthread.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -28,7 +28,7 @@ struct native_file {
     sqlite3_file base;
     int fd, level, delete_on_close;
     int database; /* A main database in /data or /tmp: it takes the kernel lock. */
-    char path[128];
+    char path[USER_PATH_MAX + 1];
     struct shared_index *shared;
     unsigned shared_locks, exclusive_locks;
     struct native_file *next;
@@ -53,7 +53,7 @@ static int process_holds(const struct native_file *file) {
 /* The kernel lock goes when this process's last lock on a database does. */
 static int release(struct native_file *file) {
     if (!file->database || process_holds(file)) return 0;
-    return sos2_file_lock(file->path, 0);
+    return sos2_path_lock(file->path, 0);
 }
 
 static int unlock_file(sqlite3_file *base, int level) {
@@ -91,20 +91,19 @@ static int close_file(sqlite3_file *base) {
     return result;
 }
 
-static int seek_file(struct native_file *file, sqlite3_int64 offset) {
-    if (offset < 0 || offset > INT_MAX) {
-        errno = EFBIG;
-        return -1;
-    }
-    return lseek(file->fd, (off_t)offset, SEEK_SET) < 0 ? -1 : 0;
+/* A page is one call: pread and pwrite name the offset. */
+static int in_range(sqlite3_int64 offset, int count) {
+    if (offset >= 0 && offset <= INT_MAX - count) return 1;
+    errno = EFBIG;
+    return 0;
 }
 
 static int read_file(sqlite3_file *base, void *buffer, int count, sqlite3_int64 offset) {
     struct native_file *file = (void *)base;
-    if (seek_file(file, offset)) return SQLITE_IOERR_SEEK;
+    if (!in_range(offset, count)) return SQLITE_IOERR_SEEK;
     int total = 0;
     while (total < count) {
-        int n = read(file->fd, (char *)buffer + total, count - total);
+        int n = pread(file->fd, (char *)buffer + total, count - total, (off_t)offset + total);
         if (n < 0) return SQLITE_IOERR_READ;
         if (!n) {
             memset((char *)buffer + total, 0, count - total);
@@ -117,10 +116,11 @@ static int read_file(sqlite3_file *base, void *buffer, int count, sqlite3_int64 
 
 static int write_file(sqlite3_file *base, const void *buffer, int count, sqlite3_int64 offset) {
     struct native_file *file = (void *)base;
-    if (seek_file(file, offset)) return error_code(SQLITE_IOERR_SEEK);
+    if (!in_range(offset, count)) return error_code(SQLITE_IOERR_SEEK);
     int total = 0;
     while (total < count) {
-        int n = write(file->fd, (const char *)buffer + total, count - total);
+        int n =
+            pwrite(file->fd, (const char *)buffer + total, count - total, (off_t)offset + total);
         if (n <= 0) return error_code(SQLITE_IOERR_WRITE);
         total += n;
     }
@@ -148,8 +148,11 @@ static int size_file(sqlite3_file *base, sqlite3_int64 *size) {
 /* A connection's first lock on a database takes the kernel lock, unless
  * another connection here holds it. A full lock table is temporary too. */
 static int share(struct native_file *file) {
-    if (!file->database || process_holds(file) || !sos2_file_lock(file->path, 1)) return SQLITE_OK;
-    return errno == EBUSY || errno == EAGAIN ? SQLITE_BUSY : SQLITE_IOERR_LOCK;
+    if (!file->database || process_holds(file)) return SQLITE_OK;
+    int result = sos2_path_lock(file->path, 1);
+    return !result                                 ? SQLITE_OK
+           : result == -EBUSY || result == -EAGAIN ? SQLITE_BUSY
+                                                   : SQLITE_IOERR_LOCK;
 }
 
 static int lock_file(sqlite3_file *base, int level) {
@@ -299,7 +302,7 @@ static int open_file(sqlite3_vfs *vfs, sqlite3_filename name, sqlite3_file *base
     if (flags & SQLITE_OPEN_CREATE) oflags |= O_CREAT;
     if (flags & SQLITE_OPEN_EXCLUSIVE) oflags |= O_EXCL;
     if (name) {
-        if (sos2_absolute_path(name, file->path)) return SQLITE_CANTOPEN;
+        if (sos2_path_absolute(name, file->path)) return SQLITE_CANTOPEN;
     } else {
         pthread_mutex_lock(&registry);
         unsigned id = ++temporary_id;
@@ -358,8 +361,8 @@ static int access_file(sqlite3_vfs *vfs, const char *name, int flags, int *resul
 
 static int full_path(sqlite3_vfs *vfs, const char *name, int size, char *out) {
     (void)vfs;
-    char path[128];
-    if (sos2_absolute_path(name, path) || (int)strlen(path) >= size) return SQLITE_CANTOPEN;
+    char path[USER_PATH_MAX + 1];
+    if (sos2_path_absolute(name, path) || (int)strlen(path) >= size) return SQLITE_CANTOPEN;
     strcpy(out, path);
     return SQLITE_OK;
 }
@@ -401,7 +404,7 @@ static int julian_time(sqlite3_vfs *vfs, double *out) {
 static sqlite3_vfs vfs = {
     .iVersion = 2,
     .szOsFile = sizeof(struct native_file),
-    .mxPathname = 127,
+    .mxPathname = USER_PATH_MAX,
     .zName = "sos2",
     .xOpen = open_file,
     .xDelete = delete_file,

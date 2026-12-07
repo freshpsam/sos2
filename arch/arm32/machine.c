@@ -171,7 +171,7 @@ bool machine_init(const struct platform_devices *d) {
     /* QEMU virt's GICv2 and the virtual timer's PPI 11 (INTID 27). */
     machine.timer = (struct timer_route){0x08000000, 0x08010000, 27, false};
     machine.rtc = 0x09010000;
-    if (!device(d->fwcfg, 0x1000) || !device(machine.rtc, 0x1000)) return false;
+    if (!device(machine.rtc, 0x1000)) return false;
     if (d->power_key && !device(d->gpio, 0x1000)) return false;
     if (d->virtio_count > MAX_VIRTIO) return false;
     for (size_t i = 0; i < d->virtio_count; ++i)

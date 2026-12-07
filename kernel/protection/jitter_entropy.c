@@ -396,7 +396,7 @@ size_t entropy_read(void *out, size_t size) {
                 return 0;
             }
             /* Yield only between complete collections, never inside a
-             * timing measurement. SYS_RANDOM runs on the serialized
+             * timing measurement. SYS_RANDOM_READ runs on the serialized
              * service worker. */
             kernel_io_wait();
         }

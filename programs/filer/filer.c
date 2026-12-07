@@ -1,5 +1,5 @@
 /* Filer (/bin/sos2-filer): the system's file explorer and text editor, on
- * the terminal (sdk/console). The kernel shows this program alone the
+ * the terminal (sdk/terminal). The kernel shows this program alone the
  * whole file system (include/fs.h): /data and /tmp are the two volumes from
  * their roots, with every profile in them, and the rest is the boot files,
  * which nothing can change. One screen lists a folder: its path, its folders
@@ -19,8 +19,8 @@
 #include <sos2/terminal.h>
 
 enum {
-    PATH = 128, /* a path with its end: USER_PATH_MAX + 1 */
-    NAME = 64,  /* a typed name with its end */
+    PATH = USER_PATH_MAX + 1, /* a path with its end */
+    NAME = 64,                /* a typed name with its end */
     SIZE_COLS = 12,
 };
 
@@ -96,7 +96,6 @@ static void read_folder(const char *select) {
         return;
     }
     for (struct dirent *found; (found = readdir(directory));) {
-        if (!strcmp(found->d_name, ".") || !strcmp(found->d_name, "..")) continue;
         struct entry *entry = add_entry(found->d_name, found->d_type == DT_DIR);
         if (!entry) {
             message = "Out of memory";
@@ -128,7 +127,7 @@ static void keep_in_view(void) {
 
 static void measure(void) {
     int all;
-    term_console(&cols, &all);
+    term_size(&cols, &all);
     rows = term_visible_rows();
     list_rows = rows > 2 ? rows - 2 : 1;
     keep_in_view();
@@ -175,15 +174,17 @@ static void print_within(const char *text, int col, int row, int cells, bool tai
 }
 
 static void draw(void) {
-    term_color(COLOR_BLACK, COLOR_LIGHT_GREY);
+    term_color(TERM_COLOR_BLACK, TERM_COLOR_LIGHT_GREY);
     term_clear(0);
     print_within(message ? message : folder, 1, 0, cols - 2, !message);
 
     for (int row = 0; row < list_rows; ++row) {
         int index = top + row;
         const struct entry *entry = index < count ? &entries[index] : 0;
-        if (index == selected) term_color(COLOR_WHITE, COLOR_DARK_GREY);
-        else term_color(entry && entry->folder ? COLOR_WHITE : COLOR_LIGHT_GREY, COLOR_BLACK);
+        if (index == selected) term_color(TERM_COLOR_WHITE, TERM_COLOR_DARK_GREY);
+        else
+            term_color(entry && entry->folder ? TERM_COLOR_WHITE : TERM_COLOR_LIGHT_GREY,
+                       TERM_COLOR_BLACK);
         term_clear(1 + row);
         if (!entry) {
             if (!count && !row) term_print_at("Nothing here", 1, 1);
@@ -200,17 +201,17 @@ static void draw(void) {
     }
 
     int bar = rows - 1;
-    term_color(COLOR_BLACK, COLOR_LIGHT_GREY);
+    term_color(TERM_COLOR_BLACK, TERM_COLOR_LIGHT_GREY);
     term_clear(bar);
     if (asking) {
         term_print_at(asking, 1, bar);
         print_within(typed, 1 + (int)strlen(asking), bar,
                      button_col(ACCEPT) - 2 - (int)strlen(asking), true);
     }
-    term_color(COLOR_WHITE, COLOR_DARK_GREY);
+    term_color(TERM_COLOR_WHITE, TERM_COLOR_DARK_GREY);
     for (int action = asking ? ACCEPT : 0; action < (asking ? CANCEL + 1 : ACTIONS); ++action)
         term_print_at(button_label(action), button_col(action), bar);
-    term_color(COLOR_LIGHT_GREY, COLOR_BLACK);
+    term_color(TERM_COLOR_LIGHT_GREY, TERM_COLOR_BLACK);
     if (asking) term_cursor(1 + (int)(strlen(asking) + strlen(typed)), bar);
     else term_cursor(-1, -1);
 }
@@ -234,23 +235,23 @@ static bool ask(const char *label) {
         draw();
         int c = term_getchar();
         size_t length = strlen(typed);
-        if (c == KEY_TAP) {
+        if (c == TERM_KEY_TAP) {
             int col, row;
             term_tap(&col, &row);
             c = row != rows - 1            ? 0
-                : button_at(col) == ACCEPT ? KEY_ENTER
-                : button_at(col) == CANCEL ? KEY_ESC
+                : button_at(col) == ACCEPT ? TERM_KEY_ENTER
+                : button_at(col) == CANCEL ? TERM_KEY_ESC
                                            : 0;
         }
         /* A name holds printable characters but '/', and starts with no space. */
         bool fits = c >= ' ' && c <= '~' && c != '/' && (c != ' ' || length) && length + 1 < NAME;
-        if (c == KEY_RESIZE) measure();
-        else if (c == KEY_BACKSPACE && length) typed[length - 1] = 0;
+        if (c == TERM_KEY_RESIZE) measure();
+        else if (c == TERM_KEY_BACKSPACE && length) typed[length - 1] = 0;
         else if (fits) {
             typed[length] = (char)c;
             typed[length + 1] = 0;
-        } else if (c == KEY_ESC || (c == KEY_ENTER && length)) {
-            accepted = c == KEY_ENTER;
+        } else if (c == TERM_KEY_ESC || (c == TERM_KEY_ENTER && length)) {
+            accepted = c == TERM_KEY_ENTER;
             break;
         }
     }
@@ -385,12 +386,12 @@ int main(void) {
     for (int last = -1;;) {
         draw();
         int c = term_getchar(), action = -1;
-        if (c == KEY_RESIZE) {
+        if (c == TERM_KEY_RESIZE) {
             measure();
             continue;
         }
         message = 0;
-        if (c == KEY_TAP) {
+        if (c == TERM_KEY_TAP) {
             int col, row;
             term_tap(&col, &row);
             int index = top + row - 1;
@@ -399,20 +400,21 @@ int main(void) {
                 if (index == selected) action = OPEN;
                 else selected = index;
             }
-        } else if (c == KEY_SCROLL_UP) scroll_to(top - 1);
-        else if (c == KEY_SCROLL_DOWN) scroll_to(top + 1);
-        else if (c == KEY_ENTER || c == KEY_RIGHT) action = OPEN;
-        else if (c == KEY_BACKSPACE || c == KEY_LEFT) action = GO_UP;
-        else if (c == KEY_DELETE) action = DELETE;
-        else if (count && c >= KEY_UP && c <= KEY_PGDN && c != KEY_LEFT && c != KEY_RIGHT) {
-            int step = c == KEY_UP     ? -1
-                       : c == KEY_DOWN ? 1
-                       : c == KEY_PGUP ? -list_rows
-                                       : list_rows;
-            selected = c == KEY_HOME  ? 0
-                       : c == KEY_END ? count - 1
-                       : selected < 0 ? 0
-                                      : selected + step;
+        } else if (c == TERM_KEY_SCROLL_UP) scroll_to(top - 1);
+        else if (c == TERM_KEY_SCROLL_DOWN) scroll_to(top + 1);
+        else if (c == TERM_KEY_ENTER || c == TERM_KEY_RIGHT) action = OPEN;
+        else if (c == TERM_KEY_BACKSPACE || c == TERM_KEY_LEFT) action = GO_UP;
+        else if (c == TERM_KEY_DELETE) action = DELETE;
+        else if (count && c >= TERM_KEY_UP && c <= TERM_KEY_PGDN && c != TERM_KEY_LEFT &&
+                 c != TERM_KEY_RIGHT) {
+            int step = c == TERM_KEY_UP     ? -1
+                       : c == TERM_KEY_DOWN ? 1
+                       : c == TERM_KEY_PGUP ? -list_rows
+                                            : list_rows;
+            selected = c == TERM_KEY_HOME  ? 0
+                       : c == TERM_KEY_END ? count - 1
+                       : selected < 0      ? 0
+                                           : selected + step;
             if (selected < 0) selected = 0;
             if (selected >= count) selected = count - 1;
             keep_in_view();

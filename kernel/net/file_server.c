@@ -48,7 +48,7 @@ enum {
     CONNECT_US = 30000000
 };
 
-_Static_assert(STEP_BYTES <= USER_FILE_READ_MAX && STEP_LEAST <= RING_BYTES,
+_Static_assert(STEP_BYTES <= USER_FILE_IO_MAX && STEP_LEAST <= RING_BYTES,
                "a step is one file call");
 _Static_assert(COMMAND_BYTES > LINE_MAX, "a whole line and its end fit");
 _Static_assert(MEMP_NUM_TCP_PCB_LISTEN >= 2 + SESSIONS,
@@ -83,7 +83,7 @@ struct session {
     char line[LINE_MAX + 1];
     char cwd[PATH_BYTES], path[PATH_BYTES], from[PATH_BYTES];
     bool renaming, append;
-    uint32_t restart, offset; /* REST's, and the transfer's */
+    uint32_t restart, offset; /* REST's, and the transfer's place in its file */
     enum data data_state;
     uint16_t active_port; /* PORT's, at the client's own address */
     bool data_ended, data_lost; /* the client's FIN; a reset or failure */
@@ -100,7 +100,7 @@ struct session {
     enum request request;
     bool running, done;
     int32_t result;
-    struct user_file_info info;
+    struct user_path_info info;
     void (*then)(struct session *);
 };
 
@@ -270,9 +270,9 @@ static int32_t close_file(struct session *s) {
 
 /* A listing's line for an entry, its length: ls -l's (no times are kept),
  * MLSD's facts or the name alone. */
-static unsigned list_entry(struct session *s, const struct user_dir_entry *entry, bool changes) {
+static unsigned list_entry(struct session *s, const struct user_file_entry *entry, bool changes) {
     char line[LIST_LINE_MAX + 1], *out = line;
-    bool directory = entry->type == FILE_DIR;
+    bool directory = entry->type == USER_PATH_DIRECTORY;
     if (s->transfer == FACTS) out = facts(out, directory, entry->size);
     else if (s->transfer == LIST) {
         out = stpcpy(out, directory ? changes ? "drwxr-xr-x" : "dr-xr-xr-x"
@@ -294,28 +294,26 @@ static int32_t open_transfer(struct session *s) {
     if (s->transfer == STORE) {
         /* Its file is emptied once the upload's data comes (step_wanted):
          * one whose data connection fails leaves the file as it was. */
-        unsigned flags = FILE_WRITE | FILE_CREATE | (s->append ? FILE_APPEND : 0);
-        if ((handle = path_call(SYS_FILE_OPEN, s->path, flags, 0)) < 0) return handle;
+        handle = path_call(SYS_FILE_OPEN, s->path, USER_FILE_WRITE | USER_FILE_CREATE, 0);
+        if (handle < 0) return handle;
         s->handle = (uint32_t)handle;
         s->truncate = !s->append && !s->offset;
         if (s->offset && !s->append) {
             /* REST: a resumed upload goes on from at most the file's end. */
             int32_t size = file_call(SYS_FILE_SIZE, s->handle, 0, 0, 0);
-            result = size < 0                      ? size
-                     : (uint32_t)size < s->offset ? USER_EINVAL
-                                                  : fs_seek(&state.files, s->handle, s->offset);
+            result = size < 0 ? size : (uint32_t)size < s->offset ? USER_EINVAL : 0;
         }
     } else if (s->transfer == RETRIEVE) {
-        if ((handle = path_call(SYS_FILE_OPEN, s->path, FILE_READ, 0)) < 0) return handle;
+        /* REST: a download from past the file's end sends nothing. */
+        if ((handle = path_call(SYS_FILE_OPEN, s->path, USER_FILE_READ, 0)) < 0) return handle;
         s->handle = (uint32_t)handle;
-        if (s->offset) result = fs_seek(&state.files, s->handle, s->offset);
     } else {
         /* A listing: a directory's entries, or a file's own line. */
-        handle = path_call(SYS_FILE_OPEN, s->path, FILE_READ | FILE_DIRECTORY, 0);
+        handle = path_call(SYS_FILE_OPEN, s->path, USER_FILE_READ | USER_FILE_DIRECTORY, 0);
         if (handle >= 0) s->handle = (uint32_t)handle;
         if (handle != USER_ENOTDIR || s->transfer == FACTS) return handle < 0 ? handle : 0;
         if ((result = path_call(SYS_PATH_INFO, s->path, pointer(&s->info), 0))) return result;
-        struct user_dir_entry entry = {FILE_REGULAR, s->info.size, {0}};
+        struct user_file_entry entry = {USER_PATH_FILE, s->info.size, {0}};
         strcpy(entry.name, base_name(s->path));
         (void)list_entry(s, &entry, fs_volume_path(s->path));
         return 0;
@@ -333,8 +331,10 @@ static int32_t request(struct session *s) {
             /* Each removes only its own kind: littlefs removes both. */
             int32_t result = path_call(SYS_PATH_INFO, s->path, pointer(&s->info), 0);
             if (result) return result;
-            if (s->request == REMOVE_FILE && s->info.type == FILE_DIR) return USER_EISDIR;
-            if (s->request == REMOVE_DIRECTORY && s->info.type != FILE_DIR) return USER_ENOTDIR;
+            if (s->request == REMOVE_FILE && s->info.type == USER_PATH_DIRECTORY)
+                return USER_EISDIR;
+            if (s->request == REMOVE_DIRECTORY && s->info.type != USER_PATH_DIRECTORY)
+                return USER_ENOTDIR;
             return path_call(SYS_PATH_REMOVE, s->path, 0, 0);
         }
         case RENAME: return path_call(SYS_PATH_RENAME, s->from, pointer(s->path), strlen(s->path));
@@ -351,22 +351,24 @@ static void read_step(struct session *s) {
         unsigned tail = (s->ring_head + s->ring_count) % RING_BYTES, length = RING_BYTES - tail;
         if (length > ring_room(s)) length = ring_room(s);
         if (length > STEP_BYTES) length = STEP_BYTES;
-        int32_t count = file_call(SYS_FILE_READ, s->handle, pointer(s->ring + tail), length, 0);
+        int32_t count =
+            file_call(SYS_FILE_READ, s->handle, pointer(s->ring + tail), length, s->offset);
         if (count < 0) s->error = count;
-        else if (count) s->ring_count += (unsigned)count;
-        else (void)close_file(s);
+        else if (count) {
+            s->ring_count += (unsigned)count;
+            s->offset += (unsigned)count;
+        } else (void)close_file(s);
         return;
     }
     for (unsigned added = 0; added < STEP_BYTES && ring_room(s) >= LIST_LINE_MAX;) {
-        struct user_dir_entry entry;
+        struct user_file_entry entry;
         int32_t result = file_call(SYS_FILE_NEXT, s->handle, pointer(&entry), 0, 0);
         if (result <= 0) {
             if (result < 0) s->error = result;
             else (void)close_file(s);
             return;
         }
-        if (!same(entry.name, ".") && !same(entry.name, ".."))
-            added += list_entry(s, &entry, changes(s->path, entry.name));
+        added += list_entry(s, &entry, changes(s->path, entry.name));
     }
 }
 
@@ -374,11 +376,13 @@ static void read_step(struct session *s) {
 static void write_step(struct session *s) {
     unsigned length = ring_run(s);
     if (length > STEP_BYTES) length = STEP_BYTES;
-    int32_t count = file_call(SYS_FILE_WRITE, s->handle, pointer(s->ring + s->ring_head), length, 0);
+    int32_t count = file_call(SYS_FILE_WRITE, s->handle, pointer(s->ring + s->ring_head), length,
+                              s->append ? USER_FILE_END : s->offset);
     if (count <= 0) {
         s->error = count < 0 ? count : USER_ENOSPC;
         return;
     }
+    s->offset += (unsigned)count;
     ring_take(s, (unsigned)count);
     s->written += (unsigned)count;
 }
@@ -657,7 +661,7 @@ static void start_transfer(struct session *s, enum transfer kind, const char *ar
 }
 
 static void cwd_done(struct session *s) {
-    if (!s->result && s->info.type != FILE_DIR) s->result = USER_ENOTDIR;
+    if (!s->result && s->info.type != USER_PATH_DIRECTORY) s->result = USER_ENOTDIR;
     if (s->result) reply(s, error_text(s->result));
     else {
         strcpy(s->cwd, s->path);
@@ -667,7 +671,7 @@ static void cwd_done(struct session *s) {
 
 static void size_done(struct session *s) {
     char text[32];
-    if (!s->result && s->info.type == FILE_DIR) s->result = USER_EISDIR;
+    if (!s->result && s->info.type == USER_PATH_DIRECTORY) s->result = USER_EISDIR;
     if (s->result) reply(s, error_text(s->result));
     else {
         strcpy(decimal(stpcpy(text, "213 "), s->info.size), "\r\n");
@@ -682,7 +686,7 @@ static void facts_done(struct session *s) {
         return;
     }
     out = stpcpy(stpcpy(stpcpy(out, "250-Listing "), s->path), "\r\n ");
-    out = facts(out, s->info.type == FILE_DIR, s->info.size);
+    out = facts(out, s->info.type == USER_PATH_DIRECTORY, s->info.size);
     stpcpy(stpcpy(out, s->path), "\r\n250 End\r\n");
     reply(s, text);
 }

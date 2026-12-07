@@ -190,24 +190,17 @@ def bios_command(kernel, initrd, display="gtk", cpus=1, accel=None, disk=None, r
             "-netdev", network(remote, remote_port, files_port), "-device", "ne2k_pci,netdev=sos2net,mac=52:54:00:53:4f:53"] + \
         (["-drive", f"file={path(disk)},if=ide,index=0,format=raw"] if disk else [])
 
-def command(display="gtk", bundle=None, disk=None, ram_only=False, cpus=4, graphics=None, arch="arm32",
+def command(display="gtk", bundle=None, disk=None, ram_only=False, cpus=4, arch="arm32",
             jsc=None, audio=None, accel=None, screen=None, boot=(), remote=None, remote_port=None,
             files_port=None):
-    """QEMU's command line; graphics: the machine's own display (virtio-gpu on
-    microvm, ramfb elsewhere) unless given; boot: more sos2.* boot arguments,
-    such as sos2.open= (tools/wpt.py); remote supplies a boot password for
+    """QEMU's command line; boot: more sos2.* boot arguments, such as sos2.open= (tools/wpt.py); remote supplies a boot password for
     the remote desktop and forwards remote_port (5900 unless given) and the
     file server's files_port (2121 unless given)."""
     variable, binary, cpu, limit, memory = MACHINES[arch]
     x64 = arch == "x64"
-    graphics = graphics or ("virtio-gpu" if x64 else "ramfb")
-    if screen and graphics == "ramfb":
-        raise ValueError("--screen: ramfb's desktop is always 16:9; use --graphics virtio-gpu or virgl")
     accel = accel or ("kvm" if x64 and kvm_usable() else "tcg")
     if accel == "kvm" and not x64:
         raise ValueError("--accel kvm runs only the x64 system on this x86 host")
-    if x64 and graphics == "ramfb":
-        raise ValueError("--graphics: QEMU's microvm has no ramfb; use virtio-gpu or virgl")
     if not 1 <= cpus <= limit:
         raise ValueError(f'CPU count must be between 1 and {limit}')
     # As the phone checks them (tools/package_redmi2.py): the kernel takes up
@@ -218,8 +211,6 @@ def command(display="gtk", bundle=None, disk=None, ram_only=False, cpus=4, graph
     backend, _, wav = audio.partition(":")
     if not (audio == "none" or audio in AUDIO or (backend == "wav" and wav)):
         raise ValueError(f"--audio: {', '.join(AUDIO)}, wav:FILE or none")
-    if graphics == 'virgl' and display in ('gtk', 'sdl'):
-        display += ',gl=on'
     if x64:
         # QEMU's microvm, booted through the kernel's PVH note: virtio-mmio
         # devices as on the ARM machines, ACPI's MADT for the CPUs, the PIT
@@ -236,12 +227,8 @@ def command(display="gtk", bundle=None, disk=None, ram_only=False, cpus=4, graph
            "-display", display, "-serial", "none", "-monitor", "none",
            "-nic", "none", "-global", "virtio-mmio.force-legacy=false",
            "-netdev",network(remote, remote_port, files_port),"-device","virtio-net-device,netdev=sos2net,id=sos2net,mac=52:54:00:53:4f:53"]
-    if graphics in ('virtio-gpu', 'virgl'):
-        device = 'virtio-gpu-gl-device' if graphics == 'virgl' else 'virtio-gpu-device'
-        width, height = screen_size(screen or "1280x720")
-        cmd += ["-device", device+f",id=sos2gpu,xres={width},yres={height},max_outputs=1"]
-    if not x64:
-        cmd += ["-device", "ramfb,id=sos2ramfb"]
+    width, height = screen_size(screen or "1280x720")
+    cmd += ["-device", f"virtio-gpu-device,id=sos2gpu,xres={width},yres={height},max_outputs=1"]
     cmd += ["-device", "virtio-tablet-device", "-device", "virtio-keyboard-device"]
     if disk:
         cmd += ["-drive",f"if=none,id=sos2disk,file={path(disk)},format=raw,cache=writeback",
@@ -291,9 +278,6 @@ def main():
     parser.add_argument("--cpus",type=int,choices=range(1,9),metavar="N",
                         help="CPU cores: 1-4, or 1-8 for arm64, x64 and --machine pc or bios (default: 4; 1 "
                              "with --machine bios, as v86 has)")
-    parser.add_argument("--graphics",choices=('ramfb','virtio-gpu','virgl'),default=None,
-                        help='RAM framebuffer, 2D transport or GPU composition; drawing uses Skia on the CPU '
-                             '(default: ramfb, or virtio-gpu for x64, whose microvm has no ramfb)')
     parser.add_argument("--accel",choices=('kvm','tcg'),
                         help='x64 and --machine pc or bios only: KVM (the default where /dev/kvm is usable) or '
                              'TCG emulation')
@@ -303,9 +287,9 @@ def main():
                              "(ARM32 runs the interpreter alone)")
     parser.add_argument("--display", default="gtk", choices=("gtk", "sdl"))
     parser.add_argument("--screen", metavar="WIDTHxHEIGHT",
-                        help="the screen's size, whose shape sets the desktop's width: virtio-gpu's and "
-                             "virgl's display, or with --machine pc the VGA mode offered first "
-                             "(default: 1280x720, a 16:9 desktop, as ramfb's always is)")
+                        help="the screen's size, whose shape sets the desktop's width: virtio-gpu's "
+                             "display, or with --machine pc the VGA mode offered first "
+                             "(default: 1280x720, a 16:9 desktop)")
     parser.add_argument("--audio", metavar="OUTPUT",
                         help="sound through pa (PulseAudio, or PipeWire's PulseAudio server), pipewire, alsa "
                              "or sdl; wav:FILE records it; none has no sound device, so pages play silently "
@@ -337,10 +321,9 @@ def main():
         if args.machine == "pc":
             if not args.stick or not args.stick.is_file():
                 parser.error("--machine pc needs --stick, the image make x64 builds")
-            if args.bundle or args.disk or args.ram_only or args.jsc or args.graphics or \
-                    args.remote is not None:
-                parser.error("--machine pc starts the stick's own system: --bundle, --disk, --ram-only, --jsc, "
-                             "--graphics and --remote are for the QEMU machines")
+            if args.bundle or args.disk or args.ram_only or args.jsc or args.remote is not None:
+                parser.error("--machine pc starts the stick's own system: --bundle, --disk, --ram-only, --jsc "
+                             "and --remote are for the QEMU machines")
             launch(parser, pc_command(args.stick, display=args.display, cpus=cpus, audio=args.audio,
                                       accel=args.accel, pointer=args.pointer, screen=args.screen, nic=args.nic,
                                       remote_port=args.remote_port, files_port=args.files_port),
@@ -348,9 +331,9 @@ def main():
         if args.machine == "bios":
             if not args.kernel or not args.kernel.is_file() or not args.bundle:
                 parser.error("--machine bios needs --kernel and --bundle, the files make x86 builds")
-            if args.ram_only or args.jsc or args.graphics or args.screen or args.audio:
+            if args.ram_only or args.jsc or args.screen or args.audio:
                 parser.error("--machine bios starts make x86's system as v86 would: --ram-only, --jsc, "
-                             "--graphics, --screen and --audio do not apply")
+                             "--screen and --audio do not apply")
             # Keep each launch's boot arguments and optional password private.
             # The file disappears when QEMU closes its inherited descriptor.
             with tempfile.TemporaryFile() as kernel_copy:
@@ -360,7 +343,7 @@ def main():
                                             remote_port=args.remote_port, files_port=args.files_port,
                                             kernel_copy=kernel_copy),
                        "qemu-system-i386", " on a BIOS PC")
-        cmd = command(display=args.display, graphics=args.graphics, bundle=args.bundle, disk=args.disk,
+        cmd = command(display=args.display, bundle=args.bundle, disk=args.disk,
                       ram_only=args.ram_only, cpus=cpus, arch=args.arch, jsc=args.jsc, audio=args.audio,
                       accel=args.accel, screen=args.screen, remote=args.remote, remote_port=args.remote_port,
                       files_port=args.files_port)

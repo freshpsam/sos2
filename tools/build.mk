@@ -68,8 +68,8 @@ QEMU_SOURCES := $(wildcard kernel/*.c) \
     $(filter-out kernel/protection/jitter_entropy.c kernel/protection/emmc_store.c,$(wildcard kernel/protection/*.c kernel/net/*.c)) \
     kernel/audio/audio.c kernel/audio/virtio_snd.c $(ARM32_SOURCES) $(LIBRARIES)
 # What only QEMU's machines have, which the devices' kernels leave out:
-# virtio's devices, RAMFB and QEMU's board glue.
-QEMU_ONLY := kernel/ramfb.c kernel/input.c kernel/virtio_gpu.c kernel/qemu_board.c \
+# virtio's devices and QEMU's board glue.
+QEMU_ONLY := kernel/input.c kernel/virtio_gpu.c kernel/qemu_board.c \
     kernel/protection/block.c kernel/protection/entropy.c kernel/net/virtio_net.c kernel/audio/virtio_snd.c
 # An ARM32 phone's kernel ($(call PHONE_KERNEL,board)): the shared kernel
 # without QEMU's virtio devices, the board's drivers, the Qualcomm ones the

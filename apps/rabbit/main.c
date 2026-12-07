@@ -1,4 +1,4 @@
-/* Rabbit, the app: the prompt on the terminal (sdk/console), in the
+/* Rabbit, the app: the prompt on the terminal (sdk/terminal), in the
  * app's /data, where its scripts are. */
 #include <unistd.h>
 #include "rabbit.h"

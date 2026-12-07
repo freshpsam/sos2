@@ -141,7 +141,7 @@ def build(record,jobs):
 def ffmpeg(source,output,jobs):
     # Decoders only, for the engine's media player (platform/graphics/sos2 in
     # the WebCore port), which parses MSE's MP4 itself: H.264 and AAC with
-    # their NEON code, swscale for frames and swresample for SYS_AUDIO.
+    # their NEON code, swscale for frames and swresample for SYS_AUDIO_WRITE.
     configure=[str(source/'configure'),'--prefix='+str(SYSROOT),'--enable-cross-compile','--target-os=none',
         '--arch='+arch.MESON_CPU[0],
         '--cc='+arch.tool('gcc'),'--ar='+arch.tool('ar'),

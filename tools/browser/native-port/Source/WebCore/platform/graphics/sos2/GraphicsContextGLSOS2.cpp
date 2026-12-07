@@ -6,10 +6,7 @@
 #include "ANGLEHeaders.h"
 #include "ANGLEUtilities.h"
 #include "GLContext.h"
-#include "NativeImage.h"
 #include "PixelBuffer.h"
-#include "PlatformDisplay.h"
-#include "PlatformDisplaySOS2.h"
 #include <wtf/StdLibExtras.h>
 #include <wtf/TZoneMallocInlines.h>
 
@@ -113,8 +110,6 @@ GraphicsContextGLANGLE::~GraphicsContextGLANGLE() = default;
 
 bool GraphicsContextGLANGLE::makeContextCurrent()
 {
-    // A page that paints on a GPU also makes Skia's context current; WebKit's
-    // GLContext unmakes this one first (GLContext::makeContextCurrent).
     auto* context = static_cast<GraphicsContextGLSOS2*>(this);
     if (context->isCurrent())
         return true;
@@ -228,7 +223,6 @@ void GraphicsContextGLSOS2::prepareForDisplay()
         GL_BindFramebuffer(GL_READ_FRAMEBUFFER, m_state.boundReadFBO);
     } else
         GL_BindFramebuffer(GL_FRAMEBUFFER, m_state.boundDrawFBO);
-    PlatformDisplaySOS2::makeSkiaContextCurrent();
 }
 
 RefPtr<PixelBuffer> GraphicsContextGLSOS2::readCompositedResults()
@@ -237,24 +231,9 @@ RefPtr<PixelBuffer> GraphicsContextGLSOS2::readCompositedResults()
     // drawing buffer, which the next frame may already have cleared.
     if (!m_isCompositorTextureInitialized || !makeContextCurrent())
         return nullptr;
-    RefPtr<PixelBuffer> pixels;
-    {
-        ScopedRestoreReadFramebufferBinding binding(m_isForWebGL2, m_state.boundReadFBO, m_compositorFBO);
-        GL_FramebufferTexture2D(binding.framebufferTarget(), GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_compositorTexture, 0);
-        pixels = readPixelsForPaintResults();
-    }
-    // Skia uploads the canvas's pixels right after they are read.
-    PlatformDisplaySOS2::makeSkiaContextCurrent();
-    return pixels;
-}
-
-// The canvas as an image (drawImage, toDataURL, texImage2D), which Skia may
-// draw at once: whatever the read leaves current, Skia's context follows.
-RefPtr<NativeImage> GraphicsContextGLSOS2::copyNativeImageYFlipped(SurfaceBuffer source)
-{
-    RefPtr image = GraphicsContextGLANGLE::copyNativeImageYFlipped(source);
-    PlatformDisplaySOS2::makeSkiaContextCurrent();
-    return image;
+    ScopedRestoreReadFramebufferBinding binding(m_isForWebGL2, m_state.boundReadFBO, m_compositorFBO);
+    GL_FramebufferTexture2D(binding.framebufferTarget(), GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_compositorTexture, 0);
+    return readPixelsForPaintResults();
 }
 
 bool GraphicsContextGLSOS2::makeCurrentImpl()

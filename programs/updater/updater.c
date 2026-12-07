@@ -24,9 +24,9 @@
 #include <mbedtls/x509_crt.h>
 #include <psa/crypto.h>
 #include <psa/crypto_extra.h>
-#include <sos2/network.h>
-#include <sos2/services.h>
-#include "graphics.h"
+#include <sos2.h>
+#include <sos2/graphics.h>
+#include <sos2/system.h>
 
 /* tools/publish_pages.py checks that these are where it publishes: each
  * device's system, by the board its kernel names (USER_UPDATE_INFO), and the
@@ -61,7 +61,7 @@ static const struct device {
 #endif
 
 enum {
-    HEIGHT = WEB_HEIGHT,
+    HEIGHT = USER_SURFACE_HEIGHT,
     /* Two panes, as on the desktop's Wi-Fi screen (the top bar names the
      * app): on the left, two fifths of the width (measure), the system's
      * panel, its buttons one above another, the progress bar and the status
@@ -120,9 +120,9 @@ enum stage { CONNECT, HANDSHAKE, SEND, HEADERS, BODY };
 
 enum action { ACTION_NONE, ACTION_INSTALL, ACTION_UPDATE, ACTION_REMOVE };
 
-static uint32_t pixels[WEB_WIDTH_MAX * HEIGHT];
+static uint32_t pixels[USER_SURFACE_WIDTH_MAX * HEIGHT];
 static struct framebuffer screen;
-/* The surface's width (SYS_SURFACE_WIDTH), the system's pane's, and where
+/* The surface's width (sos2_surface_width), the system's pane's, and where
  * the apps' pane starts and how wide it is. */
 static int screen_width, column_width, apps_left, apps_width;
 
@@ -290,18 +290,16 @@ static bool tls_init(void) {
 }
 
 static int send_bytes(void *context, const unsigned char *data, size_t size) {
-    int result =
-        sos2_net_send(*(int *)context, data, size < USER_NET_IO_MAX ? size : USER_NET_IO_MAX);
+    int result = sos2_net_write(*(int *)context, data, size);
     if (result < 0)
-        return errno == EAGAIN ? MBEDTLS_ERR_SSL_WANT_WRITE : MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        return result == -EAGAIN ? MBEDTLS_ERR_SSL_WANT_WRITE : MBEDTLS_ERR_SSL_INTERNAL_ERROR;
     return result;
 }
 
 static int receive_bytes(void *context, unsigned char *data, size_t size) {
-    int result =
-        sos2_net_recv(*(int *)context, data, size < USER_NET_IO_MAX ? size : USER_NET_IO_MAX);
+    int result = sos2_net_read(*(int *)context, data, size);
     if (result < 0)
-        return errno == EAGAIN ? MBEDTLS_ERR_SSL_WANT_READ : MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        return result == -EAGAIN ? MBEDTLS_ERR_SSL_WANT_READ : MBEDTLS_ERR_SSL_INTERNAL_ERROR;
     return result;
 }
 
@@ -319,7 +317,7 @@ static const struct device *device(void) {
 static bool refresh_info(void) {
     bool changed = false;
     struct user_update_info next = {0};
-    if (sos2_update(USER_UPDATE_INFO, &next, sizeof(next)) == 0) {
+    if (sos2_update(USER_UPDATE_INFO, &next, 0) == 0) {
         changed = memcmp(&info, &next, sizeof(info)) != 0;
         info = next;
     }
@@ -405,7 +403,8 @@ static void build_rows(void) {
         const struct user_update_app *a = r->app;
         /* fits: the published copy is for this system; an installed app
          * stays removable whatever its published copy is for. */
-        bool stored = a && (a->flags & USER_APP_STORED), fits = l && l->abi == USER_ABI_VERSION,
+        bool stored = a && (a->flags & USER_UPDATE_APP_STORED),
+             fits = l && l->abi == USER_ABI_VERSION,
              current = stored && fits && !memcmp(a->sha256, l->sha256, 32);
         char size[16] = "";
         if (l) megabytes(size, sizeof(size), l->size);
@@ -417,20 +416,21 @@ static void build_rows(void) {
                                                : "Built for an older system");
         else if (!installs())
             snprintf(r->detail, sizeof(r->detail), "%s; this SOS2 installs no apps", size);
-        else if (stored && (a->flags & USER_APP_RUNNING))
+        else if (stored && (a->flags & USER_UPDATE_APP_RUNNING))
             snprintf(r->detail, sizeof(r->detail), "Running; close it to change it");
         else if (current) {
             snprintf(r->detail, sizeof(r->detail), "Installed, the published one");
             r->action = ACTION_REMOVE;
         } else if (stored && fits) {
             snprintf(r->detail, sizeof(r->detail), "%s, %s", size,
-                     (a->flags & USER_APP_STALE) ? "the installed one needs it" : "an update");
+                     (a->flags & USER_UPDATE_APP_STALE) ? "the installed one needs it"
+                                                        : "an update");
             r->action = ACTION_UPDATE;
         } else if (stored) {
             snprintf(r->detail, sizeof(r->detail), "Installed; %s",
-                     (a->flags & USER_APP_STALE) ? "built for another system"
-                     : l                         ? "its update needs another system"
-                                                 : "no longer published");
+                     (a->flags & USER_UPDATE_APP_STALE) ? "built for another system"
+                     : l                                ? "its update needs another system"
+                                                        : "no longer published");
             r->action = ACTION_REMOVE;
         } else {
             snprintf(r->detail, sizeof(r->detail), "%s, not installed", size);
@@ -444,7 +444,9 @@ static void build_rows(void) {
 /* --- Drawing. */
 
 static void present(int x, int y, int width, int height) {
-    (void)sos2_present_damage(pixels, (unsigned)x, (unsigned)y, (unsigned)width, (unsigned)height);
+    struct user_surface_rect changed = {(uint32_t)x, (uint32_t)y, (uint32_t)width,
+                                        (uint32_t)height};
+    (void)sos2_surface_present(pixels, 0, &changed, 1);
 }
 
 /* Text cut to what fits in room pixels. */
@@ -632,7 +634,7 @@ static void render(void) {
     render_status();
     render_bar();
     render_rows();
-    sos2_present(pixels, (uint32_t)screen_width * HEIGHT * 4);
+    (void)sos2_surface_present(pixels, 0, 0, 0);
     drawn_at = milliseconds();
 }
 
@@ -641,10 +643,10 @@ static void render_progress(bool force) {
     if (!force && milliseconds() - drawn_at < 200) return;
     render_status();
     render_bar();
-    const struct user_pixel_rect damage[2] = {
+    const struct user_surface_rect changed[2] = {
         {MARGIN, STATUS_Y, (uint32_t)column_width, STATUS_H},
         {MARGIN, BAR_Y, (uint32_t)column_width, 10}};
-    (void)sos2_present_frame(pixels, 0, damage, 2);
+    (void)sos2_surface_present(pixels, 0, changed, 2);
     drawn_at = milliseconds();
 }
 
@@ -731,7 +733,7 @@ static bool open_request(void) {
     net.trailers = false;
     net.trailer_size = 0;
     net.activity = milliseconds();
-    net.handle = sos2_net_connect(net.host, net.port);
+    net.handle = sos2_net_open(net.host, net.port);
     if (net.handle < 0) return false;
     mbedtls_ssl_init(&net.ssl);
     net.tls = true;
@@ -757,7 +759,7 @@ static bool request(const char *url, enum sink sink) {
 
 static bool network_ready(void) {
     struct user_net_info network;
-    if (sos2_net_info(&network) || !(network.flags & NET_ADDRESS)) {
+    if (sos2_net_info(&network) || !(network.flags & USER_NET_ADDRESS)) {
 #if defined(__x86_64__) || defined(__i386__)
         say(true, "Connect to a network first");
 #else
@@ -1132,11 +1134,11 @@ static bool step_request(void) {
     }
     if (net.stage == CONNECT) {
         struct user_net_status state;
-        if (sos2_net_status(net.handle, &state) || state.state == NET_FAILED) {
+        if (sos2_net_status(net.handle, &state) || state.state == USER_NET_FAILED) {
             stop(true, "Cannot reach the server");
             return false;
         }
-        if (state.state != NET_CONNECTED) return false;
+        if (state.state != USER_NET_CONNECTED) return false;
         net.stage = HANDSHAKE;
         net.activity = milliseconds();
     }
@@ -1204,7 +1206,7 @@ static bool step_request(void) {
 static bool step_finish(void) {
     int result = sos2_update(USER_UPDATE_FINISH, 0, 0);
     refresh_info();
-    if (result == USER_EAGAIN) {
+    if (result == -EAGAIN) {
         if (info.state == USER_UPDATE_WRITING || info.state == USER_UPDATE_CHECKING) {
             char done[16], all[16];
             megabytes(done, sizeof(done), info.done);
@@ -1316,13 +1318,13 @@ static void act(int target) {
 
 static int armed = -1;
 
-static void handle(const struct user_input_event *event) {
-    if (event->type == INPUT_RESET || event->type == INPUT_FOCUS ||
-        (event->type == INPUT_POINTER && (event->flags & INPUT_CANCEL))) {
+static void handle(const struct user_event *event) {
+    if (event->type == USER_EVENT_RESET || event->type == USER_EVENT_FOCUS ||
+        (event->type == USER_EVENT_POINTER && (event->flags & USER_EVENT_CANCEL))) {
         armed = -1;
         show_pressed(-1);
-        if (event->type == INPUT_RESET || event->type == INPUT_FOCUS) {
-            focused = (event->flags & INPUT_FOCUSED) != 0;
+        if (event->type == USER_EVENT_RESET || event->type == USER_EVENT_FOCUS) {
+            focused = (event->flags & USER_EVENT_FOCUSED) != 0;
             if (focused) {
                 refresh_info();
                 render();
@@ -1330,7 +1332,7 @@ static void handle(const struct user_input_event *event) {
         }
         return;
     }
-    if (event->type != INPUT_POINTER) return;
+    if (event->type != USER_EVENT_POINTER) return;
     int hit = target_at(event->x, event->y);
     if (hit >= 0 && !enabled(hit)) hit = -1;
     if (event->code == 1) {
@@ -1342,7 +1344,7 @@ static void handle(const struct user_input_event *event) {
         armed = -1;
         show_pressed(-1);
         if (target >= 0 && target == hit) act(target);
-    } else if (event->flags & INPUT_DOWN) show_pressed(hit == armed ? armed : -1);
+    } else if (event->flags & USER_EVENT_DOWN) show_pressed(hit == armed ? armed : -1);
 }
 
 int main(void) {
@@ -1355,9 +1357,14 @@ int main(void) {
     else if (!installs()) say(false, "Running from RAM: updates cannot install");
     else say(false, "Ready");
     render();
+    /* The wait for events is the loop's sleep: short while a transfer has
+     * work, half a second between looks at what is installed, and until
+     * something happens while another program is in front. */
+    uint32_t wait = 0;
     for (;;) {
-        struct user_input_event event;
-        while (sos2_next_event(&event) == 1) handle(&event);
+        struct user_event events[16];
+        int count = sos2_event_read(events, 16, wait);
+        for (int i = 0; i < count; ++i) handle(&events[i]);
         /* Closing an app can still be releasing its resources when focus
          * returns. Keep its actions current without another network check. */
         if (focused && !busy() && milliseconds() - info_checked_at >= 500 && refresh_info()) {
@@ -1367,7 +1374,6 @@ int main(void) {
         }
         bool more = false;
         for (unsigned budget = 0; budget < 8 && step(); ++budget) more = true;
-        struct timespec pause = {0, (more ? 1 : busy() ? 4 : 16) * 1000 * 1000};
-        nanosleep(&pause, 0);
+        wait = more ? 1000 : busy() ? 4000 : focused ? 500000 : USER_THREAD_WAIT_FOREVER;
     }
 }

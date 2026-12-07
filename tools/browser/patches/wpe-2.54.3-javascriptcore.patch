@@ -1,8 +1,8 @@
 JavaScriptCore's memory on SOS2, which commits every mapping.
 
-- MarkedBlocks come from 1 MiB chunks, each one aligned mapping (one ARM32
-  section), instead of mimalloc's padded aligned allocations; a block is
-  mapped alone when no chunk fits.
+- MarkedBlocks come from 1 MiB chunks, each one aligned mapping, instead of
+  mimalloc's padded aligned allocations; a block is mapped alone when no
+  chunk fits.
 - With blocks mapped exactly, a butterfly without an indexing header must
   never have its header read: GCC hoists the load above the indexing-type
   check, past the end of a block that ends the mapping.
@@ -38,9 +38,9 @@ JavaScriptCore's memory on SOS2, which commits every mapping.
  
 +#if OS(SOS2)
 +
-+// Blocks are cut from 1 MiB chunks, each an aligned mapping of its own, which
-+// the ARM32 kernel maps as one section. Mapped a block at a time, the heap
-+// took a TLB entry a page and a system call a block: 5,600 as YouTube opened.
++// Blocks are cut from 1 MiB chunks, each an aligned mapping of its own.
++// Mapped a block at a time, the heap took a system call a block: 5,600 as
++// YouTube opened.
 +// A chunk whose blocks are all free is unmapped if another such is at hand:
 +// SOS2 frees memory only when it is unmapped, and unmapping pauses the
 +// process's other threads. Without room for a chunk, a block is mapped alone.

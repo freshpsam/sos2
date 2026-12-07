@@ -2,13 +2,13 @@
 #include "ResourceRequest.h"
 #include "FormData.h"
 #include "NetworkStateNotifier.h"
-#include <sos2/network.h>
+#include <sos2.h>
 #include <wtf/RunLoop.h>
 
 namespace WebCore {
 void NetworkStateNotifier::updateStateWithoutNotifying() {
     user_net_info info{};
-    m_isOnLine = !sos2_net_info(&info) && (info.flags & NET_ADDRESS);
+    m_isOnLine = !sos2_net_info(&info) && (info.flags & USER_NET_ADDRESS);
 }
 
 void NetworkStateNotifier::startObserving() {

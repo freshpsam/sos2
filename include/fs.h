@@ -11,9 +11,10 @@
  * profile, and they also see the boot files that are the kernel's alone,
  * /system and /firmware. Handles remain bounded per process. */
 struct fs_handle {
-    uint32_t kind, flags, offset;
+    uint32_t kind, flags;
+    uint32_t position; /* a directory of boot files: its next entry */
     void *object;
-    char path[128];
+    char path[USER_PATH_MAX + 1];
 };
 struct fs_pool; /* Per-process open-file tables, allocated by fs_space_init. */
 #define FS_PROFILE_MAX 32u
@@ -22,7 +23,7 @@ struct fs_space {
     char profile[FS_PROFILE_MAX];
     bool whole; /* Filer's and the file server's: no profile, everything */
     struct fs_pool *pool;
-    struct fs_handle handles[USER_FILE_HANDLES];
+    struct fs_handle handles[USER_FILE_HANDLE_MAX];
 };
 
 void fs_init(const struct platform_devices *devices);
@@ -46,15 +47,13 @@ int32_t fs_settings_write(enum fs_setting, const void *, unsigned size);
 /* profile: "browser", "updater" or "apps/<id>", below /profiles; created as
  * needed. NULL: the whole file system. */
 bool fs_space_init(struct fs_space *space, const char *profile);
-/* Also releases the process's SYS_FILE_LOCK locks. */
+/* Also releases the process's SYS_PATH_LOCK locks. */
 void fs_space_close(struct fs_space *space);
 /* Delete a profile's /data and /tmp, as when its app is removed; on the
  * serialized service worker, with none of the profile's processes running. */
 bool fs_profile_remove(const char *profile);
-/* Answered directly on the syscall path; no littlefs access. */
-int32_t fs_seek(struct fs_space *files, uint32_t handle, uint32_t offset);
-/* A file system call. vm: the process's memory; NULL for the kernel's own
- * calls (the file server, include/file_server.h), whose pointers are kernel
+/* A file system call (SYS_FILE_*, SYS_PATH_* or SYS_VOLUME_INFO). vm: the process's memory; NULL
+ * for the kernel's own calls (the file server, include/file_server.h), whose pointers are kernel
  * addresses. */
 int32_t fs_call(struct fs_space *files, struct vm_space *vm, uint32_t number, user_ptr a,
                 user_ptr b, user_ptr c, user_ptr d);

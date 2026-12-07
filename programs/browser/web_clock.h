@@ -3,8 +3,8 @@
 #include <time.h>
 
 namespace SOS2 {
-// Microseconds on the monotonic clock. Frame, refinement and GPU probe times
-// all use it, so their values compare across files.
+// Microseconds on the monotonic clock. Frame and refinement times all use
+// it, so their values compare across files.
 inline uint64_t microseconds() {
     timespec value{};
     clock_gettime(CLOCK_MONOTONIC, &value);

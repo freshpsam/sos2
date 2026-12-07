@@ -588,7 +588,7 @@ static void *private_page(void) {
 
 bool vm_map(struct vm_space *s, user_ptr address, unsigned permissions) {
     if (!s->root || (address & (PAGE_SIZE - 1)) || address < USER_BASE || address >= USER_END ||
-        s->mapped_pages >= USER_PAGE_QUOTA ||
+        s->mapped_pages >= USER_MEMORY_QUOTA ||
         (permissions && !user_permissions(address, permissions)))
         return false;
     pte_t *table = new_user_table(s, address);
@@ -658,7 +658,7 @@ bool vm_fault(struct vm_space *s, user_ptr address) {
     if (!page) return false;
     spin_lock(&s->lock);
     pte_t entry = *pte;
-    bool commit = lazy(entry) && s->mapped_pages < USER_PAGE_QUOTA;
+    bool commit = lazy(entry) && s->mapped_pages < USER_MEMORY_QUOTA;
     if (commit) {
         *pte = user_entry((uintptr_t)page, lazy_permissions(entry));
         __asm__ volatile("dsb ishst" ::: "memory");
@@ -791,7 +791,7 @@ static bool allocation_range(user_ptr lower, user_ptr upper) {
 }
 
 bool vm_release(struct vm_space *s, user_ptr address, unsigned count) {
-    if (!count || (address & (PAGE_SIZE - 1)) || count > USER_PAGE_QUOTA ||
+    if (!count || (address & (PAGE_SIZE - 1)) || count > USER_MEMORY_QUOTA ||
         !allocation_range(address, address + (user_ptr)count * PAGE_SIZE))
         return false;
     for (unsigned i = 0; i < count; ++i) {
@@ -866,11 +866,6 @@ static user_ptr find_range(const struct vm_space *s, unsigned count, unsigned al
     return 0;
 }
 
-bool vm_occupied(const struct vm_space *s, user_ptr address) {
-    pte_t *table = user_table(s, address);
-    return table ? table[index_at(address, 3)] != 0 : user_block(s, address) != 0;
-}
-
 bool vm_reserve(struct vm_space *s, user_ptr address, unsigned count, unsigned permissions) {
     if (!s->root || !count || (address & (PAGE_SIZE - 1)) || address < USER_BASE ||
         address >= USER_END || count > (USER_END - address) / PAGE_SIZE ||
@@ -906,7 +901,7 @@ user_ptr vm_reserve_range(struct vm_space *s, unsigned count, unsigned alignment
 }
 
 bool vm_unmap_begin(struct vm_space *s, user_ptr address, unsigned count) {
-    if (!count || (address & (PAGE_SIZE - 1)) || count > USER_PAGE_QUOTA ||
+    if (!count || (address & (PAGE_SIZE - 1)) || count > USER_MEMORY_QUOTA ||
         !allocation_range(address, address + (user_ptr)count * PAGE_SIZE))
         return false;
     user_ptr end = address + (user_ptr)count * PAGE_SIZE;

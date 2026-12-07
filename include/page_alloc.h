@@ -29,12 +29,6 @@ void *pages_reserve(unsigned count, unsigned alignment_pages);
 bool pages_free(void *start, unsigned count);
 unsigned pages_available(void);
 /* Free memory is short below this, 64 MiB: the page host parks a web page
- * (page_host.c), ARM32 commits first touches a page at a time instead of a
- * megabyte (arch/arm32/mmu.c), and WebKit drops its caches. */
+ * (page_host.c) and WebKit drops its caches. */
 #define PAGES_SHORT (64u * 1024 * 1024 / PAGE_SIZE)
-/* count single pages that lie in one run aligned to count, a power of two,
- * from the pool's top, away from where single pages are taken; not zeroed,
- * each freed alone. pages_zero zeroes one through its uncached alias. */
-void *pages_reserve_run(unsigned count);
-void pages_zero(void *page);
 #endif

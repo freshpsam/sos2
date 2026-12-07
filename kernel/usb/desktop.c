@@ -38,7 +38,7 @@ void usb_desktop_poll(void) {
         page_host_input(&event);
         if (p.wheel) page_host_wheel(&event, 0, p.wheel);
     }
-    struct user_input_event key;
+    struct user_event key;
     for (unsigned budget = 0; budget < 32 && usb_keyboard_poll(&key); ++budget)
         if (!standby) page_host_keyboard(&key);
     /* The arrow goes with the last pointer. */

@@ -8,7 +8,7 @@
 #include <mbedtls/platform_util.h>
 #include <psa/crypto.h>
 #include <psa/crypto_extra.h>
-#include <sos2/network.h>
+#include <sos2.h>
 #include <zlib.h>
 #include <algorithm>
 #include <array>
@@ -88,18 +88,16 @@ TLS &tls() {
 }
 
 int sendBytes(void *context, const unsigned char *data, size_t size) {
-    int result =
-        sos2_net_send(*static_cast<int *>(context), data, std::min<size_t>(size, USER_NET_IO_MAX));
+    int result = sos2_net_write(*static_cast<int *>(context), data, size);
     if (result < 0)
-        return errno == EAGAIN ? MBEDTLS_ERR_SSL_WANT_WRITE : MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        return result == -EAGAIN ? MBEDTLS_ERR_SSL_WANT_WRITE : MBEDTLS_ERR_SSL_INTERNAL_ERROR;
     return result;
 }
 
 int receiveBytes(void *context, unsigned char *data, size_t size) {
-    int result =
-        sos2_net_recv(*static_cast<int *>(context), data, std::min<size_t>(size, USER_NET_IO_MAX));
+    int result = sos2_net_read(*static_cast<int *>(context), data, size);
     if (result < 0)
-        return errno == EAGAIN ? MBEDTLS_ERR_SSL_WANT_READ : MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        return result == -EAGAIN ? MBEDTLS_ERR_SSL_WANT_READ : MBEDTLS_ERR_SSL_INTERNAL_ERROR;
     return result;
 }
 
@@ -174,8 +172,8 @@ struct Connection {
 
     bool reusable() const {
         user_net_status status{};
-        if (handle < 0 || sos2_net_status(handle, &status) || status.state != NET_CONNECTED ||
-            (status.flags & NET_READ_EOF))
+        if (handle < 0 || sos2_net_status(handle, &status) || status.state != USER_NET_CONNECTED ||
+            (status.flags & USER_NET_READ_EOF))
             return false;
         if (tls &&
             (certificates.empty() || !std::all_of(certificates.begin(), certificates.end(),
@@ -448,9 +446,10 @@ struct Client::Impl {
     // is full, release our idle keep-alive sockets and retry from poll(),
     // within the request's progress timeout, instead of failing the load.
     bool openSocket() {
-        connection->handle = sos2_net_connect(request.host.c_str(), request.port);
+        connection->handle = sos2_net_open(request.host.c_str(), request.port);
         if (connection->handle >= 0) return true;
-        if (errno == EAGAIN || errno == ENOMEM || errno == EMFILE) {
+        int error = connection->handle;
+        if (error == -EAGAIN || error == -ENOMEM || error == -EMFILE) {
             idleConnections.clear();
             return true;
         }
@@ -651,11 +650,11 @@ struct Client::Impl {
         if (state == Connecting) {
             if (connection->handle < 0 && (!openSocket() || connection->handle < 0)) return;
             user_net_status status{};
-            if (sos2_net_status(connection->handle, &status) || status.state == NET_FAILED) {
+            if (sos2_net_status(connection->handle, &status) || status.state == USER_NET_FAILED) {
                 fail("Connection or DNS lookup failed", -1);
                 return;
             }
-            if (status.state != NET_CONNECTED) return;
+            if (status.state != USER_NET_CONNECTED) return;
             progress = now;
             state = request.tls ? Handshake : Sending;
         }

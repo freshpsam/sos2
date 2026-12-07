@@ -4,7 +4,7 @@
 #include "user_abi.h"
 
 /* Syscall arguments and results are register-wide: a result is a value, an
- * address or a negative USER_E* error (include/user_abi.h), from -4095 to -1:
+ * address or a negative errno value (include/user_abi.h), from -4095 to -1:
  * an address may read as negative (x86's are all above INT32_MAX), so a
  * result that may be one is tested with sos2_failed. */
 #ifdef __aarch64__
@@ -87,8 +87,8 @@ static inline sos2_status call(unsigned number, sos2_word a, sos2_word b) {
     return call3(number, a, b, 0);
 }
 
-static _Noreturn inline void finish(unsigned status) {
-    call(SYS_EXIT, status, 0);
+static _Noreturn inline void finish(void) {
+    call(SYS_PROCESS_EXIT, 0, 0);
     for (;;) { }
 }
 #endif

@@ -2,10 +2,9 @@
  * Copyright (C) 2013 Red Hat; Rob Clark
  * Copyright (c) 2014 The Linux Foundation. All rights reserved.
  * MSM8916 / Adreno 306: power, clocks, SMMU context banks and command
- * processor for the GPU service's jobs (gpu.c), and the boot's self test of
- * its tile memory.
+ * processor for the GPU service's jobs (gpu.c).
  * Hardware sequences: Linux v6.12 a3xx_gpu.c, gcc-msm8916.c, qcom_iommu.c;
- * register protection, ME_INIT and GMEM save and restore: KGSL's
+ * register protection, ME_INIT and the GMEM restore: KGSL's
  * adreno_a3xx.c. See adreno-notices.txt and docs/gpu.md for provenance and
  * limits. */
 #include "a306.h"
@@ -93,7 +92,6 @@ static void halt(struct adreno_device *g) {
 static bool collapse(struct adreno_device *g) {
     g->clocked = false;
     g->running = false;
-    g->pending = false;
     for (unsigned i = 0; i < 5; ++i) {
         bits(g, GCC + branches[i], 1, 0);
         (void)wait_bits(g, GCC + branches[i], 1u << 31, 1u << 31);
@@ -114,7 +112,7 @@ void adreno_disable(struct adreno_device *g) {
         g->quarantined = true;
         (void)collapse(g);
     }
-    g->clocked = g->running = g->pending = false;
+    g->clocked = g->running = false;
 }
 
 static bool fail(struct adreno_device *g) {
@@ -156,46 +154,21 @@ static bool clocks(struct adreno_device *g) {
     return true;
 }
 
-static bool map(struct adreno_device *g, unsigned offset, unsigned size, bool writable) {
-    if ((offset & 4095) || (size & 4095) || !size || offset > ADRENO_ARENA_SIZE - size)
-        return false;
-    uint64_t *leaves = (uint64_t *)(g->memory + ADRENO_ARENA_TABLE);
-    for (unsigned i = offset / 4096; i < (offset + size) / 4096; ++i) {
-        if (leaves[i]) return false;
-        /* GPU user and privileged context banks share only this allowlist. */
-        leaves[i] =
-            ((uintptr_t)g->memory + i * 4096u) | (writable ? ADRENO_LPAE_RW : ADRENO_LPAE_RO);
-    }
-    return true;
-}
-
 static bool banks(struct adreno_device *g, uint32_t ttbr0);
 
-/* The arena's table: its fence and buffers at ADRENO_IOVA plus their
- * offsets, and its ring at ADRENO_RING_IOVA, as in the GPU service's tables
- * (include/adreno.h). The GPU reads ahead past the last word a job uses,
- * into the next page: on the Redmi 2, SMMU translation faults exactly one
- * page past a buffer read to its end (2026-11-28). So every buffer has a
- * read-only page after it: the ring the spare page of zeros, the fence too,
- * the pattern a page of its own, the save its own. */
+/* The arena's table: its ring at ADRENO_RING_IOVA, as in the GPU service's
+ * tables (include/adreno.h). The GPU reads ahead past the last word a job
+ * uses, into the next page: on the Redmi 2, SMMU translation faults exactly
+ * one page past a buffer read to its end (2026-11-28). So the ring has a
+ * read-only page of zeros after it. */
 static bool iommu(struct adreno_device *g) {
     uint64_t *root = (uint64_t *)g->memory, *middle = (uint64_t *)(g->memory + 0x1000);
     root[0] = (uintptr_t)middle | 3;
-    _Static_assert(
-        ADRENO_ARENA_SIZE <= 0x200000 && !(ADRENO_IOVA & 0x1fffff) &&
-            ADRENO_RING_IOVA % 0x200000 == 0 && ADRENO_RING_IOVA + 0x200000 <= ADRENO_IOVA &&
-            ADRENO_RING_BYTES == ADRENO_RING_WORDS * 4 &&
-            ADRENO_RING + ADRENO_RING_BYTES == ADRENO_FENCE &&
-            ADRENO_FENCE + 4096 == ADRENO_SPARE && ADRENO_SPARE + 4096 == ADRENO_PATTERN &&
-            ADRENO_PATTERN + ADRENO_GMEM_BYTES + 4096 == ADRENO_SAVE &&
-            ADRENO_SAVE + ADRENO_GMEM_BYTES + 4096 == ADRENO_ARENA_SIZE,
-        "the arena's layout");
-    middle[ADRENO_IOVA >> 21] = (uintptr_t)(g->memory + ADRENO_ARENA_TABLE) | 3;
-    if (!map(g, ADRENO_FENCE, 4096, true) || !map(g, ADRENO_SPARE, 4096, false) ||
-        !map(g, ADRENO_PATTERN, ADRENO_GMEM_BYTES + 4096, false) ||
-        !map(g, ADRENO_SAVE, ADRENO_GMEM_BYTES, true) ||
-        !map(g, ADRENO_SAVE + ADRENO_GMEM_BYTES, 4096, false))
-        return fail(g);
+    _Static_assert(ADRENO_RING_IOVA % 0x200000 == 0 && ADRENO_RING_BYTES == ADRENO_RING_WORDS * 4 &&
+                       ADRENO_RING_TABLE + 4096 == ADRENO_RING &&
+                       ADRENO_RING + ADRENO_RING_BYTES == ADRENO_SPARE &&
+                       ADRENO_SPARE + 4096 == ADRENO_ARENA_SIZE,
+                   "the arena's layout");
     uint64_t *ring = (uint64_t *)(g->memory + ADRENO_RING_TABLE);
     middle[ADRENO_RING_IOVA >> 21] = (uintptr_t)ring | 3;
     for (unsigned i = 0; i < ADRENO_RING_BYTES / 4096; ++i)
@@ -271,55 +244,6 @@ static void reserve(struct adreno_device *g, unsigned words) {
         while (g->ring_write) word(g, 0x80000000);
 }
 
-/* The boot's tests: the packets since the last fence, then the GPU idle and
- * its caches flushed, then a timestamp in the arena (CACHE_FLUSH_TS). KGSL
- * ends every A3xx submission with a dummy CP_SET_CONSTANT "to trigger
- * context rollover" (adreno_ringbuffer_addcmds), so one follows. */
-static void fence(struct adreno_device *g) {
-    packet(g, CP_EVENT_WRITE, 1);
-    word(g, HLSQ_FLUSH);
-    packet(g, CP_WAIT_FOR_IDLE, 1);
-    word(g, 0);
-    packet(g, CP_EVENT_WRITE, 3);
-    word(g, CACHE_FLUSH_TS);
-    word(g, ADRENO_IOVA + ADRENO_FENCE);
-    word(g, ++g->sequence);
-    packet(g, CP_SET_CONSTANT, 2);
-    word(g, (4u << 16) | (0x2215 - 0x2000)); /* HLSQ_CL_KERNEL_GROUP_X */
-    word(g, 0);
-    sync(g);
-    g->pending = true;
-    g->polls = 0;
-    g->deadline = now(g) + TIMEOUT_US;
-    reg(g, 0x01c5, g->ring_write);
-}
-
-/* 1: the fenced packets ran; 0: still running; -1: a fault, a CP error or
- * the timeout, the engine left as it stopped. */
-static int job_status(struct adreno_device *g) {
-    if (!g->pending) return 1;
-    if ((read32(g, GPU + 4 * 0x0064) & SERVICE_ERRORS) ||
-        (read32(g, SMMU + 0x1058) & A3XX_SMMU_FAULTS) ||
-        (read32(g, SMMU + 0x2058) & A3XX_SMMU_FAULTS))
-        return -1;
-    sync(g);
-    volatile uint32_t *done = (volatile uint32_t *)(g->memory + ADRENO_FENCE);
-    if (*done == g->sequence && read32(g, GPU + 4 * 0x01c4) == g->ring_write &&
-        !(read32(g, GPU + 4 * 0x0030) & (1u << 31))) {
-        sync(g);
-        g->pending = false;
-        return 1;
-    }
-    return now(g) >= g->deadline || ++g->polls >= 1000000 ? -1 : 0;
-}
-
-static bool run(struct adreno_device *g) {
-    fence(g);
-    int status;
-    while (!(status = job_status(g))) { }
-    return status > 0;
-}
-
 /* The engine out of reset on the ring at ADRENO_RING_IOVA, which the table
  * the banks are on maps: A306 settings, register protection, the ring from
  * its start, both microcode images and ME_INIT, then, run before anything
@@ -350,7 +274,6 @@ static bool engine(struct adreno_device *g) {
     for (unsigned i = 0; i < sizeof(setup) / sizeof(*setup); ++i) reg(g, setup[i][0], setup[i][1]);
     for (unsigned i = 0; i < 16; ++i) reg(g, 0x0460 + i, a3xx_protect[i]);
     g->ring_write = 0;
-    g->pending = false;
     reg(g, ADRENO_MARK_REGISTER, 0);
     reg(g, 0x01c0, ADRENO_RING_IOVA);
     reg(g, 0x01fc, 0x0a000000);
@@ -414,7 +337,7 @@ bool adreno_init(struct adreno_device *g, const struct adreno_io *io, void *aren
  * banks, outside the domain, stay. A domain that does not report off gets
  * its power and clocks back and the GPU runs on. */
 bool adreno_slumber(struct adreno_device *g) {
-    if (!g || !g->powered || !g->running || g->pending || g->quarantined) return false;
+    if (!g || !g->powered || !g->running || g->quarantined) return false;
     /* Idle as adreno_hw_isidle has it for A3xx: the ring drained,
      * RBBM_STATUS's busy bit clear, no error pending. */
     if (read32(g, GPU + 4 * 0x01c4) != g->ring_write ||
@@ -528,12 +451,9 @@ void adreno_ring_kick(struct adreno_device *g, uint32_t wptr) {
 /* ---- GMEM ----
  * The A306's 128 KiB of tile memory, which pages draw through and another
  * page's jobs must find zeroed. KGSL's restore (a306_gmem.h) fills it from a
- * texture, its save copies it out. Their vertices go on the ring first, as a
- * NOP's payload the GPU reads at the ring's address. */
-enum {
-    GMEM_WORDS = A306_GMEM_WIDTH * A306_GMEM_HEIGHT,
-    GMEM_RING_WORDS = 320, /* the most either takes, its payload included */
-};
+ * texture. Its vertices go on the ring first, as a NOP's payload the GPU
+ * reads at the ring's address. */
+enum { GMEM_RING_WORDS = 320 }; /* the most it takes, its payload included */
 
 _Static_assert(A306_GMEM_WIDTH * A306_GMEM_HEIGHT * 4 == ADRENO_GMEM_BYTES &&
                    ADRENO_GMEM_BYTES + 4096 <= ADRENO_ZERO_BYTES,
@@ -562,45 +482,6 @@ static void gmem_restore(struct adreno_device *g, uint32_t texture) {
                                               : gmem_restore_words[i]);
     packet(g, CP_WAIT_FOR_IDLE, 1);
     word(g, 0);
-}
-
-static void gmem_save(struct adreno_device *g, uint32_t destination) {
-    reserve(g, GMEM_RING_WORDS);
-    uint32_t vertices = ring_payload(g, gmem_save_vertices, 12);
-    for (unsigned i = 0; i < sizeof(gmem_save_words) / 4; ++i)
-        word(g, i == GMEM_SAVE_DESTINATION ? (destination >> 5) << 4
-                : i == GMEM_SAVE_VERTICES  ? vertices
-                                           : gmem_save_words[i]);
-}
-
-/* Each word's four bytes vary with its place. */
-static uint32_t gmem_pattern(unsigned i) {
-    unsigned x = i % A306_GMEM_WIDTH, y = i / A306_GMEM_WIDTH;
-    return ((x * 47 + y * 19) & 255) | (((x * 17 + y * 31) & 255) << 8) |
-           (((x * 13 + y * 7) & 255) << 16) | ((i * 37 + (i >> 7)) & 255) << 24;
-}
-
-/* GMEM took a pattern, then zeros, and the save gave both back: no job
- * faulted, erred or hung, and no other words came back. */
-bool adreno_gmem_selftest(struct adreno_device *g) {
-    if (!g->running || g->pending) return false;
-    /* The engine starts with every error masked: the test's jobs report
-     * the errors the service's do. */
-    reg(g, 0x0061, UINT32_MAX);
-    reg(g, 0x0063, SERVICE_ERRORS);
-    uint32_t *texture = (uint32_t *)(g->memory + ADRENO_PATTERN),
-             *out = (uint32_t *)(g->memory + ADRENO_SAVE);
-    for (unsigned pass = 0; pass < 2; ++pass) {
-        for (unsigned i = 0; i < GMEM_WORDS; ++i) texture[i] = pass ? 0 : gmem_pattern(i);
-        memset(out, 0xa5, GMEM_WORDS * 4);
-        gmem_restore(g, ADRENO_IOVA + ADRENO_PATTERN);
-        if (!run(g)) return false;
-        gmem_save(g, ADRENO_IOVA + ADRENO_SAVE);
-        if (!run(g)) return false;
-        for (unsigned i = 0; i < GMEM_WORDS; ++i)
-            if (out[i] != (pass ? 0 : gmem_pattern(i))) return false;
-    }
-    return true;
 }
 
 void adreno_gmem_wipe_ring(struct adreno_device *g, uint32_t *wptr) {

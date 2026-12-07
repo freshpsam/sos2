@@ -14,7 +14,7 @@
 void system_update_init(const struct platform_devices *);
 /* USER_UPDATE_INFO and USER_UPDATE_APPS, answered on the syscall path without
  * I/O. */
-int32_t system_update_info(struct vm_space *, user_ptr address, uint32_t size);
+int32_t system_update_info(struct vm_space *, user_ptr address);
 int32_t system_update_apps(struct vm_space *, user_ptr address, uint32_t size);
 /* The other operations, on the service worker while the calling thread waits. */
 int32_t system_update_call(uint32_t pid, struct vm_space *, uint32_t op, user_ptr address,

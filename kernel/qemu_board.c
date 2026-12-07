@@ -57,7 +57,7 @@ void board_input(struct pointer_event *event) {
         if (event->cancelled) break;
     }
     /* Dispatch pointer releases before keyboard events in the same poll. */
-    struct user_input_event key;
+    struct user_event key;
     for (unsigned budget = 0; budget < 32 && keyboard_poll(&key); ++budget)
         page_host_keyboard(&key);
 }
@@ -75,7 +75,7 @@ void board_system_standby(bool on) { (void)on; }
 void board_standby_step(struct pointer_event *scratch) {
     /* Drop input queued while the screen is off; nothing acts on it. */
     int32_t wheel_x, wheel_y;
-    struct user_input_event key;
+    struct user_event key;
     for (unsigned budget = 0; budget < 16 && input_poll_extended(scratch, &wheel_x, &wheel_y);
          ++budget) { }
     for (unsigned budget = 0; budget < 32 && keyboard_poll(&key); ++budget) { }

@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include "fdt.h"
 #include "graphics.h"
-#include "user_input.h"
+#include "user_abi.h"
 #include "usb_host.h"
 
 /* A PC's drivers (boards/pc): PCI, and the devices beside it, which differ

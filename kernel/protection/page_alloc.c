@@ -146,22 +146,3 @@ bool pages_free(void *start, unsigned count) {
 
 unsigned pages_available(void) { return available; }
 
-void pages_zero(void *page) { zero_pages(page, PAGE_SIZE); }
-
-void *pages_reserve_run(unsigned count) {
-    if (!count || (count & (count - 1))) return 0;
-    void *run = 0;
-    spin_lock(&lock);
-    uintptr_t base = pool / PAGE_SIZE, top = (base + capacity) & ~(uintptr_t)(count - 1);
-    for (; count <= available && top >= base + count; top -= count) {
-        unsigned index = (unsigned)(top - count - base), n = count;
-        while (n && !allocations[index + n - 1]) --n;
-        if (n) continue;
-        for (; n < count; ++n) mark(index + n, 1, 1);
-        advance_first_free();
-        run = (void *)(pool + (uintptr_t)index * PAGE_SIZE);
-        break;
-    }
-    spin_unlock(&lock);
-    return run;
-}

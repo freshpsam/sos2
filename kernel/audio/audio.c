@@ -6,7 +6,8 @@
 #endif
 
 /* A fixed table of streams, each with its queue in cached kernel pages from
- * the pool, taken at OPEN and returned at CLOSE or when the process stops.
+ * the pool, taken at its first write or pause and returned at its close or
+ * when the process stops.
  * Frames leave a queue as the device takes them, or, without one, as real
  * time passes: either way played counts them. Syscalls and the main loop
  * both run on CPU 0, so nothing here needs a lock. */
@@ -17,7 +18,7 @@ enum {
     MIX_CHUNK = 128
 };
 
-_Static_assert(sizeof(struct audio_frame) == 2 * USER_AUDIO_CHANNELS, "SYS_AUDIO frame layout");
+_Static_assert(sizeof(struct audio_frame) == 2 * USER_AUDIO_CHANNELS, "audio frame layout");
 _Static_assert(USER_AUDIO_RATE % 1000 == 0, "the silent clock counts frames per millisecond");
 
 struct stream {
@@ -170,41 +171,42 @@ static int32_t write_frames(struct stream *s, const struct vm_space *space, user
     return (int32_t)n;
 }
 
-int32_t audio_call(unsigned pid, const struct vm_space *space, unsigned op, user_ptr argument,
+int32_t audio_call(unsigned pid, const struct vm_space *space, unsigned number, user_ptr argument,
                    uint32_t count) {
     audio_poll();
     struct stream *s = stream_of(pid);
-    if (op == USER_AUDIO_OPEN) {
-        if (s) return USER_EBUSY;
+    switch (number) {
+        case SYS_AUDIO_STATUS: {
+            struct user_audio_status status = {.played = s ? s->played : 0,
+                                               .queued = s ? s->count : 0,
+                                               .capacity = CAPACITY,
+                                               .latency = online ? device.latency() : 0,
+                                               .flags = online ? USER_AUDIO_DEVICE : 0,
+                                               .display_us = page_host_display_latency_us()};
+            return vm_copy_to_user(space, argument, &status, sizeof(status)) ? 0 : USER_EFAULT;
+        }
+        case SYS_AUDIO_CLOSE:
+            if (s) close_stream(s);
+            return 0;
+        case SYS_AUDIO_FLUSH:
+            if (s) s->head = s->count = 0;
+            return 0;
+        case SYS_AUDIO_PAUSE:
+            if (argument > 1) return USER_EINVAL;
+            break;
+        default: break;
+    }
+    /* A write or a pause starts the process's stream. */
+    if (!s) {
         for (unsigned i = 0; i < STREAMS && !s; ++i)
             if (!streams[i].queue) s = &streams[i];
         if (!s) return USER_EAGAIN;
         struct audio_frame *queue = vm_cpu_alloc(QUEUE_PAGES);
         if (!queue) return USER_ENOMEM;
         *s = (struct stream){.queue = queue, .pid = pid};
-        return 0;
     }
-    if (op > USER_AUDIO_CLOSE) return USER_EINVAL;
-    if (!s) return USER_EBADF;
-    switch (op) {
-        case USER_AUDIO_WRITE: return write_frames(s, space, argument, count);
-        case USER_AUDIO_FLUSH: s->head = s->count = 0; break;
-        case USER_AUDIO_PAUSE:
-            if (argument > 1) return USER_EINVAL;
-            s->paused = argument;
-            break;
-        case USER_AUDIO_STATUS: {
-            struct user_audio_status status = {.played = s->played,
-                                               .queued = s->count,
-                                               .capacity = CAPACITY,
-                                               .latency = online ? device.latency() : 0,
-                                               .flags = online ? USER_AUDIO_DEVICE : 0,
-                                               .display_us = page_host_display_latency_us()};
-            if (!vm_copy_to_user(space, argument, &status, sizeof(status))) return USER_EFAULT;
-            break;
-        }
-        default: close_stream(s); break;
-    }
+    if (number == SYS_AUDIO_WRITE) return write_frames(s, space, argument, count);
+    s->paused = argument;
     return 0;
 }
 

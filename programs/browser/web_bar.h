@@ -7,7 +7,7 @@
 // columns to its right, the page's view. The kernel knows none of it; it
 // shows the surface's rows above the touch keyboard, which keeps both
 // buttons in view.
-#include <user_input.h>
+#include <user_abi.h>
 
 class SkCanvas;
 
@@ -34,7 +34,7 @@ public:
     // and across the bar's width. Anything else that crosses the bar's
     // columns, a drag that began in the page or a mouse on its way, stays
     // the page's.
-    bool route(user_input_event &, WebCore::Page &);
+    bool route(user_event &, WebCore::Page &);
 
     // Whether the bar no longer looks as it was last drawn.
     bool stale() const;

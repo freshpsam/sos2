@@ -158,7 +158,7 @@ struct node {
     const unsigned char *reg, *format;
     uint32_t reg_length, format_length, width, height, stride;
     uint32_t phandle, memory_region;
-    bool fwcfg, virtio, memory, disabled, simplefb, pl061, gpio_keys;
+    bool virtio, memory, disabled, simplefb, pl061, gpio_keys;
     bool key_code_seen, key_gpio_seen;
     uint32_t key_code, key_gpio[2];
     bool chosen, reserved_container, ranges_seen, ranges_empty, children_started;
@@ -328,7 +328,6 @@ bool fdt_discover(const void *blob, struct platform_devices *d) {
                 n->ranges_empty = !len;
             } else if (equals(name, "compatible")) {
                 if (!string_list(p, len)) return false;
-                n->fwcfg = compatible(p, len, "qemu,fw-cfg-mmio");
                 n->virtio = compatible(p, len, "virtio,mmio");
                 n->simplefb = compatible(p, len, "simple-framebuffer");
                 n->pl061 = compatible(p, len, "arm,pl061");
@@ -471,8 +470,8 @@ bool fdt_discover(const void *blob, struct platform_devices *d) {
             bool reserved = depth == 2 && stack[1].reserved_container && !n->disabled;
             if (reserved && n->reg && (!stack[1].ranges_seen || !stack[1].ranges_empty))
                 return false;
-            if (!n->disabled && ((depth == 1 && (n->fwcfg || n->virtio || n->memory || n->pl061)) ||
-                                 (reserved && n->reg))) {
+            if (!n->disabled &&
+                ((depth == 1 && (n->virtio || n->memory || n->pl061)) || (reserved && n->reg))) {
                 unsigned bytes;
                 if (!reg_shape(n, &bytes)) return false;
                 for (uint32_t offset = 0; offset < n->reg_length; offset += bytes) {
@@ -505,7 +504,6 @@ bool fdt_discover(const void *blob, struct platform_devices *d) {
                             return false;
                     } else if (!offset) {
                         if (address > UINTPTR_MAX) return false;
-                        if (n->fwcfg) d->fwcfg = (uintptr_t)address;
                         if (n->pl061 && !d->gpio) {
                             d->gpio = (uintptr_t)address;
                             d->gpio_phandle = n->phandle;

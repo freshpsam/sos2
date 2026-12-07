@@ -1,6 +1,6 @@
 #pragma once
 #include <WebCore/IntPoint.h>
-#include <user_input.h>
+#include <user_abi.h>
 
 namespace WebCore {
 class Page;
@@ -31,6 +31,6 @@ public:
     explicit Input(WebCore::Page &);
 
     // An event in the view's coordinates (web_bar.h).
-    void handle(const user_input_event &);
+    void handle(const user_event &);
 };
 }

@@ -37,23 +37,22 @@ const void *__wrap__Unwind_Find_FDE(const void *pc, void *bases) {
 }
 #endif
 
-static const char *engine_options;
+const struct user_start *sos2_start_block;
 
-const char *sos2_engine_options(void) { return engine_options; }
+const struct user_start *sos2_start(void) { return sos2_start_block; }
 
-/* x2 (r2, rdx, edx): a web page's sos2.jsc= boot argument (include/user_abi.h). */
-void sos2_start(unsigned mode, unsigned pid, const char *options) {
+/* The entry (start.S), with the kernel's start block, which stays on the
+ * first thread's stack above everything the program pushes. */
+void sos2_main(const struct user_start *start) {
+    sos2_start_block = start;
     /* The main thread's TLS before anything reads it: the thread pointer
      * starts at 0, and registering the unwinder's frames may already call
      * malloc, whose locks (Newlib's) or thread-local heaps (the engine's
      * mimalloc) read it. */
     sos2_threads_init();
-    engine_options = options;
 #ifndef __arm__
     if (__register_frame_info) __register_frame_info(__eh_frame_start, eh_object);
 #endif
-    (void)mode;
-    (void)pid;
     atexit(__libc_fini_array);
     __libc_init_array();
     char *argv[] = {"sos2-native", NULL};

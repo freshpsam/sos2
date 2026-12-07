@@ -53,7 +53,7 @@
  * page; after it, tile memory holds the page's own tiles at most. Three
  * wipes cut short in a row and the GPU takes no more jobs (broken). Other
  * pages' jobs run as before.
- * Budgets: CLIENTS pages, USER_GPU_A3XX_BUFFERS buffers and USER_GPU_PAGE_MAX
+ * Budgets: CLIENTS pages, USER_GPU_ADRENO_HANDLE_MAX buffers and USER_GPU_ADRENO_PAGE_MAX
  * bytes each, TOTAL_BYTES in all with RESERVE_PAGES of RAM always free; QUEUE
  * jobs a page, COPY_MAX bytes of checked commands each.
  * Power: the GPU starts with the first job and stops after IDLE_US idle. */
@@ -116,7 +116,7 @@ struct buffer {
 
 struct job {
     uint32_t fence, mark, copy_start, count;
-    uint32_t calls[USER_GPU_A3XX_COMMANDS][2]; /* copy address, words */
+    uint32_t calls[USER_GPU_ADRENO_COMMAND_MAX][2]; /* copy address, words */
     uint64_t started;
     bool replayed; /* failed once already (reset) */
 };
@@ -142,7 +142,8 @@ struct gpu_client {
 /* A page's buffer table, which open_client allocates (cached: only the CPU
  * reads it). */
 enum {
-    BUFFER_TABLE_PAGES = (USER_GPU_A3XX_BUFFERS * sizeof(struct buffer) + PAGE_SIZE - 1) / PAGE_SIZE
+    BUFFER_TABLE_PAGES =
+        (USER_GPU_ADRENO_HANDLE_MAX * sizeof(struct buffer) + PAGE_SIZE - 1) / PAGE_SIZE
 };
 
 static struct gpu_client clients[CLIENTS];
@@ -176,7 +177,7 @@ static uint32_t last_rptr;
 /* The page next after the last (round robin). */
 static unsigned turn;
 /* A submission's buffer handles and its command buffers' calls. */
-static uint32_t job_handles[USER_GPU_A3XX_BUFFERS];
+static uint32_t job_handles[USER_GPU_ADRENO_HANDLE_MAX];
 static struct adreno_call job_calls[CALLS];
 /* A job's copied calls: what they call, where the copy is. */
 static uint32_t copied[CALLS][3];
@@ -694,19 +695,17 @@ static struct buffer *find(struct gpu_client *c, uint32_t handle) {
                : 0;
 }
 
-static int new_buffer(struct gpu_client *c, struct vm_space *space, user_ptr address,
-                      uint32_t size) {
-    struct user_a3xx_buffer b;
-    if (size != sizeof(b)) return USER_EINVAL;
+static int new_buffer(struct gpu_client *c, struct vm_space *space, user_ptr address) {
+    struct user_gpu_adreno_buffer b;
     if (!vm_copy_from_user(space, &b, address, sizeof(b))) return USER_EFAULT;
-    if (!b.size || b.size > USER_GPU_A3XX_BUFFER_MAX) return USER_EINVAL;
+    if (!b.size || b.size > USER_GPU_ADRENO_BUFFER_MAX) return USER_EINVAL;
     unsigned pages = (b.size + PAGE_SIZE - 1) / PAGE_SIZE, slot = 0;
     uint64_t bytes = (uint64_t)pages * PAGE_SIZE;
-    if (c->bytes + bytes > USER_GPU_PAGE_MAX || total_bytes + bytes > TOTAL_BYTES ||
+    if (c->bytes + bytes > USER_GPU_ADRENO_PAGE_MAX || total_bytes + bytes > TOTAL_BYTES ||
         pages_available() < pages + RESERVE_PAGES)
         return USER_ENOMEM;
     while (slot < c->high && c->buffers[slot].state != FREE) ++slot;
-    if (slot == USER_GPU_A3XX_BUFFERS) return USER_ENOMEM;
+    if (slot == USER_GPU_ADRENO_HANDLE_MAX) return USER_ENOMEM;
     void *physical = pages_alloc(pages, 1); /* zeroed */
     if (!physical) return USER_ENOMEM;
     user_ptr at = vm_map_device(space, (uintptr_t)physical, pages, (uintptr_t)zero);
@@ -771,14 +770,12 @@ static int copy_calls(struct gpu_client *c, uint32_t caller, unsigned count, uin
     return 0;
 }
 
-static int submit(struct gpu_client *c, const struct vm_space *space, user_ptr address,
-                  uint32_t size) {
-    struct user_a3xx_submit s;
-    struct user_a3xx_command commands[USER_GPU_A3XX_COMMANDS];
-    if (size != sizeof(s)) return USER_EINVAL;
+static int submit(struct gpu_client *c, const struct vm_space *space, user_ptr address) {
+    struct user_gpu_adreno_submit s;
+    struct user_gpu_adreno_command commands[USER_GPU_ADRENO_COMMAND_MAX];
     if (!vm_copy_from_user(space, &s, address, sizeof(s))) return USER_EFAULT;
-    if (!s.command_count || s.command_count > USER_GPU_A3XX_COMMANDS ||
-        s.buffer_count > USER_GPU_A3XX_BUFFERS)
+    if (!s.command_count || s.command_count > USER_GPU_ADRENO_COMMAND_MAX ||
+        s.buffer_count > USER_GPU_ADRENO_HANDLE_MAX)
         return USER_EINVAL;
     if (!vm_copy_from_user(space, commands, s.commands, s.command_count * sizeof(*commands)) ||
         !vm_copy_from_user(space, job_handles, s.buffers, s.buffer_count * sizeof(uint32_t)))
@@ -820,7 +817,7 @@ static int submit(struct gpu_client *c, const struct vm_space *space, user_ptr a
     uint32_t cursor = start;
     unsigned copies = 0;
     for (uint32_t i = 0; i < s.command_count; ++i) {
-        const struct user_a3xx_command *command = &commands[i];
+        const struct user_gpu_adreno_command *command = &commands[i];
         struct buffer *b = find(c, command->handle);
         if (!b || !command->bytes || ((command->offset | command->bytes) & 3) ||
             command->offset > b->pages * PAGE_SIZE ||
@@ -856,11 +853,10 @@ static int submit(struct gpu_client *c, const struct vm_space *space, user_ptr a
     return vm_copy_to_user(space, address, &s, sizeof(s)) ? 0 : USER_EFAULT;
 }
 
-static int status(struct gpu_client *c, const struct vm_space *space, user_ptr address,
-                  uint32_t size) {
+static int status(struct gpu_client *c, const struct vm_space *space, user_ptr address) {
     struct adreno_info info;
     adreno_info(&info);
-    struct user_a3xx_status s = {
+    struct user_gpu_adreno_status s = {
         .gpu_id = info.gpu_id,
         .chip_id = info.chip_id,
         .gmem_size = info.gmem_bytes,
@@ -869,7 +865,6 @@ static int status(struct gpu_client *c, const struct vm_space *space, user_ptr a
         .page_faults = c ? c->faults : 0,
         .retired = c ? c->retired : 0,
     };
-    if (size != sizeof(s)) return USER_EINVAL;
     return vm_copy_to_user(space, address, &s, sizeof(s)) ? 0 : USER_EFAULT;
 }
 
@@ -897,34 +892,32 @@ static struct gpu_client *open_client(struct vm_space *space) {
     return c;
 }
 
-int gpu_client_call(struct gpu_client **state, struct vm_space *space, unsigned slot, uint32_t op,
-                    user_ptr address, uint32_t size) {
-    (void)slot;
+int gpu_client_call(struct gpu_client **state, struct vm_space *space, uint32_t op,
+                    user_ptr address) {
     if (op == USER_GPU_INFO) return adreno_available() && !broken ? USER_GPU_ADRENO : 0;
     if (!adreno_available()) return USER_ENODEV;
     struct gpu_client *c = *state;
-    if (op == USER_GPU_A3XX_STATUS) return status(c, space, address, size);
-    if (op < USER_GPU_A3XX_NEW || op > USER_GPU_A3XX_SUBMIT) return USER_EINVAL;
+    if (op == USER_GPU_ADRENO_STATUS) return status(c, space, address);
+    if (op < USER_GPU_ADRENO_NEW || op > USER_GPU_ADRENO_SUBMIT) return USER_EINVAL;
     /* A GPU that failed its test, or whose wipes were cut short WIPE_TRIES
      * times in a row, takes nothing new; buffers still close. */
-    if (broken && op != USER_GPU_A3XX_CLOSE) return USER_ENODEV;
-    if (!c && op == USER_GPU_A3XX_CLOSE) return USER_EBADF;
+    if (broken && op != USER_GPU_ADRENO_CLOSE) return USER_ENODEV;
+    if (!c && op == USER_GPU_ADRENO_CLOSE) return USER_EBADF;
     if (!c) {
         c = open_client(space);
         if (!c) return USER_EBUSY;
         *state = c;
     }
     switch (op) {
-        case USER_GPU_A3XX_NEW: return new_buffer(c, space, address, size);
-        case USER_GPU_A3XX_CLOSE: return size ? USER_EINVAL : close_buffer(c, (uint32_t)address);
-        default: return submit(c, space, address, size);
+        case USER_GPU_ADRENO_NEW: return new_buffer(c, space, address);
+        case USER_GPU_ADRENO_CLOSE: return close_buffer(c, (uint32_t)address);
+        default: return submit(c, space, address);
     }
 }
 
 int gpu_client_wait(const struct gpu_client *c, const struct vm_space *space, user_ptr address,
-                    uint32_t size, uint32_t *fence, uint64_t *deadline) {
-    struct user_a3xx_wait w;
-    if (size != sizeof(w)) return USER_EINVAL;
+                    uint32_t *fence, uint64_t *deadline) {
+    struct user_gpu_adreno_wait w;
     if (!vm_copy_from_user(space, &w, address, sizeof(w))) return USER_EFAULT;
     if (!c) return w.fence ? USER_EINVAL : USER_EBADF;
     uint32_t f = w.fence;
@@ -974,5 +967,5 @@ void gpu_client_close(struct gpu_client **state) {
     on_worker(schedule);
 }
 
-unsigned gpu_client_quarantined_pages(void) { return ready ? KEPT_PAGES : 0; }
+unsigned gpu_client_kept_pages(void) { return ready ? KEPT_PAGES : 0; }
 #endif

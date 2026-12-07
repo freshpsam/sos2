@@ -2,8 +2,8 @@
  * runs pages' WebGL on it, as the Nexus 5's Adreno 330 (boards/nexus5/
  * gpu.c): on with the service's first job, off after it has been idle. The
  * CPU draws the screen and paints pages, both faster than the A306 does
- * (docs/gpu.md). At boot the GPU starts once on its own arena and must pass
- * its tile memory's self test; then it goes off until a job wants it. */
+ * (docs/gpu.md). At boot the GPU starts once on its own arena; then it goes
+ * off until a job wants it. */
 #include "redmi2_adreno.h"
 #include "a306.h"
 #include "adreno.h"
@@ -13,7 +13,7 @@
 #include "runtime_files.h"
 
 static struct adreno_device gpu;
-/* Pages may use the GPU: it started at boot and passed its self test. */
+/* Pages may use the GPU: it started at boot. */
 static bool available;
 /* The service has it on; table_failed: a table switch or TLB flush while it
  * was did not take, so no job may run until it is reset. */
@@ -55,10 +55,10 @@ void redmi2_adreno_init(void) {
     void *memory = pages_alloc(ADRENO_ARENA_SIZE / PAGE_SIZE, 1);
     if (!memory) return;
     struct adreno_io io = {0, io_read, io_write, io_now, io_barrier, io_restore};
-    /* Off once its tile memory has passed: the next start is the service's. */
+    /* Off once it has started: the next start is the service's. */
     if (adreno_init(&gpu, &io, memory, runtime_file_data(pm4), pm4->size, runtime_file_data(pfp),
                     pfp->size) &&
-        adreno_gmem_selftest(&gpu) && adreno_slumber(&gpu)) {
+        adreno_slumber(&gpu)) {
         available = true;
         return;
     }

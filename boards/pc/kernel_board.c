@@ -31,10 +31,13 @@ void board_handoff(struct platform_devices *d, uintptr_t dtb_address, struct fra
     platform_set_framebuffer(&monitor);
     desktop_width = monitor.width;
     desktop_height = monitor.height;
-    if ((uint64_t)monitor.width * SCREEN_HEIGHT < (uint64_t)monitor.height * WEB_WIDTH_MIN)
-        desktop_height = (uint32_t)((uint64_t)monitor.width * SCREEN_HEIGHT / WEB_WIDTH_MIN);
-    else if ((uint64_t)monitor.width * SCREEN_HEIGHT > (uint64_t)monitor.height * WEB_WIDTH_MAX)
-        desktop_width = (uint32_t)((uint64_t)monitor.height * WEB_WIDTH_MAX / SCREEN_HEIGHT);
+    if ((uint64_t)monitor.width * SCREEN_HEIGHT < (uint64_t)monitor.height * USER_SURFACE_WIDTH_MIN)
+        desktop_height =
+            (uint32_t)((uint64_t)monitor.width * SCREEN_HEIGHT / USER_SURFACE_WIDTH_MIN);
+    else if ((uint64_t)monitor.width * SCREEN_HEIGHT >
+             (uint64_t)monitor.height * USER_SURFACE_WIDTH_MAX)
+        desktop_width =
+            (uint32_t)((uint64_t)monitor.height * USER_SURFACE_WIDTH_MAX / SCREEN_HEIGHT);
     desktop_left = (monitor.width - desktop_width) / 2;
     desktop_top = (monitor.height - desktop_height) / 2;
     gfx_rect(&monitor, 0, 0, (int)monitor.width, (int)monitor.height, 0);
@@ -82,7 +85,7 @@ void board_input(struct pointer_event *event) {
         page_host_input(event);
         if (p.wheel) page_host_wheel(event, 0, p.wheel);
     }
-    struct user_input_event key;
+    struct user_event key;
     for (unsigned budget = 0; budget < 32 && usb_keyboard_poll(&key); ++budget)
         page_host_keyboard(&key);
 }
@@ -102,7 +105,7 @@ void board_system_standby(bool on) { (void)on; }
 void board_standby_step(struct pointer_event *scratch) {
     (void)scratch;
     struct usb_pointer p;
-    struct user_input_event key;
+    struct user_event key;
     for (unsigned budget = 0; budget < 16 && usb_pointer_poll(&p); ++budget) { }
     for (unsigned budget = 0; budget < 32 && usb_keyboard_poll(&key); ++budget) { }
 }

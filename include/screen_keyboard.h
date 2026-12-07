@@ -1,7 +1,7 @@
 #ifndef SOS2_SCREEN_KEYBOARD_H
 #define SOS2_SCREEN_KEYBOARD_H
 #include "graphics.h"
-#include "user_input.h"
+#include "user_abi.h"
 
 enum screen_key_action { SCREEN_KEY, SCREEN_SHIFT, SCREEN_SYMBOLS, SCREEN_HIDE };
 
@@ -26,9 +26,9 @@ struct screen_keyboard {
 
 /* text is the displayed US-layout character on keydown (including \b/\n), or
  * zero on keyup. Web renderers use the physical event and their own editor. */
-typedef void (*screen_keyboard_emit)(void *, const struct user_input_event *, char text);
+typedef void (*screen_keyboard_emit)(void *, const struct user_event *, char text);
 void screen_keyboard_init(struct screen_keyboard *, uint32_t width, uint32_t height);
-char screen_keyboard_text(const struct user_input_event *);
+char screen_keyboard_text(const struct user_event *);
 uint32_t screen_keyboard_top(const struct screen_keyboard *);
 bool screen_keyboard_key(const struct screen_keyboard *, unsigned id, struct screen_key *);
 void screen_keyboard_cancel(struct screen_keyboard *, screen_keyboard_emit, void *);

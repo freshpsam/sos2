@@ -14,11 +14,10 @@ struct PixelDamageList {
     unsigned count = 0;
 };
 
-// Whether damage of `count` rectangles covering `area` pixels is drawn (or read
-// back) as its bounds of `boundsArea` pixels instead: every rectangle costs a
-// render-tree walk or a device round trip, so more than 12 rectangles, or
-// rectangles filling at least half their bounds, go as one. byDensity=false
-// applies only the count.
+// Whether damage of `count` rectangles covering `area` pixels is drawn as its
+// bounds of `boundsArea` pixels instead: every rectangle costs a render-tree
+// walk, so more than 12 rectangles, or rectangles filling at least half their
+// bounds, go as one. byDensity=false applies only the count.
 inline bool coalesceDamage(size_t count, uint64_t area, uint64_t boundsArea,
                            bool byDensity = true) {
     return count > 12 || (byDensity && area * 2 >= boundsArea);

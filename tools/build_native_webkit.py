@@ -97,9 +97,8 @@ def configure():
         options[option]=tool
     unifdef=find_tool('UNIFDEF','unifdef')
     if unifdef:options.update(USE_SYSTEM_UNIFDEF='ON',UNIFDEF_EXECUTABLE=unifdef)
-    # GPU rasterization links Mesa and the libdrm shim (programs/browser/web_gpu.h).
-    options.update(SOS2_MESA_INCLUDE_DIRS=';'.join(map(str,mesa.include_directories())),
-                   SOS2_MESA_LIBRARIES=';'.join(map(str,mesa.libraries())))
+    # WebGL links Mesa and the libdrm shim.
+    options.update(SOS2_MESA_LIBRARIES=';'.join(map(str,mesa.libraries())))
     signature=hashlib.sha256((json.dumps([options,arch.prefix()])+digest(arch.CMAKE_TOOLCHAIN)).encode()).hexdigest()
     destination=BASE/'webcore-build'
     # Generated header copies outlive CMake's cache, and stale ones from
