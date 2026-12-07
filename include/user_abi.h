@@ -390,8 +390,8 @@ struct user_surface_scroll {
 };
 
 /* SYS_SURFACE_PRESENT: one retained scroll, then count rectangles copied from
- * pixels, a buffer of the surface's size (0x00RRGGBB, rows the surface's
- * width apart). A zero scroll rectangle scrolls nothing, and a frame with
+ * pixels, a buffer of the surface's size (0xXXRRGGBB, the top byte ignored,
+ * rows the surface's width apart). A zero scroll rectangle scrolls nothing, and a frame with
  * neither a scroll nor rectangles presents the whole surface. The kernel
  * checks the entire frame before changing the surface it keeps. A process's
  * first frame must be the whole surface. */

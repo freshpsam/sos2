@@ -9,6 +9,7 @@
 #include "runtime/library.h"
 #include <errno.h>
 #include <sos2/gles.h>
+#include <GLES2/gl2ext.h>
 
 extern const void *const sos2_gles_imports[];
 extern const unsigned sos2_gles_imports_count, sos2_gles_count;
@@ -27,22 +28,35 @@ void sos2_gles_start(void) {
     }
 }
 
+/* One pass of Mesa's: GL's rows run bottom up, so it writes them in reverse
+ * (ANGLE_pack_reverse_row_order), and each pixel's bytes as b, g, r, a
+ * (EXT_read_format_bgra), which is 0xaarrggbb on these little-endian CPUs:
+ * what sos2_surface_present takes, which ignores the top byte. */
 int sos2_gles_read(uint32_t *pixels, unsigned width, unsigned height) {
-    glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    glReadPixels(0, 0, (GLsizei)width, (GLsizei)height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-    if (glGetError() != GL_NO_ERROR) return -EIO;
-    /* GL's rows run bottom up, each pixel's bytes r, g, b, a: swap the rows
-     * end for end and make each pixel 0x00rrggbb. */
-    for (unsigned top = 0; top < (height + 1) / 2; ++top) {
-        unsigned bottom = height - 1 - top;
-        uint32_t *a = pixels + (size_t)top * width, *b = pixels + (size_t)bottom * width;
-        for (unsigned x = 0; x < width; ++x) {
-            const uint8_t *p = (const uint8_t *)&a[x], *q = (const uint8_t *)&b[x];
-            uint32_t upper = (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
-            uint32_t lower = (uint32_t)q[0] << 16 | (uint32_t)q[1] << 8 | q[2];
-            a[x] = lower;
-            b[x] = upper;
-        }
+    /* Read into a tightly packed client array even if the caller used a
+     * different row layout or a pixel pack buffer for its last transfer. */
+    static const struct {
+        GLenum name;
+        GLint value;
+    } pack[] = {
+        {GL_PACK_ALIGNMENT, 4},
+        {GL_PACK_ROW_LENGTH, 0},
+        {GL_PACK_SKIP_ROWS, 0},
+        {GL_PACK_SKIP_PIXELS, 0},
+        {GL_PACK_REVERSE_ROW_ORDER_ANGLE, GL_TRUE},
+    };
+    enum { PACK_COUNT = sizeof(pack) / sizeof(pack[0]) };
+    GLint saved[PACK_COUNT] = {0}, pack_buffer = 0;
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
+    if (pack_buffer) glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    for (unsigned i = 0; i < PACK_COUNT; ++i) {
+        glGetIntegerv(pack[i].name, &saved[i]);
+        if (saved[i] != pack[i].value) glPixelStorei(pack[i].name, pack[i].value);
     }
-    return 0;
+    glReadPixels(0, 0, (GLsizei)width, (GLsizei)height, GL_BGRA_EXT, GL_UNSIGNED_BYTE, pixels);
+    GLenum error = glGetError();
+    for (unsigned i = 0; i < PACK_COUNT; ++i)
+        if (saved[i] != pack[i].value) glPixelStorei(pack[i].name, saved[i]);
+    if (pack_buffer) glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack_buffer);
+    return error == GL_NO_ERROR ? 0 : -EIO;
 }

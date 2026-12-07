@@ -296,9 +296,12 @@ static struct tile tile_at(unsigned index) {
 
 static bool tile_differs(unsigned index) {
     struct tile t = tile_at(index);
-    for (unsigned row = 0; row < t.height; ++row)
-        if (memcmp(desktop_row(t.x, t.y + row), shadow_row(t.x, t.y + row), t.width * 4))
-            return true;
+    for (unsigned row = 0; row < t.height; ++row) {
+        const uint32_t *desktop = desktop_row(t.x, t.y + row);
+        const uint32_t *shadow = shadow_row(t.x, t.y + row);
+        for (unsigned x = 0; x < t.width; ++x)
+            if ((desktop[x] ^ shadow[x]) & 0xffffff) return true;
+    }
     return false;
 }
 

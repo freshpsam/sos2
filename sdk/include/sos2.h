@@ -15,7 +15,7 @@ extern "C" {
  * USER_SURFACE_HEIGHT. Read from the start block: no call. */
 unsigned sos2_surface_width(void);
 /* Shows pixels, the whole surface's (width * USER_SURFACE_HEIGHT of them,
- * 0x00rrggbb). With rectangles (USER_SURFACE_RECT_MAX at most) only those
+ * 0xXXrrggbb, the top byte ignored). With rectangles (USER_SURFACE_RECT_MAX at most) only those
  * changed; with a scroll the rows it names moved first. Neither: the whole
  * surface changed. */
 int sos2_surface_present(const uint32_t *pixels, const struct user_surface_scroll *scroll,

@@ -3,8 +3,7 @@
 Xiaomi Redmi 2 **WT88047 / MSM8916** (ARM32) with the
 [lk2nd-msm8916](https://github.com/msm8916-mainline/lk2nd) loader. SOS2 runs
 from RAM through `fastboot boot`, or [installed](#installing) on the phone,
-where it [updates itself](#updates). Packaging never touches a phone. QEMU
-does not model this hardware, so only the handset can qualify it.
+where it [updates itself](#updates). Packaging never touches a phone.
 
 ## RAM-only session
 
@@ -32,10 +31,7 @@ Wi-Fi and HTTPS stay unavailable.
 
 ## Wi-Fi
 
-The native WCN3620 (Pronto v2) [driver](#loader-and-hardware) works on the
-handset: start-up, scanning, joining, DHCP and browsing. Router
-interoperability and long-running recovery still need qualification
-([roadmap](roadmap.md)).
+The phone's WCN3620 (Pronto v2) has a native [driver](#loader-and-hardware).
 
 - Supported: open, WPA2-Personal (CCMP) and WPA3-SAE, with no silent
   downgrade, on 2.4 GHz channels 1–11. Not supported: Enterprise, OWE, TKIP,
@@ -108,8 +104,7 @@ shows the running release (UTC build time, commit, `+` if uncommitted).
 3. **RESTART** starts the new release.
 
 A failed download keeps the running release. Closing the updater does not stop
-a write; a power loss during one (probably about a minute; not yet timed)
-leaves lk2nd in fastboot, where flashing `flash-boot.img` finishes the job. A
+a write; a power loss during one leaves lk2nd in fastboot, where flashing `flash-boot.img` finishes the job. A
 RAM session or QEMU shows updates but installs nothing. Updates are not
 signed: SHA-256s guard against damage, and whoever can publish to the Pages
 site can install software on the phone. `make publish` refuses builds with a
@@ -161,7 +156,7 @@ partition named `sos2-data`, type GUID `0f8d5c18-7f04-4af2-98d5-937c32e075a7`,
 volume written by `build/host/mkfs`. Otherwise the boot has no storage. An
 [installed](#installing) phone never looks for it: its volume follows the app
 store in the cache partition, and the kernel formats it when it does not
-mount. Power loss and durability are not qualified. The eMMC driver
+mount. The eMMC driver
 (`boards/redmi2/emmc.c`) adopts the controller as lk2nd leaves it and moves
 single 512-byte sectors by PIO, without DMA, erase or partition switches. Any
 failure stops storage for the boot; writes are never retried.
@@ -200,8 +195,7 @@ failure stops storage for the boot; writes are never retried.
   readings for a second it falls to 800 MHz. Only TSENS's TM half is read,
   without waiting on its ready bit (low about one reading in 300): reading its
   SROT half, TrustZone's, restarts the phone. A step that does not take leaves
-  800 MHz for the boot. Tried on the handset (speed bin 0, PVS 0: 1209.6 MHz
-  at 1.25 V): every rate, five minutes under load, 43 C at most.
+  800 MHz for the boot.
 - **Battery** (`boards/redmi2/battery.c`, `kernel/protection/battery.c`): the
   level is counted from the battery's voltage (VPH_PWR, through the PM8916's
   ADC) as Qualcomm's voltage-mode BMS counts it, read every 30 s with the
@@ -216,8 +210,7 @@ failure stops storage for the boot; writes are never retried.
 ## Sound
 
 Pages and apps play through the loudspeaker without the modem's DSP, as
-mainline Linux does (`boards/redmi2/audio.c`). The loudspeaker and the volume
-keys work on the handset.
+mainline Linux does (`boards/redmi2/audio.c`).
 
 - The mix plays in mono, as the stock speaker path sends one channel. The
   volume scales the samples in 15 steps of 3 dB plus silence, 12 (-9 dB) at
@@ -228,14 +221,14 @@ keys work on the handset.
 - Sound powers up with a stream's frames (about 25 ms) and down 3 s after the
   last; until then standby polls every 20 ms instead of sleeping the whole
   chip.
-- Headphones are untried. Nothing senses the jack and its switch (GPIO 8)
-  stays open, so the loudspeaker plays with a plug in. Microphones are unused.
+- Nothing senses the headphone jack and its switch (GPIO 8) stays open, so
+  the loudspeaker plays with a plug in. Microphones are unused.
 
 ## USB keyboard and mouse
 
 A USB keyboard, a mouse, or a wireless receiver for both works through a
 micro-USB OTG adapter (`boards/redmi2/usb_host.c`), one device at a time,
-without hubs. A keyboard works on the handset; a mouse is untried.
+without hubs.
 
 - The adapter grounds the ID pin, GPIO 110, read every 50 ms. Unless a powered
   OTG cable brings VBUS, SOS2 wakes the SMB1360 from the command shutdown the

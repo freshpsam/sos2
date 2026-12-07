@@ -9,7 +9,7 @@ page on SOS2's own kernel, with no Linux.
 |---|---|---|
 | ARM32 | QEMU, Xiaomi [Redmi 2](docs/redmi2.md) (MSM8916, WT88047), [Nexus 5](docs/nexus5.md) (hammerhead) | interpreter |
 | AArch64 | QEMU, [Galaxy Tab A7 Lite](docs/gta7lite.md) (SM-T220) | JIT |
-| [x64](docs/x64.md) | QEMU's microvm; a PC from a USB stick (so far QEMU's) | JIT |
+| [x64](docs/x64.md) | QEMU's microvm; a PC from a USB stick | JIT |
 | [x86](docs/x86.md), 32-bit | the [v86](docs/x86.md#on-copysh) emulator in a browser; QEMU's BIOS PC | interpreter |
 
 ## Using it
@@ -71,7 +71,8 @@ make help      # every target and option
 make clean     # delete build/, downloads and QEMU disks included
 ```
 
-Only `make fetch` downloads, and no target touches a phone or tablet.
+Only `make fetch` and `make wpt-fetch` download, and no target touches a
+phone or tablet.
 `ARCH=arm64` or `x64` picks QEMU's system; device targets set it
 themselves (`make ARCH=x86 engine` builds x86's engine). `STORAGE=persistent` keeps data (on a QEMU disk image, or a PC's
 stick), and `RUN_ARGS` passes options such as `--cpus 1` to

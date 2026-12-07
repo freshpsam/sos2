@@ -17,8 +17,9 @@ normally uses. The header stays the reference for structure layouts;
   - [An app's files](#an-apps-files) · [Building and installing](#building-and-installing) ·
     [How an app runs](#how-an-app-runs) · [A first app](#a-first-app)
   - [`<sos2.h>`](#sos2h) · [`<sos2/graphics.h>`](#sos2graphicsh) ·
-    [`<sos2/terminal.h>`](#sos2terminalh) · [The C library](#the-c-library) ·
-    [`<sos2/system.h>`](#sos2systemh) · [Limits](#limits)
+    [`<sos2/terminal.h>`](#sos2terminalh) · [`<sos2/gles.h>`](#sos2glesh) ·
+    [`<sos2/system.h>`](#sos2systemh) · [The C library](#the-c-library) ·
+    [Limits](#limits)
 
 # Part 1: system calls
 
@@ -43,9 +44,12 @@ x86, 64 on arm64 and x64). `sdk/runtime/syscall.h` has the inline `call4`.
 - The kernel checks every pointer: a bad one returns `USER_EFAULT`, never a
   fault. A structure's size is never passed beside it: `USER_ABI_VERSION`
   names the layouts.
-- A call about the thread itself, its process's memory or its waits is
-  handled on the thread's own CPU. A call for a file, the network, the
-  surface or a device waits for CPU 0; only the calling thread waits.
+- The calling thread's CPU handles sleeps, waits, wakes, clock reads and
+  thread-pointer changes, plus `SYS_MEMORY_MAP`, `SYS_MEMORY_CHECK` and
+  `SYS_MEMORY_INFO`. CPU 0 handles the other calls. File, network and device
+  calls block only their caller. Before unmapping, protecting or discarding
+  memory, or suspending a thread, CPU 0 waits for the process's other
+  threads to leave user mode.
 
 ## Names
 
@@ -130,12 +134,10 @@ struct user_start {
   `USER_LIBRARY_BASE`, and `library` points to its header there; a program
   that links [`libgles`](#sos2glesh) starts it, others never run it. Its
   code is shared with every other process; its data is the process's own.
-- A program's thread-local storage leaves `USER_TLS_LIBRARY` (256) bytes
-  next to the thread pointer to the library (from 16 bytes past it on ARM,
-  after the TCB; just below it on x64 and x86) and is aligned to
-  `USER_TLS_ALIGN` (16). The SDK's runtime reserves the bytes and its
-  linker scripts place them and check both; the runtime copies the
-  library's part into every thread.
+- A program's thread-local storage, aligned to `USER_TLS_ALIGN` (16),
+  leaves the library `USER_TLS_LIBRARY` (256) bytes next to the thread
+  pointer: from 16 bytes past it on ARM, after the TCB, and just below it on
+  x64 and x86. The SDK's runtime and linker scripts see to it.
 - Pages are 4 KiB. A mapping takes RAM only when first touched, zeroed.
   Touching memory with the quota or free RAM spent stops the process, as a
   fault does. Writable memory is never executable in an app.
@@ -249,7 +251,7 @@ trailing `/`), 1 to 127 bytes (`USER_PATH_MAX`). Anything else is
 | --- | --- |
 | `/data` | The process's own files, on the data volume. An app's is `/profiles/apps/<id>` there; all web pages share one. |
 | `/tmp` | The same profile on the RAM volume, emptied at boot. |
-| `/bin`, `/apps`, `/fonts`, `/certs` | The system's resources, read-only (`USER_EROFS` on any change). |
+| `/bin`, `/apps`, `/lib`, `/fonts`, `/certs` | The system's resources, read-only (`USER_EROFS` on any change). |
 
 A process has 64 handles (`USER_FILE_HANDLE_MAX`), numbered from 1, for
 files and directories together. A file holds at most 32 MiB. A handle has
@@ -341,7 +343,8 @@ while many programs use the network.
 A process draws one surface: `surface_width` pixels wide (640 to 1152, 853
 on a 16:9 screen, fixed for the boot; the start block has it) and 432 tall
 (`USER_SURFACE_HEIGHT`), under the desktop's top bar. Pixels are 32-bit
-`0x00RRGGBB`, top row first, rows the surface's width apart. The kernel
+`0xXXRRGGBB`, the top byte ignored, top row first, rows the surface's width
+apart. The kernel
 keeps its own copy of what was presented, and scales it to the screen.
 
 | No. | Call | Arguments | Result |
@@ -371,7 +374,8 @@ keeps its own copy of what was presented, and scales it to the screen.
   128. Only the program on screen gets input, and never what the top bar or
   the touch keyboard's own keys take.
 - **`SYS_HAPTIC_TAP`** buzzes a phone's vibrator, once for each press the
-  program was sent, up to 250 ms after it. `USER_EAGAIN`: no press waits.
+  program was sent (four at most wait), until 250 ms after the latest.
+  `USER_EAGAIN`: no press waits.
 
 `struct user_event` is `type`, `flags`, `modifiers`, `code`, `x`, `y`,
 `delta_x`, `delta_y`:
@@ -382,7 +386,7 @@ keeps its own copy of what was presented, and scales it to the screen.
 | `USER_EVENT_KEY` (2) | A key of a keyboard or the touch keyboard. `code` is its physical key number, as Linux's input codes (28 Enter, 30 A). `flags`: `USER_EVENT_DOWN` for a press, with `USER_EVENT_REPEAT` when held; neither for a release. The kernel maps no layout: the program does. |
 | `USER_EVENT_WHEEL` (3) | Wheel steps `delta_x`, `delta_y` (up is positive) at (`x`, `y`). |
 | `USER_EVENT_FOCUS` (4) | The program gained (`USER_EVENT_FOCUSED` in `flags`) or lost the keyboard. |
-| `USER_EVENT_RESET` (5) | Input was lost (a full queue, the keyboard put away): no key or button is down any more. |
+| `USER_EVENT_RESET` (5) | Input was lost (a full queue, a keyboard that failed or reset): no key or button is down any more. |
 | `USER_EVENT_SURFACE` (6) | What the surface is now: `x` is its width and `y` the rows in view, 432, 218 above the touch keyboard, or 0 while the surface is not on screen, when a program may skip drawing. A process's first event is one, and another comes whenever any of this changes; it is never lost to a full queue. |
 | `USER_EVENT_COMMAND` (7) | A web page's: [`SYS_BROWSER_COMMAND`](#system-programs) has a command. |
 
@@ -484,8 +488,8 @@ make publish   # uploads the packages for the updater
   program, just under 3 MiB at most), and the updater's **INSTALL**, **UPDATE** and
   **REMOVE** manage them. Removing an app deletes its files.
 - Each architecture has its own packages, since a program is machine code
-  for one ABI. An app built for another `USER_ABI_VERSION` stays listed
-  but does not start until it is updated.
+  for one ABI. An app built for another `USER_ABI_VERSION` leaves the dock
+  and stays in the updater's list until it is updated.
 - The dock holds ten apps.
 
 ## How an app runs
@@ -559,7 +563,7 @@ It also brings in `user_abi.h` for the structures and constants.
 | `int sos2_surface_present(pixels, scroll, rects, count)` | Shows the buffer at `pixels`: with `count` rectangles (12 at most) only those, with a scroll (or `NULL`) the rows it moved first, with neither the whole surface. See [`SYS_SURFACE_PRESENT`](#surface-and-events). |
 | `int sos2_surface_keyboard(int wanted)` | Raises or lowers the touch keyboard. A surface event follows when the rows in view change. |
 | `int sos2_event_read(struct user_event *events, unsigned count, uint32_t timeout_us)` | Stores up to `count` events and returns how many. With none waiting: 0 at once for a timeout of 0, else it waits up to `timeout_us`, or for `USER_THREAD_WAIT_FOREVER` until one arrives. |
-| `int sos2_haptic_tap(void)` | A buzz for a press on one of the app's own buttons; `-EAGAIN` when no press waits. |
+| `int sos2_haptic_tap(void)` | A buzz for a press on one of the app's own buttons, until 250 ms after the latest; `-EAGAIN` when no press waits. |
 | `int sos2_audio_write(const int16_t *frames, unsigned count)` | Queues stereo frames at 48 kHz and returns how many it took, fewer or 0 while the queue is full. The first write or pause starts the stream. |
 | `int sos2_audio_pause(int paused)` | Holds or resumes the stream. |
 | `int sos2_audio_flush(void)` | Drops the queued frames. |
@@ -573,8 +577,8 @@ It also brings in `user_abi.h` for the structures and constants.
 | `int sos2_net_status(int handle, struct user_net_status *)` | Connecting, connected or failed; bytes readable and writable. |
 
 Network handles are not file descriptors: there are no BSD sockets, no
-`select`, no listening. `<arpa/inet.h>` has only the byte-order and address
-text helpers. A program that waits for the network reads events with a
+`select`, no listening. `<arpa/inet.h>` has only the byte-order functions
+and `inet_pton`. A program that waits for the network reads events with a
 timeout of a few milliseconds and asks again.
 
 ## `<sos2/graphics.h>`
@@ -626,41 +630,22 @@ frame on its surface:
 
 1. `eglGetDisplay(EGL_DEFAULT_DISPLAY)` and `eglInitialize`: the GPU's
    display, or softpipe's where there is no GPU.
-2. A context from `eglChooseConfig` (`EGL_RENDERABLE_TYPE`
-   `EGL_OPENGL_ES3_BIT`), made current with `EGL_NO_SURFACE` for both
-   surfaces.
+2. A context from `eglChooseConfig` with `EGL_SURFACE_TYPE`
+   `EGL_PBUFFER_BIT` and `EGL_RENDERABLE_TYPE` `EGL_OPENGL_ES3_BIT` (the
+   default surface type asks for windows, which this platform has none of),
+   made current with `EGL_NO_SURFACE` for both surfaces.
 3. A framebuffer object with a `GL_RGBA8` renderbuffer the surface's size,
    drawn as usual.
 4. `sos2_gles_read(pixels, width, height)` reads it into an app's pixel
-   buffer, rows top first, each pixel `0x00rrggbb`: what
-   `sos2_surface_present` takes. 0, or `-EIO` when GL refused the read.
+   buffer in one pass, rows top first, each pixel `0xaarrggbb` with GL's
+   alpha in the byte the surface ignores: what `sos2_surface_present`
+   takes. 0, or `-EIO` when GL refused the read.
 
 A context and its framebuffer cost a few MiB of the process's memory (with
 a 256 × 256 one, the app included: about 6 MiB on the Nexus 5's Adreno, 8
 on ARM32's softpipe, 11 on 64-bit softpipe). Each thread makes its own context
 current, as EGL has it. Softpipe interprets shaders: see
 [GPU](gpu.md#webgl) for what it and the Adrenos manage.
-
-## The C library
-
-Newlib's C library and `libm` are there whole: `stdio`, `stdlib`, `string`,
-`math`, `time` and the rest. The SDK adds this POSIX subset. It is a source
-interface, not Linux's ABI: there are no processes to start, no signals, no
-pipes, no sockets and no dynamic loading (`dlopen` always fails): the
-system's GL library is the one shared library, and `libgles` reaches it.
-
-| Area | Works | Notes |
-| --- | --- | --- |
-| Files | `open`, `close`, `read`, `write`, `pread`, `pwrite`, `lseek`, `fstat`, `stat`, `lstat`, `fsync`, `ftruncate`, `sync`, `dup`, `dup2`, `fcntl` (`F_DUPFD`, `F_GETFD`, `F_SETFD`, `F_GETFL`), and `fopen` and the rest of `stdio` over them | 64 open files and directories. `open` takes `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`, `O_DIRECTORY`, `O_CLOEXEC`; other flags fail with `ENOTSUP`. Files are at most 32 MiB. The library keeps each descriptor's offset, so `lseek` makes no call except from the end, and `pread` and `pwrite` make one. |
-| Paths | `mkdir`, `rmdir`, `unlink`, `rename`, `access`, `realpath`, `chdir`, `getcwd`, `statvfs`, `opendir`, `readdir`, `closedir` | Relative paths and `.`/`..` are resolved by the library; a path is at most 127 bytes once absolute. No links, owners or modes: `link` and `readlink` fail. |
-| Time | `clock_gettime` and `clock_getres` (`CLOCK_MONOTONIC`, `CLOCK_REALTIME`, `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`), `gettimeofday`, `time`, `nanosleep`, `usleep`, `sleep`, `times`, `getrusage` | The wall clock is UTC, with no time zones, and fails with `ENODEV` until the device has learned the time. Microsecond resolution. |
-| Memory | `malloc` and family, `posix_memalign`, `mmap`, `munmap`, `mprotect`, `madvise(MADV_DONTNEED)`, `msync`, `mincore` | `mmap` is private only: anonymous memory (`MAP_ALIGNED(n)` aligns it to 2^n bytes), or a file read into memory. No `MAP_SHARED`, no `MAP_FIXED`; an address is a hint. `malloc`'s own area is 48 MiB on the 32-bit systems, 512 MiB on the others, and never shrinks. |
-| Threads | `pthread_create`, `join`, `detach`, `exit`, `self`, `once`, attributes (stack, stack size, detach state), keys (64), mutexes (recursive or not; `timedlock`), condition variables (with `pthread_condattr_setclock`), read-write locks, barriers; `<semaphore.h>`; `sched_yield`; C11 `_Thread_local` | A stack is 512 KiB unless set, 4 MiB at most, with guard pages. 64 threads at once. No cancellation, and `pthread_sigmask` does nothing. |
-| Other | `getentropy` (256 bytes a call), `sysconf` (page size, CPUs, open files, threads, memory), `getpid`, `poll`, `isatty`, `abort`, `exit` and `atexit` | `poll` reports every open descriptor ready and otherwise only sleeps. `syslog` discards. `getuid` and its kin return 0. |
-
-C++ (libstdc++ with exceptions, threads and thread-local storage) is part
-of the SDK, through `sdk/sos2-<arch>.cmake`, and the engine uses it; the
-app builder compiles C sources only.
 
 ## `<sos2/system.h>`
 
@@ -687,6 +672,27 @@ rules.
 device path such as
 `/dev/dri/renderD128` inside the process (`open`, `ioctl`, `mmap`), which
 is how Mesa finds a DRM device.
+
+## The C library
+
+Newlib's C library and `libm` are there whole: `stdio`, `stdlib`, `string`,
+`math`, `time` and the rest. The SDK adds this POSIX subset. It is a source
+interface, not Linux's ABI: there are no processes to start, no signals, no
+pipes, no sockets and no dynamic loading (`dlopen` always fails): the
+system's GL library is the one shared library, and `libgles` reaches it.
+
+| Area | Works | Notes |
+| --- | --- | --- |
+| Files | `open`, `close`, `read`, `write`, `pread`, `pwrite`, `lseek`, `fstat`, `stat`, `lstat`, `fsync`, `ftruncate`, `sync`, `dup`, `dup2`, `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`), and `fopen` and the rest of `stdio` over them | 64 open files and directories. `open` takes `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`, `O_DIRECTORY`, `O_CLOEXEC`; other flags fail with `ENOTSUP`. Files are at most 32 MiB. The library keeps each descriptor's offset, so `lseek` makes no call except from the end, and `pread` and `pwrite` make one. |
+| Paths | `mkdir`, `rmdir`, `unlink`, `rename`, `access`, `realpath`, `chdir`, `getcwd`, `statvfs`, `opendir`, `readdir`, `closedir` | Relative paths and `.`/`..` are resolved by the library; a path is at most 127 bytes once absolute. No links, owners or modes: `link` and `readlink` fail. |
+| Time | `clock_gettime` and `clock_getres` (`CLOCK_MONOTONIC`, `CLOCK_REALTIME`, `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`), `gettimeofday`, `time`, `nanosleep`, `usleep`, `sleep`, `times`, `getrusage` | The wall clock is UTC, with no time zones, and fails with `ENODEV` until the device has learned the time. Microsecond resolution. |
+| Memory | `malloc` and family, `posix_memalign`, `mmap`, `munmap`, `mprotect`, `madvise(MADV_DONTNEED)`, `msync`, `mincore` | `mmap` is private only: anonymous memory (`MAP_ALIGNED(n)` aligns it to 2^n bytes), or a file read into memory. No `MAP_SHARED`, no `MAP_FIXED`; an address is a hint. `malloc`'s own area is 48 MiB on the 32-bit systems, 512 MiB on the others, and never shrinks. |
+| Threads | `pthread_create`, `join`, `detach`, `exit`, `self`, `once`, attributes (stack, stack size, detach state), keys (64), mutexes (recursive or not; `timedlock`), condition variables (with `pthread_condattr_setclock`), read-write locks, barriers; `<semaphore.h>`; `sched_yield`; C11 `_Thread_local` | A stack is 512 KiB unless set, 4 MiB at most, with guard pages. 64 threads at once. No cancellation, and `pthread_sigmask` does nothing. |
+| Other | `getentropy` (256 bytes a call), `sysconf` (page size, CPUs, open files, threads, memory), `getpid`, `poll`, `isatty`, `abort`, `exit` and `atexit` | `poll` reports every open descriptor ready and otherwise only sleeps. `syslog` discards. `getuid` and its kin return 0. |
+
+C++ (libstdc++ with exceptions, threads and thread-local storage) is part
+of the SDK, through `sdk/sos2-<arch>.cmake`, and the engine uses it; the
+app builder compiles C sources only.
 
 ## Limits
 

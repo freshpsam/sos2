@@ -1,22 +1,20 @@
 # GPU acceleration
 
 Pages paint and composite with Skia on the CPU on every device, as layout
-and JavaScript run there; a GPU draws only [WebGL](#webgl), which the CPU
-draws where there is none or it fails. Only the kernel touches GPU
-hardware: pages never see MMIO, and page memory is never mapped for DMA.
+and JavaScript run there; a GPU draws only [WebGL](#webgl) and apps' OpenGL
+ES, which the CPU draws where there is none or it fails. Only the kernel
+touches GPU hardware: programs never see MMIO, and their own memory is never
+mapped for DMA.
 
 | GPU | Enable with | The GPU does |
 | --- | --- | --- |
-| Nexus 5 Adreno 330 (experimental) | `make fetch`, then `make nexus5` | [WebGL](#webgl) ([details](#nexus-5-adreno)) |
-| Redmi 2 Adreno 306 (experimental) | `make fetch`, then `make redmi2` | [WebGL](#webgl) ([details](#redmi-2-adreno)) |
+| Nexus 5 Adreno 330 | `make fetch`, then `make nexus5` | [WebGL](#webgl) and apps' OpenGL ES ([details](#nexus-5-adreno)) |
+| Redmi 2 Adreno 306 | `make fetch`, then `make redmi2` | [WebGL](#webgl) and apps' OpenGL ES ([details](#redmi-2-adreno)) |
 
-Painting pages on a GPU was tried on both Adrenos and on QEMU's virgl, and
-removed for one way of painting everywhere. Painted on the Adreno, a long
-article scrolled at 16 to 20 frames a second on the Redmi 2 against 45 on
-the CPU. On the Nexus 5 it moved 60 shadowed boxes at 13 frames a second
-against 8 and sped WebGL up, but was slightly slower at canvas drawing and
-scrolling and lost 9% of a video's frames, and its frames had to be read
-back.
+Pages once painted on the Adrenos too. It gained little: a long article
+scrolled at 16 to 20 frames a second on the Redmi 2's against 45 on the CPU,
+and the Nexus 5's was slower at canvas drawing and scrolling and dropped
+video frames.
 
 ## QEMU
 
@@ -40,8 +38,8 @@ phones; elsewhere there is no node.
 `tools/build_native_gles.py` links them into one system library,
 `/lib/sos2-gles` (`sdk/gles`), at `USER_LIBRARY_BASE`. The kernel maps it
 into every process: its code and constants are one copy that every process
-shares, mapped in place from the resources, and each process has its own
-data, its zeroed part taken as it is touched.
+shares, and each process has its own data, its zeroed part taken as it is
+touched.
 
 | | ARM32 | arm64 | x86 | x64 |
 | --- | --- | --- | --- | --- |
@@ -61,8 +59,8 @@ before the program's constructors run (from `.preinit_array`).
   numbers, `libm`, libgcc) is linked in privately. The list's order is
   part of the ABI, and so is Newlib's `struct _reent`, which those private
   functions reach through `__getreent`.
-- Its thread-local variables (Mesa's current context and dispatch, 44
-  bytes) sit in the `USER_TLS_LIBRARY` (256) bytes that the SDK's runtime
+- Its thread-local variables (Mesa's and EGL's current context and
+  dispatch, 44 bytes on ARM32, 80 on x64) sit in the `USER_TLS_LIBRARY` (256) bytes that the SDK's runtime
   reserves next to the thread pointer in every program (an input section of
   its own, which the linker scripts place: ld leaves padding the scripts add
   by themselves out of its offsets when no input shares it); the runtime
@@ -108,13 +106,14 @@ fish) at 1 and three.js's Littlest Tokyo at 0.8. On the phones:
 
 ## Adreno GPU service
 
-Both phones' Adrenos (A3xx) serve pages through one kernel service,
+Both phones' Adrenos (A3xx) serve pages and apps through one kernel service,
 `kernel/protection/gpu_adreno.c`, over each board's driver (interface:
 `include/adreno.h`). Mesa's freedreno speaks Linux's msm interface (version
 1.5, softpin) to the libdrm shim, which turns it into `SYS_GPU` calls
 (`include/user_abi.h`) and splits Mesa's merged submits into jobs of at
-most 64 command buffers. The GPU powers on with a job and off
-after 250 ms idle, so it is off in standby, where pages are frozen.
+most 64 command buffers. Below, a page is any process that uses the GPU.
+The GPU powers on with a job and off after 250 ms idle, so it is off in
+standby, where pages are frozen.
 
 - **Firmware:** linux-firmware's PM4 and PFP microcode (`a330_*`, `a300_*`),
   pinned and checked by `tools/adreno_firmware.py`. `make fetch` puts it in

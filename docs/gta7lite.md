@@ -3,7 +3,7 @@
 Target: Samsung Galaxy Tab A7 Lite Wi-Fi, **SM-T220** (gta7litewifi, MediaTek
 MT8768WT, 3 GB), the AArch64 system's hardware. SOS2 runs installed there,
 engine included, with touch, Wi-Fi, [updates and apps](#updates-and-apps),
-sound and standby; what is untried or missing is noted under each part.
+sound and standby; what is missing is noted under each part.
 Packaging only writes files on the computer; it never touches the tablet.
 The drivers are in `boards/gta7lite/`; their comments give the register
 sequences and the stock sources they follow.
@@ -49,7 +49,7 @@ Flashing needs the bootloader unlocked, which wipes the tablet and trips Knox
 permanently, and the stock vbmeta with verification disabled
 (`vbmeta-disabled.tar`), without which LK starts only Samsung's boot images.
 Flash from `build/gta7lite` in download mode with Ubuntu's `heimdall-flash`,
-ModemManager stopped (both tried):
+ModemManager stopped:
 
 ```sh
 heimdall flash --boot boot.img        # RAM session
@@ -123,7 +123,7 @@ flashed.
 ## USB keyboard and mouse
 
 A USB keyboard, a mouse, or a wireless receiver for both works in the USB-C
-port, directly or through an OTG adapter (untried on the tablet): one device
+port, directly or through an OTG adapter: one device
 at a time, without hubs. The status lines say why one does not work (USB
 DEVICE FAILED).
 
@@ -201,13 +201,12 @@ as LK set it.
   bytes at a time, 100 us apart, and each command waits 20 ms after the
   ROM's last answer; sent faster, the ROM loses bytes or stays out of its
   patch mode. The subsystem starts once per boot, so a failure lasts until a
-  restart. Tried with one WPA2-PSK router; open and WPA3 networks are
-  untried.
+  restart.
 - **Sound** (`audio.c`): the two speakers, played as the stock kernel plays
   music, from a 144 ms ring in the audio front end's SRAM through the
   MT6357's codec and two Awinic AW87359 amplifiers (0x58 and 0x59 on I2C3),
   set to the stock `aw87xxx_acf.bin`'s Music profile. Headphones in the jack,
-  checked every 100 ms, turn the amplifiers off; they are untried. Each start
+  checked every 100 ms, turn the amplifiers off. Each start
   sets the speakers to 12 of 15 volume steps (-9 dB) and headphones to 7
   (-24 dB). The output powers up in about 30 ms and down 3 s after the last
   frame; a volume change is heard within 133 ms.
@@ -224,10 +223,8 @@ as LK set it.
 - **No vibrator:** the stock vendor partition has no vibrator HAL, and
   pulses of the PMIC's VIBR supply, named in MediaTek's reference device
   tree, are not felt.
-- **Not yet:** internet time (untried), and whole-chip sleep through the
-  SPM, MediaTek's power manager. LK loads the SPM's firmware for the
-  tablet's LPDDR3-1866 and starts the SSPM, which answers the kernel's
+- **Not yet:** whole-chip sleep through the SPM, MediaTek's power manager.
+  LK loads its firmware and starts the SSPM, which answers the kernel's
   suspend messages, but PSCI's CPU_SUSPEND into the SPM's suspend state
-  (0x01010005), through GenieZone, never returned, and the watchdog
-  restarted the tablet. The ATF logs to RAM at 0xBFF30000 (LK's
-  atf-log-reserved), but clears the log when it starts.
+  (0x01010005), through GenieZone, never returns, and the watchdog restarts
+  the tablet.

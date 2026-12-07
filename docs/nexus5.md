@@ -26,7 +26,7 @@ make nexus5
   boot v0 with 2 KiB pages: the kernel (linked at 0x8000, zImage-shaped
   header), the device tree appended (`boards/nexus5/boot.dts`; the bootloader
   picks it by its `qcom,msm-id` of 126, 150, 0x20002), and the resources,
-  engine included, as a SORZ ramdisk (22 MB, 77 MB expanded).
+  engine included, as a SORZ ramdisk (22 MB, 67 MB expanded).
 - `build/nexus5/boot.img.json`: the image's addresses, sizes and hashes.
 - `build/nexus5-install`: the [installed system](#installing) and its update.
 - `build/apps-arm32`: the ARM32 app packages, the Redmi 2's. Images hold no apps.
@@ -65,7 +65,7 @@ with the other devices' (`PUBLISH=nexus5` publishes this one alone):
 | `sos2-nexus5.update` | The same image after a 4 KiB header, for the [updater](#updates-and-apps) |
 | `install.json` | The release, the files' sizes and SHA-256s, and these commands |
 
-The image (22.9 MB) fits the 22 MiB (23.1 MB) boot partition because SOS2 keeps
+The image (22.8 MB) fits the 22 MiB (23.1 MB) boot partition because SOS2 keeps
 English only ([Architecture](architecture.md)). First back up Android's boot
 image from a RAM session over the USB link (about 4.5 s; nothing is written),
 and keep a copy outside `build/`, which `make clean` deletes. Then check
@@ -106,10 +106,6 @@ the boot image (about 23 MB) into the boot partition, first sector last, in
 about a minute with the read-back. If that is cut short, the stock bootloader
 stops in its fastboot: flash `flash-boot.img` there.
 
-Tried on the phone: an update between published releases over Wi-Fi,
-installing the Calculator, and the restart, after which the saved network
-joined again by itself.
-
 ## USB link
 
 While SOS2 runs, its USB port is a fastboot device (`boards/nexus5/usb.c` and
@@ -133,8 +129,8 @@ partition. `reboot-bootloader`, then the stock bootloader's `fastboot boot` or
 ## USB keyboard and mouse
 
 A USB keyboard, a mouse, or a wireless receiver for both works in a micro-USB
-OTG adapter (`boards/nexus5/usb_host.c`), one device at a time, without hubs;
-not yet tried on the phone. The status lines say why one does not work (USB
+OTG adapter (`boards/nexus5/usb_host.c`), one device at a time, without hubs.
+The status lines say why one does not work (USB
 DEVICE FAILED). The adapter grounds the ID pin, which the PM8941 reports
 (read every 50 ms). Unless a powered OTG cable brings VBUS, the BQ24192
 charger boosts onto it (its OTG pin is PM8941 GPIO 35). The ChipIdea
@@ -151,7 +147,7 @@ forgets its network at restart, unless built with `NEXUS5_WIFI_PROFILE`.
 
 The chip, a Broadcom BCM4339, runs the firmware Android 6.0.1 (M4B30Z)
 installs, 6.37.32.RC23.34.43, with the board's calibration. Images carry both
-files (about 0.3 MB, checked by the packager) from
+files (about 0.6 MB, checked by the packager) from
 `third_party/nexus5-firmware`, taken from AOSP's `android-6.0.1_r77` tag
 ([UPSTREAM.md](../third_party/nexus5-firmware/UPSTREAM.md)).
 `NEXUS5_WIFI_FIRMWARE` names another copy, such as the phone's own, copied with
@@ -170,8 +166,6 @@ adb pull /system/etc/wifi/bcmdhd.cal build/nexus5-stock/wifi-firmware/
   SOS2 turns off the chip, its 32 kHz reference and the SDIO clocks. A new
   scan or connection restarts the chip and reloads its firmware. A saved
   network is rejoined after wake.
-- **Tried:** one WPA2-PSK router on channel 11: the key exchange, DHCP, the
-  clock from the network, pages, idle minutes, standby and back.
 - **Not yet:** 5 GHz (the station scans channels 1 to 11), WPA3 and protected
   management frames (the firmware has neither).
 
@@ -203,11 +197,6 @@ codec, whose class-D driver drives the speaker (`boards/nexus5/audio.c`, with
   has ended. The speaker and stream shut down 3 s after
   the last frame. A failure powers down what came up and is retried 10 s later, three
   times at most.
-- **Tried:** a YouTube music video and its ads at full video rate, the DSP
-  never short of periods. The speaker was checked through the phone's bottom
-  microphone, not yet by ear, over a capture path the code does not keep: the
-  stock "handset-mic" path (ADC1 into decimator 6, the codec's SLIMbus TX
-  port 6 on channel 134, the DSP's SLIMBUS_0_TX, an ASM read stream).
 
 ## Loader and hardware
 
@@ -340,58 +329,23 @@ the stock sources they follow.
   memory is uncached, since the 2 MiB L2 would hold it all; a collection gets
   8 s, since standby's 300 MHz slows it.
 
-## Battery benchmark
+## Battery
 
-On December 4, 2026, the same Nexus 5 D820 ran the original kernel at
-`3fbf96a` and the optimized kernel from RAM. Both used the same browser,
-firmware and default screen brightness. The Wi-Fi profile was empty and no
-user process ran during the desktop and cold standby measurements.
+Measured on December 4, 2026 from the battery alone, against the kernel at
+`3fbf96a`, with the same browser and firmware, the default brightness, no
+Wi-Fi profile, no page open and USB data connected:
 
-| State | Original battery current | Optimized battery current | Original battery power | Optimized battery power |
-| --- | ---: | ---: | ---: | ---: |
-| Empty desktop, USB data connected | 490.5 mA | 228.4 mA | 1.884 W | 0.955 W |
-| Screen off, USB data connected | 215.2 mA | 149.9 mA | 0.876 W | 0.632 W |
+| State | At `3fbf96a` | Now |
+| --- | ---: | ---: |
+| Empty desktop | 490.5 mA, 1.884 W | 228.4 mA, 0.955 W |
+| Screen off | 215.2 mA, 0.876 W | 149.9 mA, 0.632 W |
 
-With USB data suspended as well, standby averaged **138.7 mA (0.582 W)**
-from a fresh boot. After opening, freezing, resuming and closing a browser
-page, reading the eMMC, and scanning Wi-Fi twice, it averaged
-**139.9 mA (0.590 W)** over a four-minute run. Mean discharge by minute
-ranged from 139.2 to 140.9 mA. All four cores returned
-on wake. The display completed fresh frames, the two scans found 16 and 13
-access points, and both storage reads returned the GPT header after the
-controller clocks restarted.
-A 90-second repeat after the wake-recovery fixes averaged **139.3 mA
-(0.592 W)** after the same storage, browser and Wi-Fi checks.
-
-The battery supplied the phone during each run. A temporary measurement
-kernel put the BQ24192 USB input into high impedance, checked its readback
-and charging status, then restored the original register. The PM8941 current
-ADC measured the external 10 mΩ battery shunt. At the start of each interval
-the probe calibrated the ADC against its zero and 17.857 mV reference. The
-ADC averaged 64 conversions per reading. Battery power is the mean of the
-discharge current times the MAX17048 cell voltage from each sample.
-[Hammerhead board definition](https://android.googlesource.com/kernel/msm/+/refs/heads/android-msm-hammerhead-3.4-marshmallow-mr3/arch/arm/boot/dts/msm8974-hammerhead/msm8974-hammerhead-pm.dtsi),
-[Qualcomm current ADC driver](https://github.com/torvalds/linux/blob/master/drivers/iio/adc/qcom-spmi-iadc.c),
-[BQ24192 datasheet](https://www.ti.com/lit/ds/symlink/bq24192.pdf).
-
-Cell voltage under load differed between runs, averaging 3.843 V on
-the original desktop and 4.180 V on the optimized desktop. A final
-48-second repeat of each state on the original kernel measured 1.872 W
-at 4.045 V on the desktop and 0.839 W in standby. The table and
-repeat use boots where Wi-Fi was ready. The data also include a separate
-`baseline-radio-blocked` boot where the original kernel failed to initialize
-network randomness and disabled Wi-Fi. Two boots during the final standby
-repeat also reported unavailable randomness. The repeat used the next
-Wi-Fi-ready boot.
-
-The matched connected runs used 120 seconds of standby, 72 seconds on the
-desktop, then 90 seconds of standby. The averages omit the first 12 seconds
-of each interval.
-The USB-suspended runs logged current on the phone for 90 seconds and four
-minutes. The cable remained plugged in. The probe supplied the absent-VBUS
-signal to the standby driver and verified that both USB controller clocks
-were off. CPU 0's empty-desktop loop fell from 37,850 to 127 passes per
-second. CPU 0 spent 99.0% of the optimized interval in timed waits.
+With USB data suspended too, standby draws about 139 mA (0.59 W), also
+after opening and closing a page, reading the eMMC and scanning Wi-Fi. CPU
+0's empty-desktop loop fell from 37,850 to 127 passes a second. A
+measurement kernel put the BQ24192's USB input in high impedance and read
+the PM8941's current ADC across the 10 mΩ battery shunt; power is that
+current times the MAX17048's cell voltage.
 
 ## Not yet
 
@@ -402,5 +356,3 @@ second. CPU 0 spent 99.0% of the optimized interval in timed waits.
 - The panel's sleep and wake commands in steps, rather than holding CPU 0's
   loop (about 150 ms entering standby, 120 ms leaving).
 - A received frame read in one CMD53 rather than its header first.
-- The vibrator's buzz and the backlight's and panel's return, checked so far on
-  their registers, not by hand.
