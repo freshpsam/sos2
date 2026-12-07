@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "library.h"
 #include <errno.h>
 #include <malloc.h>
 #include <stdbool.h>
@@ -15,17 +16,33 @@ static struct {
     void (*destroy)(void *);
 } keys[SOS2_KEYS];
 
-extern char __tls_start[], __tls_data_end[], __tls_end[], __tls_align[];
+extern char __tls_start[], __tls_data_end[], __tls_end[];
 
 /* Variant 1 TLS, as both ARM ABIs specify: the thread pointer addresses a
  * TCB_SIZE-byte TCB, whose first word points to the thread's struct
  * sos2_thread, and the TLS block follows it at the block's alignment.
  * x64's and x86's are variant 2: the TLS block ends at the thread pointer
  * (the base of x64's FS, of x86's GS), aligned, and the TCB's first word
- * there points to itself, its second to the thread's struct sos2_thread. */
+ * there points to itself, its second to the thread's struct sos2_thread.
+ * The block's alignment is USER_TLS_ALIGN, which the linker scripts check. */
 #if defined(__x86_64__) || defined(__i386__)
 #define TLS_VARIANT_2 1
 #endif
+
+/* The GL library's USER_TLS_LIBRARY bytes next to the thread pointer
+ * (library.h): an input section of their own, which the linker scripts
+ * place first in the program's TLS on ARM and last on x64 and x86. Padding
+ * there in the scripts alone is not enough: ld leaves it out of the TLS
+ * offsets when no input section shares its output section. */
+#ifdef TLS_VARIANT_2
+#define LIBRARY_TLS_TYPE "@nobits"
+#else
+#define LIBRARY_TLS_TYPE "%progbits"
+#endif
+__asm__(".section .sos2.library_tls,\"awT\"," LIBRARY_TLS_TYPE
+        "\n\t.p2align 4\n\t.space 256\n\t.previous");
+_Static_assert(USER_TLS_LIBRARY == 256 && USER_TLS_ALIGN == 16,
+               "the reserve above, and the linker scripts");
 #ifdef __x86_64__
 #define TCB_SIZE 16
 
@@ -33,14 +50,6 @@ static inline void *thread_pointer(void) {
     void *pointer;
     __asm__("movq %%fs:0, %0" : "=r"(pointer));
     return pointer;
-}
-
-/* __tls_align is an absolute symbol, out of RIP-relative reach of the image
- * window: an absolute immediate. */
-static inline unsigned tls_align(void) {
-    uintptr_t value;
-    __asm__("movabsq $__tls_align, %0" : "=r"(value));
-    return (unsigned)value;
 }
 #elif defined(__i386__)
 #define TCB_SIZE 8
@@ -50,8 +59,6 @@ static inline void *thread_pointer(void) {
     __asm__("movl %%gs:0, %0" : "=r"(pointer));
     return pointer;
 }
-
-static inline unsigned tls_align(void) { return (uintptr_t)__tls_align; }
 #elif defined(__aarch64__)
 #define TCB_SIZE 16
 
@@ -60,14 +67,6 @@ static inline void *thread_pointer(void) {
     __asm__("mrs %0, tpidr_el0" : "=r"(pointer));
     return pointer;
 }
-
-/* __tls_align is an absolute symbol, out of PC-relative reach of the image
- * window: load it from a literal. */
-static inline unsigned tls_align(void) {
-    uintptr_t value;
-    __asm__("ldr %0, =__tls_align" : "=r"(value));
-    return (unsigned)value;
-}
 #else
 #define TCB_SIZE 8
 static inline void *thread_pointer(void) {
@@ -75,29 +74,24 @@ static inline void *thread_pointer(void) {
     __asm__("mrc p15, 0, %0, c13, c0, 3" : "=r"(pointer)); /* TPIDRURO */
     return pointer;
 }
-
-static inline unsigned tls_align(void) { return (uintptr_t)__tls_align; }
 #endif
+/* The TCB, rounded up to the block's alignment. */
+_Static_assert(TCB_SIZE <= USER_TLS_ALIGN, "a TCB within the TLS alignment");
+#define TLS_HEADER USER_TLS_ALIGN
 
 #ifdef TLS_VARIANT_2
-/* The TLS block's size, rounded to the segment's alignment as ld rounds it:
- * the thread pointer's offset from the block's start. */
+/* The TLS block's size, rounded to its alignment as ld rounds it: the
+ * thread pointer's offset from the block's start. */
 static inline uintptr_t tls_block(void) {
-    uintptr_t alignment = tls_align();
-    return ((uintptr_t)(__tls_end - __tls_start) + alignment - 1) & ~(alignment - 1);
-}
-
-/* The thread pointer's alignment: the segment's, and the TCB's size. */
-static inline uintptr_t tls_pointer_align(void) {
-    uintptr_t alignment = tls_align();
-    return alignment > TCB_SIZE ? alignment : TCB_SIZE;
+    return ((uintptr_t)(__tls_end - __tls_start) + USER_TLS_ALIGN - 1) &
+           ~(uintptr_t)(USER_TLS_ALIGN - 1);
 }
 
 /* The thread pointer in a thread's TLS pages: the first aligned address
  * with room for the block below it. */
 static inline void *tls_pointer(const struct sos2_thread *t) {
-    uintptr_t alignment = tls_pointer_align();
-    return (void *)(((uintptr_t)t->tls + tls_block() + alignment - 1) & ~(alignment - 1));
+    return (void *)(((uintptr_t)t->tls + tls_block() + USER_TLS_ALIGN - 1) &
+                    ~(uintptr_t)(USER_TLS_ALIGN - 1));
 }
 #else
 /* ARM's: the TLS pages' start, the TCB. */
@@ -129,11 +123,9 @@ static inline struct sos2_thread *self_thread(void) {
 }
 #else
 void *__tls_get_addr(const sos2_word index[2]) {
-    unsigned alignment = tls_align();
-    unsigned header = (TCB_SIZE + alignment - 1) & ~(alignment - 1);
     void *pointer = thread_pointer();
     if (!pointer || index[0] != 1 || index[1] > (uintptr_t)(__tls_end - __tls_start)) abort();
-    return (char *)pointer + header + index[1];
+    return (char *)pointer + TLS_HEADER + index[1];
 }
 
 static inline struct sos2_thread *self_thread(void) {
@@ -237,12 +229,14 @@ void __retarget_lock_release(_LOCK_T lock) { sos2_unlock(&lock->lock); }
 
 void __retarget_lock_release_recursive(_LOCK_T lock) { sos2_unlock(&lock->lock); }
 
+/* A new thread's TLS: the program's template, and in the USER_TLS_LIBRARY
+ * bytes the linker scripts leave next to the thread pointer, the GL
+ * library's (library.h). */
 static int init_tls(struct sos2_thread *thread) {
-    unsigned alignment = tls_align();
-    if (alignment > 4096) return ENOTSUP;
+    const struct sos2_library *library = sos2_library_find(sos2_start_block);
 #ifdef TLS_VARIANT_2
     uintptr_t block = tls_block();
-    thread->tls_pages = (block + tls_pointer_align() + TCB_SIZE + 4095) / 4096;
+    thread->tls_pages = (block + USER_TLS_ALIGN + TCB_SIZE + 4095) / 4096;
     sos2_status mapped = sos2_map(thread->tls_pages, 3);
     if (sos2_failed(mapped)) return -(int)mapped;
     thread->tls = (void *)(uintptr_t)mapped;
@@ -250,16 +244,20 @@ static int init_tls(struct sos2_thread *thread) {
     tcb[0] = tcb;
     tcb[1] = thread;
     memcpy((char *)tcb - block, __tls_start, __tls_data_end - __tls_start);
+    if (library)
+        memcpy((char *)tcb - USER_TLS_LIBRARY, library->tls, library->tls_end - library->tls);
     _REENT_INIT_PTR(&thread->reent);
     return 0;
 #endif
-    unsigned header = (TCB_SIZE + alignment - 1) & ~(alignment - 1), size = __tls_end - __tls_start;
-    thread->tls_pages = (header + size + 4095) / 4096;
+    unsigned size = __tls_end - __tls_start;
+    thread->tls_pages = (TLS_HEADER + size + 4095) / 4096;
     sos2_status result = sos2_map(thread->tls_pages, 3);
     if (sos2_failed(result)) return -(int)result;
     thread->tls = (void *)(uintptr_t)result;
     *(struct sos2_thread **)thread->tls = thread;
-    memcpy((char *)thread->tls + header, __tls_start, __tls_data_end - __tls_start);
+    memcpy((char *)thread->tls + TLS_HEADER, __tls_start, __tls_data_end - __tls_start);
+    if (library)
+        memcpy((char *)thread->tls + TLS_HEADER, library->tls, library->tls_end - library->tls);
     _REENT_INIT_PTR(&thread->reent);
     return 0;
 }

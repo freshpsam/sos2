@@ -52,6 +52,18 @@
 #define USER_JIT_BASE     USER_HEAP_BASE
 #define USER_JIT_END      USER_HEAP_BASE
 #endif
+/* The system's GL library, /lib/sos2-gles (sdk/gles): OpenGL ES and EGL,
+ * which the kernel maps below the image window into every program, its code
+ * shared, its data each process's own; the start block's library field says
+ * where its header lies. Its thread-local variables are the USER_TLS_LIBRARY
+ * bytes next to the thread pointer, which every program's TLS leaves free
+ * (after an ARM TCB, below an x64 or x86 thread pointer), aligned to
+ * USER_TLS_ALIGN like the programs' own (sdk/runtime/linker-arm32.ld and the
+ * others). */
+#define USER_LIBRARY_BASE USER_BASE
+#define USER_LIBRARY_END  USER_IMAGE_BASE
+#define USER_TLS_LIBRARY  256u
+#define USER_TLS_ALIGN    16u
 
 /* The system calls. The number goes in r7 (arm64: x8, x64: rax, x86: eax),
  * up to four arguments in r0-r3 (x0-x3; rdi, rsi, rdx, r10; ebx, ecx, edx,
@@ -291,6 +303,7 @@ struct user_start {
     uint32_t cpus;              /* CPUs that run threads */
     uint32_t surface_width, surface_height;
     uint32_t counter_frequency; /* x64 and x86: the time counter's; 0 on ARM */
+    user_ptr library;           /* the GL library's header, or 0 */
 };
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -537,13 +550,13 @@ struct user_gpu_adreno_wait {
  * and x86's EM_386 (3), so no two match. tools/package_redmi2.py reads them
  * from these defines. */
 #ifdef __aarch64__
-#define USER_ABI_VERSION ((183u << 16) | 3)
+#define USER_ABI_VERSION ((183u << 16) | 4)
 #elif defined(__x86_64__)
-#define USER_ABI_VERSION ((62u << 16) | 3)
+#define USER_ABI_VERSION ((62u << 16) | 4)
 #elif defined(__i386__)
-#define USER_ABI_VERSION ((3u << 16) | 3)
+#define USER_ABI_VERSION ((3u << 16) | 4)
 #else
-#define USER_ABI_VERSION 3
+#define USER_ABI_VERSION 4
 #endif
 
 struct user_update_info {

@@ -1,0 +1,128 @@
+# The program's functions the system's GL library calls (sdk/gles/library.c):
+# what keeps state for the process or a thread. tools/build_native_gles.py
+# makes the library's stubs and libgles's table from this list, in this
+# order, which is part of the ABI: raise USER_ABI_VERSION when it changes.
+# The library's link refuses any other undefined symbol.
+
+# Memory.
+malloc
+calloc
+realloc
+free
+posix_memalign
+
+# errno, and Newlib's per-thread state, which the library's private string
+# and number functions reach through __getreent (its struct _reent layout is
+# part of the ABI too).
+__errno
+__getreent
+
+# Standard I/O.
+clearerr
+fclose
+fdopen
+ferror
+fflush
+fgets
+fileno
+fopen
+fprintf
+fputc
+fputs
+fread
+fseek
+ftell
+fwrite
+getc
+__getline
+open_memstream
+printf
+putchar
+puts
+setvbuf
+sscanf
+vfprintf
+vprintf
+
+# Files and devices.
+access
+close
+dup
+fcntl
+fstat
+ftruncate
+ioctl
+isatty
+lseek
+mkdir
+mkstemps
+mmap
+munmap
+open
+poll
+read
+readlink
+sync
+unlink
+
+# The process.
+__assert_func
+abort
+exit
+getenv
+getpid
+setenv
+sysconf
+unsetenv
+
+# Users, the system log and dynamic loading, which SOS2 does not have: the
+# runtime's answers.
+dlsym
+getegid
+geteuid
+getgid
+getuid
+openlog
+syslog
+
+# Time.
+clock_gettime
+time
+usleep
+
+# Threads.
+pthread_barrier_destroy
+pthread_barrier_init
+pthread_barrier_wait
+pthread_cond_broadcast
+pthread_cond_destroy
+pthread_cond_init
+pthread_cond_signal
+pthread_cond_timedwait
+pthread_cond_wait
+pthread_condattr_init
+pthread_condattr_setclock
+pthread_create
+pthread_equal
+pthread_join
+pthread_mutex_destroy
+pthread_mutex_init
+pthread_mutex_lock
+pthread_mutex_unlock
+pthread_mutexattr_destroy
+pthread_mutexattr_init
+pthread_mutexattr_settype
+pthread_once
+pthread_rwlock_init
+pthread_rwlock_rdlock
+pthread_rwlock_unlock
+pthread_rwlock_wrlock
+pthread_self
+pthread_sigmask
+
+# SOS2: the GPU, devices (the drm shim registers its device files in the
+# program's table), and thread waits.
+sos2_device_register
+sos2_gpu
+sos2_thread_wait
+sos2_thread_wake

@@ -8,6 +8,12 @@ freedreno is built with its a3xx backend alone, for the Adreno 3xx phones, and
 on the A306 flushes the HLSQ before indirect constant loads, which otherwise
 wedge it (Mesa MR !44653, mesa#12634; the A330 never hung so, and the flush
 slowed its WebGL); newlib names getline __getline.
+The algebraic optimizer's generated automaton keeps each distinct row of a
+transition table once, with a row index, and its filters as shared byte
+arrays: the main pass's tables shrink from 6.8 MB to about 0.8 MB.
+softpipe makes each texture tile cache (256 KiB) when a view is first bound
+to its slot, not all 768 of them (192 MiB) with every context, which a
+program's 48 MiB malloc break cannot hold.
 
 --- a/include/c99_alloca.h
 +++ b/include/c99_alloca.h
@@ -56,6 +62,144 @@ slowed its WebGL); newlib names getline __getline.
    dep_regex = meson.get_compiler('c').find_library('regex', required : false)
    if not dep_regex.found()
      dep_regex = declare_dependency(compile_args : ['-DNO_REGEX'])
+--- a/src/compiler/nir/nir_algebraic.py
++++ b/src/compiler/nir/nir_algebraic.py
+@@ -1144,6 +1144,47 @@
+             new_opcodes.clear()
+             process_new_states()
+ 
++        self._pack_tables()
++
++    class PackedTable(object):
++        def __init__(self, filter, num_filtered, table, row):
++            self.filter = filter
++            self.num_filtered = num_filtered
++            self.table = table
++            self.row = row
++
++    def _pack_tables(self):
++        """Packs each opcode's tables for nir_search.c's per_op_table: its
++        filter as bytes, shared with the opcodes whose filter is the same, and,
++        for two or more sources, each distinct row of the transition table (the
++        next states for every filtered state of the last source) once, with a
++        row index for the other sources' combinations. The main pass's
++        three-source table has 18769 rows but only 781 distinct ones. Every
++        packed entry is checked against the table it replaces."""
++        self.filters = self.IndexMap()
++        self.packed = {}
++        for op in self.opcodes:
++            filt = self.filter[op]
++            if all(e == 0 for e in filt):
++                filter_index = None
++            else:
++                assert max(filt) < 256, 'filtered states no longer fit a byte'
++                filter_index = self.filters.add(tuple(filt))
++            n = len(self.rep[op])
++            num_srcs = len(next(iter(self.table[op])))
++            entries = [self.table[op][indices] for indices in
++                       itertools.product(range(n), repeat=num_srcs)]
++            if num_srcs < 2:
++                self.packed[op] = self.PackedTable(filter_index, n, entries, None)
++                continue
++            rows = self.IndexMap()
++            row_index = [rows.add(tuple(entries[i:i + n])) for i in range(0, len(entries), n)]
++            assert len(rows) < 0x10000
++            table = [e for r in rows for e in r]
++            for i, e in enumerate(entries):
++                assert table[row_index[i // n] * n + i % n] == e
++            self.packed[op] = self.PackedTable(filter_index, n, table, row_index)
++
+ 
+ _algebraic_pass_template = mako.template.Template("""
+ #include "nir.h"
+@@ -1194,30 +1235,35 @@
+ % endfor
+ };
+ 
++<%def name="numbers(values)">
++% for i in range(0, len(values), 16):
++         ${', '.join(str(v) for v in values[i:i + 16])},
++% endfor
++</%def>
++% for i, filt in enumerate(automaton.filters):
++static const uint8_t ${pass_name}_filter_${i}[] = {
++${numbers(filt)}
++};
++% endfor
++
+ static const struct per_op_table ${pass_name}_pass_op_table[nir_num_search_ops] = {
+ % for op in automaton.opcodes:
++<% packed = automaton.packed[op] %>
+    [${get_c_opcode(op)}] = {
+-% if all(e == 0 for e in automaton.filter[op]):
++% if packed.filter is None:
+       .filter = NULL,
+ % else:
+-      .filter = (const uint16_t []) {
+-      % for e in automaton.filter[op]:
+-         ${e},
+-      % endfor
+-      },
++      .filter = ${pass_name}_filter_${packed.filter},
+ % endif
+-      <%
+-        num_filtered = len(automaton.rep[op])
+-      %>
+-      .num_filtered_states = ${num_filtered},
++      .num_filtered_states = ${packed.num_filtered},
+       .table = (const uint16_t []) {
+-      <%
+-        num_srcs = len(next(iter(automaton.table[op])))
+-      %>
+-      % for indices in itertools.product(range(num_filtered), repeat=num_srcs):
+-         ${automaton.table[op][indices]},
+-      % endfor
++${numbers(packed.table)}
+       },
++% if packed.row is not None:
++      .row = (const uint16_t []) {
++${numbers(packed.row)}
++      },
++% endif
+    },
+ % endfor
+ };
+--- a/src/compiler/nir/nir_search.c
++++ b/src/compiler/nir/nir_search.c
+@@ -779,10 +779,13 @@
+                                                         alu->src[i].src.ssa->index)];
+       }
+ 
++      unsigned n = tbl->num_filtered_states;
++      uint16_t next = tbl->row ? tbl->table[tbl->row[index / n] * n + index % n]
++                               : tbl->table[index];
+       uint16_t *state = util_dynarray_element(states, uint16_t,
+                                               alu->def.index);
+-      if (*state != tbl->table[index]) {
+-         *state = tbl->table[index];
++      if (*state != next) {
++         *state = next;
+          return true;
+       }
+       return false;
+--- a/src/compiler/nir/nir_search.h
++++ b/src/compiler/nir/nir_search.h
+@@ -159,9 +159,14 @@
+ } nir_search_expression;
+ 
+ struct per_op_table {
+-   const uint16_t *filter;
++   const uint8_t *filter;
+    unsigned num_filtered_states;
+    const uint16_t *table;
++   /* With two or more sources: for each combination of the sources but the
++    * last, the row of table (num_filtered_states entries, one for each
++    * filtered state of the last source) holding its next states, since many
++    * combinations share a row. NULL: table is the whole transition table. */
++   const uint16_t *row;
+ };
+ 
+ struct transform {
 --- a/src/egl/meson.build
 +++ b/src/egl/meson.build
 @@ -204,9 +204,10 @@
@@ -287,6 +431,67 @@ slowed its WebGL); newlib names getline __getline.
     default:
        mesa_loge("unsupported GPU generation: a%uxx", screen->gen);
        goto fail;
+--- a/src/gallium/drivers/softpipe/sp_context.c
++++ b/src/gallium/drivers/softpipe/sp_context.c
+@@ -185,7 +185,7 @@
+ {
+    struct softpipe_screen *sp_screen = softpipe_screen(screen);
+    struct softpipe_context *softpipe = CALLOC_STRUCT(softpipe_context);
+-   uint i, sh;
++   uint i;
+ 
+    util_init_math();
+ 
+@@ -238,14 +238,9 @@
+       softpipe->cbuf_cache[i] = sp_create_tile_cache( &softpipe->pipe );
+    softpipe->zsbuf_cache = sp_create_tile_cache( &softpipe->pipe );
+ 
+-   /* Allocate texture caches */
+-   for (sh = 0; sh < ARRAY_SIZE(softpipe->tex_cache); sh++) {
+-      for (i = 0; i < ARRAY_SIZE(softpipe->tex_cache[0]); i++) {
+-         softpipe->tex_cache[sh][i] = sp_create_tex_tile_cache(&softpipe->pipe);
+-         if (!softpipe->tex_cache[sh][i])
+-            goto fail;
+-      }
+-   }
++   /* Texture caches, 256 KiB each, come with the first view bound to their
++    * slot (softpipe_set_sampler_views): all of them took 192 MiB.
++    */
+ 
+    softpipe->fs_machine = tgsi_exec_machine_create(MESA_SHADER_FRAGMENT);
+ 
+--- a/src/gallium/drivers/softpipe/sp_state_sampler.c
++++ b/src/gallium/drivers/softpipe/sp_state_sampler.c
+@@ -119,6 +119,8 @@
+       struct pipe_sampler_view **pview = &softpipe->sampler_views[shader][start + i];
+ 
+       pipe_sampler_view_reference(pview, views[i]);
++      if (views[i] && !softpipe->tex_cache[shader][start + i])
++         softpipe->tex_cache[shader][start + i] = sp_create_tex_tile_cache(pipe);
+       sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
+                                          views[i]);
+       /*
+--- a/src/gallium/drivers/softpipe/sp_tex_tile_cache.c
++++ b/src/gallium/drivers/softpipe/sp_tex_tile_cache.c
+@@ -126,6 +126,9 @@
+    struct pipe_resource *texture = view ? view->texture : NULL;
+    uint i;
+ 
++   /* A slot's cache comes with its first view (softpipe_set_sampler_views). */
++   if (!tc)
++      return;
+    assert(!tc->transfer);
+ 
+    if (!sp_tex_tile_is_compat_view(tc, view)) {
+@@ -167,7 +170,7 @@
+ {
+    int pos;
+ 
+-   if (tc->texture) {
++   if (tc && tc->texture) {
+       /* caching a texture, mark all entries as empty */
+       for (pos = 0; pos < ARRAY_SIZE(tc->entries); pos++) {
+          tc->entries[pos].addr.bits.invalid = 1;
 --- a/src/gallium/targets/dri/meson.build
 +++ b/src/gallium/targets/dri/meson.build
 @@ -39,9 +39,10 @@

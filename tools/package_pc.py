@@ -85,7 +85,7 @@ def pc_resources(bundle, release, arch):
     files = resources.bundle_files(bundle)
     if b'/system/wifi-profile' in files:
         raise PackagingError('the input bundle contains a Wi-Fi profile')
-    for name in (b'/bin/sos2-updater', b'/bin/sos2-filer', b'/bin/sos2-browser'):
+    for name in (b'/bin/sos2-updater', b'/bin/sos2-filer', *resources.runtime_bundle.SHARED_CODE):
         resources.static_executable(files.get(name, b''), ELF[arch], name.decode(), f'run make ARCH={arch} engine')
     packages = resources.app_packages(files, elf=ELF[arch])
     for name in [name for name in files if name.startswith(b'/apps/')]:

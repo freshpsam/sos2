@@ -27,15 +27,51 @@ the screen's changed rectangles are transferred and flushed. Only the boot
 CPU submits, one command at a time; any failure resets the device and ends
 its use. QEMU has no GPU for pages: WebGL draws on softpipe there.
 
-## Mesa in pages
+## The GL library
 
 `tools/build_native_mesa.py` builds Mesa 26.2.0 (pinned in
 `tools/browser/native-mesa.lock.json`, patched by
 `tools/browser/patches/mesa-26.2.0-sos2.patch`) as static archives:
 surfaceless EGL, OpenGL ES, and the softpipe (CPU) and, on ARM32, freedreno
-(A3xx backend only) drivers. Programs link it with the libdrm shim in
-`sdk/drm`, which serves `/dev/dri/renderD128` in user space as an msm node
-over `SYS_GPU` on the phones; elsewhere there is no node.
+(A3xx backend only) drivers, with the libdrm shim in `sdk/drm`, which serves
+`/dev/dri/renderD128` in user space as an msm node over `SYS_GPU` on the
+phones; elsewhere there is no node.
+
+`tools/build_native_gles.py` links them into one system library,
+`/lib/sos2-gles` (`sdk/gles`), at `USER_LIBRARY_BASE`. The kernel maps it
+into every process: its code and constants are one copy that every process
+shares, mapped in place from the resources, and each process has its own
+data, its zeroed part taken as it is touched.
+
+| | ARM32 | arm64 | x86 | x64 |
+| --- | --- | --- | --- | --- |
+| Shared code and constants | 9.3 MB | 9.7 MB | 11.0 MB | 11.3 MB |
+| A process's data / zeroed data | 11 / 251 KB | 15 / 296 KB | 10 / 249 KB | 22 / 296 KB |
+
+Programs reach it through `libgles` (an app's `"libraries": ["gles"]`):
+stubs for every EGL 1.5 and OpenGL ES 3.2 function, which
+`sos2_gles_start` fills by name from the library's `eglGetProcAddress`
+before the program's constructors run (from `.preinit_array`).
+
+- The library keeps no state of the process's own. Memory, `errno` and
+  Newlib's per-thread state, stdio, files and devices, threads, time and
+  the environment are the program's, reached through the import table
+  that `sdk/gles/imports.list` lists; the drm shim, for one, registers its
+  node in the program's device table. What keeps no state (strings,
+  numbers, `libm`, libgcc) is linked in privately. The list's order is
+  part of the ABI, and so is Newlib's `struct _reent`, which those private
+  functions reach through `__getreent`.
+- Its thread-local variables (Mesa's current context and dispatch, 44
+  bytes) sit in the `USER_TLS_LIBRARY` (256) bytes that the SDK's runtime
+  reserves next to the thread pointer in every program (an input section of
+  its own, which the linker scripts place: ld leaves padding the scripts add
+  by themselves out of its offsets when no input shares it); the runtime
+  copies the library's template into each thread.
+- Mesa is built without exceptions: nothing unwinds through the library.
+- The patch keeps Mesa small and its contexts light: the algebraic
+  optimizer's tables keep each distinct row once (6 MB less code), and
+  softpipe makes a texture cache when a view is first bound to its slot
+  rather than 192 MiB of them with every context.
 
 ## WebGL
 
@@ -51,9 +87,10 @@ interpreter that generates no code. SOS2's WebKit files are in
   on show, read back, like a 2D canvas: WebGL does not delegate its display
   on SOS2 (`CanvasRenderingContext::delegatesDisplay`).
 - ANGLE (`ThirdParty/ANGLE/PlatformSOS2.cmake`, built for size) runs on
-  Mesa's static EGL, taking SOS2 for Linux without a loader, futexes,
-  signals or `uname`; shaders compile on the page thread. ANGLE's own `gl*`
-  functions are left out: they would collide with Mesa's.
+  [the GL library](#the-gl-library)'s EGL through `libgles`, taking SOS2
+  for Linux without a loader, futexes, signals or `uname`; shaders compile
+  on the page thread. ANGLE's own `gl*` functions are left out: they would
+  collide with `libgles`'s.
 - WebGL 2 needs 4x multisampling, which SOS2 lacks: ANGLE reports 4
   samples but stores multisampled renderbuffers single-sampled on every
   renderer, so resolves are copies, nothing is smoothed (contexts decline `antialias`) and

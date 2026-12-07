@@ -272,7 +272,7 @@ the stock sources they follow.
   the display clock branches and stops the DSI PLL. Standby sends a black
   frame and puts the panel to sleep with DCS commands before gating the clocks.
 - **GPU:** an Adreno 330 (v2, chip ID 0x03030001) at 0xFDB00000, its SMMU at
-  0xFDB10000, at 320 MHz; pages paint, composite and draw WebGL on it
+  0xFDB10000, at 320 MHz; it draws pages' WebGL and apps' OpenGL ES
   ([Nexus 5 Adreno](gpu.md#nexus-5-adreno)).
 - **I2C devices**, on the QUP driver shared with the Redmi 2
   (`boards/qcom/qup_i2c.c`), their clocks and pins set up by `i2c.c`:

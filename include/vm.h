@@ -24,7 +24,7 @@ enum vm_permission { VM_READ = 1, VM_WRITE = 2, VM_EXEC = 4 };
 struct vm_space {
     pte_t *root;
     unsigned mapped_pages; /* Private pages committed; shared pages are not owned. */
-    bool shared;           /* Maps the shared read-only block (one reference). */
+    unsigned char shared;  /* A bit for each shared block it maps (one reference each). */
     struct spinlock ranges, lock;
 };
 
@@ -34,22 +34,44 @@ bool vm_secondary_init(void);
  * caller must quiesce all users before free. */
 void *vm_cpu_alloc(unsigned count);
 void vm_cpu_free(void *buffer, unsigned count);
-/* One immutable block of read-only pages shared by every address space that
- * maps it (the engine's code and read-only data), freed with its last user.
- * Create, fill through the returned cached pointer, publish, then map pages
- * read-only. Shared pages cannot be unmapped, protected or cleared. */
-void *vm_shared_create(unsigned pages);
-void vm_shared_publish(void);
-/* The shared block without a copy: pages of the immutable resources that
+
+/* Immutable blocks of read-only pages, each shared by every address space
+ * that maps it and freed with its last user: the engine's code and read-only
+ * data, which every page runs, and the GL library's (/lib/sos2-gles), which
+ * every process maps. Create, fill through the returned cached pointer,
+ * publish, then map pages read-only. Shared pages cannot be unmapped,
+ * protected or cleared. */
+enum { VM_SHARED_ENGINE, VM_SHARED_LIBRARY, VM_SHARED_BLOCKS };
+
+void *vm_shared_create(unsigned block, unsigned pages);
+void vm_shared_publish(unsigned block);
+/* A shared block without a copy: pages of the immutable resources that
  * already hold it, where they line up for sections or blocks, else false. */
-bool vm_shared_adopt(const void *data, unsigned pages);
-bool vm_shared_active(void);
-void vm_shared_trim(void); /* Free a block that no address space maps. */
-/* Maps some of count shared pages from page at address, in 1 MiB sections
- * (2 MiB blocks on AArch64) where address and block line up, as a table's
- * 4 KiB entries otherwise; returns how many, 0 for none. */
-unsigned vm_map_shared(struct vm_space *space, user_ptr address, unsigned page, unsigned count,
-                       unsigned permissions);
+bool vm_shared_adopt(unsigned block, const void *data, unsigned pages);
+bool vm_shared_active(unsigned block);
+void vm_shared_trim(void); /* Free the blocks that no address space maps. */
+/* Maps some of count pages of a shared block from page at address, in 1 MiB
+ * sections (2 MiB blocks elsewhere) where address and block line up, as a
+ * table's 4 KiB entries otherwise; returns how many, 0 for none. */
+unsigned vm_map_shared(struct vm_space *space, unsigned block, user_ptr address, unsigned page,
+                       unsigned count, unsigned permissions);
+/* For the architecture's page tables (kernel/protection/vm_shared.c):
+ * whether a physical page is a shared block's; the physical address of
+ * count of a block's pages from page, false if it has fewer; and a space's
+ * reference to a block, taken with its first mapping and released, with
+ * blocks no space maps any more, when the space goes. */
+bool vm_shared_page(uintptr_t physical);
+bool vm_shared_range(unsigned block, unsigned page, unsigned count, uintptr_t *physical);
+void vm_shared_use(struct vm_space *space, unsigned block);
+void vm_shared_release(struct vm_space *space);
+/* And the architecture's side (arch/<arch>/mmu.c): the pages a section or
+ * large page spans, which a block lines up with where it can; making a
+ * block's pages its own (owned) or the pool's again; and its new code
+ * visible to every CPU's instruction fetch, pages 0 for code already at the
+ * point of coherency. */
+extern const unsigned vm_large_pages;
+void vm_arch_shared_own(uintptr_t base, unsigned pages, bool owned);
+void vm_arch_shared_publish(uintptr_t base, unsigned pages);
 bool vm_create(struct vm_space *space);
 void vm_destroy(struct vm_space *space);
 /* One page, committed at once: a program's image and what else is loaded

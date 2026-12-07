@@ -7,10 +7,11 @@
  * 8 branch filters, each a filter, its start and its size in the expanded
  * data: in order and apart, unused ones zero and last) and one raw LZMA
  * stream with an end marker (third_party/lzma). The branch filters made the
- * engine's branch targets absolute before compression: xz's ARM64 one an
- * AArch64 engine's BL and ADRP, the ARM and Thumb-2 ones an ARM32 engine's
- * B, BL and BLX (B.W in Thumb-2). Decoding makes them relative again, before
- * the expanded CRC-32 is checked. */
+ * branch targets of the shared code (the engine's and the GL library's)
+ * absolute before compression: xz's ARM64 one AArch64 code's BL and ADRP,
+ * the ARM and Thumb-2 ones ARM32 code's B, BL and BLX (B.W in Thumb-2).
+ * Decoding makes them relative again, before the expanded CRC-32 is
+ * checked. */
 enum {
     BOOT_BUNDLE_MAGIC = 0x5a524f53 /* "SORZ" */,
     BOOT_BUNDLE_VERSION = 3,

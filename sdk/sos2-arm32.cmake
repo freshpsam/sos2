@@ -19,8 +19,6 @@ set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)
 set(SOS2_NATIVE_TARGET TRUE CACHE BOOL "Build for SOS2's native runtime")
 set(SOS2_NATIVE "${SOS2_ROOT}/build/native-toolchain-arm32")
 set(SOS2_LINKER_SCRIPT "${SOS2_ROOT}/sdk/runtime/linker-arm32.ld")
-# ARM32's enums are short; libraries built with 32-bit ones (Mesa) say so.
-set(SOS2_SHORT_ENUMS TRUE)
 set(CMAKE_SYSROOT "${SOS2_NATIVE}/install/arm-none-eabi")
 set(CMAKE_FIND_ROOT_PATH "${CMAKE_SYSROOT}")
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)

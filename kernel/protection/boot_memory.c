@@ -97,7 +97,7 @@ bool phone_browser_arena(const struct platform_devices *d, uintptr_t dtb, uintpt
 bool phone_resource_arena(const struct platform_devices *d, uintptr_t dtb, uintptr_t ks,
                           uintptr_t ke, size_t size, uintptr_t *out) {
     size_t ignored;
-    /* On a megabyte, for the engine's sections (kernel/protection/elf_load.c). */
+    /* On a megabyte, for the shared code's sections (kernel/protection/elf_load.c). */
     uint64_t room = (((uint64_t)size + 4095) & ~4095ull) + 0x100000 - 4096;
     uintptr_t start;
     if (!size || !arena(d, dtb, ks, ke, room, room, &start, &ignored)) return false;
@@ -213,7 +213,7 @@ static void fit_visit(void *context, uint64_t start, uint64_t length) {
 bool boot_memory_resources(const struct platform_devices *d, uintptr_t dtb, uintptr_t ks,
                            uintptr_t ke, size_t size, uintptr_t *out) {
     uint64_t pages = ((uint64_t)size + 4095) & ~4095ull;
-    /* On 2 MiB, for the engine's code (kernel/protection/elf_load.c). */
+    /* On 2 MiB, for the shared code's blocks (kernel/protection/elf_load.c). */
     struct fit_search search = {pages + 0x200000 - 4096, 0, 0};
     if (!size ||
         !free_stretches(d, dtb, ks, ke, (struct memory_region){0, 0}, RESOURCES_LIMIT, fit_visit,

@@ -99,6 +99,8 @@ user window. Each open web page and each running app is one process.
 | | ARM32 | x86 | arm64, x64 |
 | --- | --- | --- | --- |
 | User window | `0x10000000`-`0x40000000` | `0x80000000`-`0xc0000000` | `0x1000000000`-`0x1100000000` |
+| GL library (`USER_LIBRARY_BASE`-`USER_LIBRARY_END`) | `0x10000000`-`0x11000000` | `0x80000000`-`0x81000000` | `0x1000000000`-`0x1010000000` |
+| Program (`USER_IMAGE_BASE`-`USER_IMAGE_END`) | `0x11000000`-`0x18000000` | `0x81000000`-`0x8c000000` | `0x1010000000`-`0x1020000000` |
 | Heap (`USER_HEAP_BASE`-`USER_HEAP_END`) | `0x18000000`-`0x3f000000` | `0x8c000000`-`0xbf000000` | `0x1040000000`-`0x10e0000000` |
 | First thread's stack | 2 MiB | 2 MiB | 4 MiB |
 | Memory quota (`USER_MEMORY_QUOTA`) | 544 MiB | 544 MiB | 1 GiB |
@@ -115,6 +117,7 @@ struct user_start {
     uint32_t cpus;               /* CPUs that run threads */
     uint32_t surface_width, surface_height;
     uint32_t counter_frequency;  /* x64 and x86: the time counter's; 0 on ARM */
+    user_ptr library;            /* the GL library's header, or 0 */
 };
 ```
 
@@ -123,12 +126,22 @@ struct user_start {
   CPU, else one fewer than the CPUs running, since CPU 0 keeps to the
   kernel's services. `counter_frequency` is that of the TSC shifted right
   by `USER_COUNTER_SHIFT`.
+- Every process also maps the system's GL library, `/lib/sos2-gles`, at
+  `USER_LIBRARY_BASE`, and `library` points to its header there; a program
+  that links [`libgles`](#sos2glesh) starts it, others never run it. Its
+  code is shared with every other process; its data is the process's own.
+- A program's thread-local storage leaves `USER_TLS_LIBRARY` (256) bytes
+  next to the thread pointer to the library (from 16 bytes past it on ARM,
+  after the TCB; just below it on x64 and x86) and is aligned to
+  `USER_TLS_ALIGN` (16). The SDK's runtime reserves the bytes and its
+  linker scripts place them and check both; the runtime copies the
+  library's part into every thread.
 - Pages are 4 KiB. A mapping takes RAM only when first touched, zeroed.
   Touching memory with the quota or free RAM spent stops the process, as a
   fault does. Writable memory is never executable in an app.
 - A fault ends the process and nothing else. So does **Close** on the top
   bar. All of the process's files, connections, audio and memory go with it.
-- `USER_ABI_VERSION` (3, with the ELF machine number above it except on
+- `USER_ABI_VERSION` (4, with the ELF machine number above it except on
   ARM32) names this interface. The kernel starts an installed app only if
   it was built for the kernel's own.
 
@@ -416,8 +429,9 @@ Without an audio device a stream plays silently at the same rate, so
 `USER_GPU_ADRENO` (1) on the phones. The other operations carry their
 driver's name: Adreno buffers and checked command jobs
 (`USER_GPU_ADRENO_STATUS` to `USER_GPU_ADRENO_WAIT`, 1-5). They exist for
-Mesa, which the engine links for WebGL; `include/user_abi.h` specifies them
-and [GPU](gpu.md) explains them. Without a GPU they return `USER_ENODEV`.
+Mesa, in the system's GL library, which programs use through
+[`<sos2/gles.h>`](#sos2glesh); `include/user_abi.h` specifies them and
+[GPU](gpu.md) explains them. Without a GPU they return `USER_ENODEV`.
 
 ## System programs
 
@@ -451,7 +465,7 @@ digits and hyphens, also names its profile.
 
 | File | |
 | --- | --- |
-| `app.json` | `{"name": "Calculator"}`: the name under its icon, 1 to 12 printable ASCII characters. Optionally `"libraries": ["terminal"]`, SDK libraries to link: `terminal` (the [terminal](#sos2terminalh)), `mbedtls`, `mbedx509`, `mbedcrypto`, or any other in the SDK's `lib`. |
+| `app.json` | `{"name": "Calculator"}`: the name under its icon, 1 to 12 printable ASCII characters. Optionally `"libraries": ["terminal"]`, SDK libraries to link: `terminal` (the [terminal](#sos2terminalh)), `gles` ([OpenGL ES](#sos2glesh)), `mbedtls`, `mbedx509`, `mbedcrypto`, or any other in the SDK's `lib`. |
 | `icon.txt` | Square pixel art, scaled to 48 × 48. `color <character> <RRGGBB>` lines name the colours, `.` is transparent, `# ` starts a comment, and the other lines are the rows. Their count must divide 48. |
 | `*.c` | The program. Every C file in the directory is compiled, with `-Wall -Wextra -Werror`, together with the desktop's drawing code. |
 
@@ -597,12 +611,43 @@ connections and time stay the C library's and `<sos2.h>`'s.
 | Pixels | `term_display(&width, &height)` and `term_fill(x, y, w, h, rgb)` draw under the cells. |
 | Long work | Between `term_run(1)` and `term_run(0)` Ctrl-C sets `term_stop`; call `term_poll()` now and then to show output and read input. |
 
+## `<sos2/gles.h>`
+
+OpenGL ES and EGL 1.5 from the system's GL library, Mesa's
+([GPU](gpu.md#the-gl-library)), with `"libraries": ["gles"]`: the Adreno on
+the phones (OpenGL ES 3.0), elsewhere softpipe on the CPU (OpenGL ES 3.1).
+The header brings in Khronos's `<EGL/egl.h>`, `<EGL/eglext.h>` and
+`<GLES3/gl32.h>`; every EGL 1.5 and OpenGL ES 3.2 function links, and
+`eglGetProcAddress` gives the extensions'. A function the context's version
+lacks fails with a GL error.
+
+There is no window to draw into. An app draws offscreen and shows the
+frame on its surface:
+
+1. `eglGetDisplay(EGL_DEFAULT_DISPLAY)` and `eglInitialize`: the GPU's
+   display, or softpipe's where there is no GPU.
+2. A context from `eglChooseConfig` (`EGL_RENDERABLE_TYPE`
+   `EGL_OPENGL_ES3_BIT`), made current with `EGL_NO_SURFACE` for both
+   surfaces.
+3. A framebuffer object with a `GL_RGBA8` renderbuffer the surface's size,
+   drawn as usual.
+4. `sos2_gles_read(pixels, width, height)` reads it into an app's pixel
+   buffer, rows top first, each pixel `0x00rrggbb`: what
+   `sos2_surface_present` takes. 0, or `-EIO` when GL refused the read.
+
+A context and its framebuffer cost a few MiB of the process's memory (with
+a 256 × 256 one, the app included: about 6 MiB on the Nexus 5's Adreno, 8
+on ARM32's softpipe, 11 on 64-bit softpipe). Each thread makes its own context
+current, as EGL has it. Softpipe interprets shaders: see
+[GPU](gpu.md#webgl) for what it and the Adrenos manage.
+
 ## The C library
 
 Newlib's C library and `libm` are there whole: `stdio`, `stdlib`, `string`,
 `math`, `time` and the rest. The SDK adds this POSIX subset. It is a source
 interface, not Linux's ABI: there are no processes to start, no signals, no
-pipes, no sockets and no dynamic loading (`dlopen` always fails).
+pipes, no sockets and no dynamic loading (`dlopen` always fails): the
+system's GL library is the one shared library, and `libgles` reaches it.
 
 | Area | Works | Notes |
 | --- | --- | --- |
@@ -619,9 +664,10 @@ app builder compiles C sources only.
 
 ## `<sos2/system.h>`
 
-What the engine, the updater and libraries such as Mesa and SQLite use
-beneath the C library. An app has no use for it unless it brings such a
-library. Its functions follow `<sos2.h>`'s rules.
+What the engine, the updater and libraries such as Mesa (through the GL
+library's imports) and SQLite use beneath the C library. An app has no use
+for it unless it brings such a library. Its functions follow `<sos2.h>`'s
+rules.
 
 | Function | |
 | --- | --- |

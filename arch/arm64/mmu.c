@@ -19,8 +19,8 @@
  * write-back attributes. Scanout and DMA remain non-cacheable. The
  * allocator's free pages are non-cacheable; transitions happen only while no
  * CPU can execute the owning address space. No device uses user pages as DMA.
- * The shared engine is mapped with 2 MiB level 2 blocks, as arch/arm32/mmu.c
- * maps it with sections.
+ * The shared blocks are mapped with 2 MiB level 2 blocks, as arch/arm32/mmu.c
+ * maps them with sections.
  * Translation tables are cached and walked through the caches (TCR_EL1's
  * IRGN0/ORGN0 write-back, inner shareable), which keeps walks coherent with
  * the stores that change tables; uncached walks cost every TLB miss up to
@@ -391,75 +391,25 @@ bool vm_init(const struct platform_devices *d, uintptr_t dtb) {
     return enable_translation(false);
 }
 
-static uintptr_t shared_base;
-static unsigned shared_pages, shared_users;
-static bool shared_adopted; /* The resources' own pages */
+/* The shared blocks' side here (include/vm.h): a block's pages have a
+ * cached kernel alias while it owns them, and its new code reaches the point
+ * of coherency; the epoch has every CPU invalidate its instruction cache
+ * before running a space again. */
+const unsigned vm_large_pages = BLOCK_PAGES;
 
-static bool shared_page(uintptr_t physical) {
-    return shared_pages && physical - shared_base < (uintptr_t)shared_pages * PAGE_SIZE;
-}
-
-/* The block holds the engine's code. The service worker builds and frees it,
- * yielding every 64 KiB so the desktop keeps running meanwhile. */
-void *vm_shared_create(unsigned pages) {
-    if (shared_pages || !pages) return 0;
-    /* Aligned for blocks; unaligned takes 4 KiB pages. */
-    unsigned char *block = pages_reserve(pages, BLOCK_PAGES);
-    if (!block) block = pages_reserve(pages, 1);
-    if (!block) return 0;
+void vm_arch_shared_own(uintptr_t base, unsigned pages, bool owned) {
     for (unsigned i = 0; i < pages; ++i) {
-        user_alias((uintptr_t)block + (uintptr_t)i * PAGE_SIZE, true);
-        memset(block + (size_t)i * PAGE_SIZE, 0, PAGE_SIZE);
+        user_alias(base + (uintptr_t)i * PAGE_SIZE, owned);
         if ((i & 15) == 15) kernel_io_wait();
     }
-    shared_base = (uintptr_t)block;
-    shared_pages = pages;
-    return block;
 }
 
-void vm_shared_publish(void) {
-    /* Publish to the point of coherency; the epoch makes every CPU invalidate
-     * its instruction cache before running a space again. */
-    for (unsigned i = 0; i < shared_pages; ++i) {
-        clean_user_page(shared_base + (uintptr_t)i * PAGE_SIZE);
+void vm_arch_shared_publish(uintptr_t base, unsigned pages) {
+    for (unsigned i = 0; i < pages; ++i) {
+        clean_user_page(base + (uintptr_t)i * PAGE_SIZE);
         if ((i & 15) == 15) kernel_io_wait();
     }
     epoch_advance();
-}
-
-bool vm_shared_adopt(const void *data, unsigned pages) {
-    uintptr_t base = (uintptr_t)data, start = runtime_files_base();
-    uint32_t size = runtime_files_size();
-    if (shared_pages || !pages || !size || (base & (L3_SPAN - 1)) || base < start ||
-        base - start > size || pages > (size - (base - start)) / PAGE_SIZE)
-        return false;
-    /* The resources are cached and were cleaned to the point of coherency as
-     * they arrived (vm_init); the epoch has every CPU invalidate its
-     * instruction cache before running them. */
-    shared_base = base;
-    shared_pages = pages;
-    shared_adopted = true;
-    epoch_advance();
-    return true;
-}
-
-bool vm_shared_active(void) { return shared_pages != 0; }
-
-void vm_shared_trim(void) {
-    if (!shared_pages || shared_users) return;
-    if (shared_adopted) {
-        shared_adopted = false;
-        shared_base = 0;
-        shared_pages = 0;
-        return;
-    }
-    for (unsigned i = 0; i < shared_pages; ++i) {
-        user_alias(shared_base + (uintptr_t)i * PAGE_SIZE, false);
-        if ((i & 15) == 15) kernel_io_wait();
-    }
-    if (!pages_free((void *)shared_base, shared_pages)) panic("shared block ownership corrupt");
-    shared_base = 0;
-    shared_pages = 0;
 }
 
 bool vm_create(struct vm_space *s) {
@@ -544,7 +494,7 @@ void vm_destroy(struct vm_space *s) {
                     if ((table[k] & 3) == DESCRIPTOR || (table[k] & ~ADDRESS) == FREEING) {
                         uintptr_t physical = table[k] & ADDRESS;
                         table[k] = 0;
-                        if (!shared_page(physical)) free_user_page(physical);
+                        if (!vm_shared_page(physical)) free_user_page(physical);
                         if ((++freed & 15) == 0) kernel_io_wait();
                     }
                 vm_cpu_free(table, 1);
@@ -553,11 +503,7 @@ void vm_destroy(struct vm_space *s) {
         }
         vm_cpu_free(s->root, 1);
         epoch_advance();
-        if (s->shared) {
-            if (!shared_users) panic("shared page block reference count");
-            --shared_users;
-            vm_shared_trim();
-        }
+        vm_shared_release(s);
     }
     *s = (struct vm_space){0};
 }
@@ -606,13 +552,13 @@ bool vm_map(struct vm_space *s, user_ptr address, unsigned permissions) {
     return true;
 }
 
-unsigned vm_map_shared(struct vm_space *s, user_ptr address, unsigned page, unsigned count,
-                       unsigned permissions) {
+unsigned vm_map_shared(struct vm_space *s, unsigned block, user_ptr address, unsigned page,
+                       unsigned count, unsigned permissions) {
+    uintptr_t physical;
     if (!s->root || (address & (PAGE_SIZE - 1)) || address < USER_BASE || address >= USER_END ||
-        !count || page >= shared_pages || count > shared_pages - page ||
-        !(permissions & VM_READ) || (permissions & ~(VM_READ | VM_EXEC)))
+        !vm_shared_range(block, page, count, &physical) || !(permissions & VM_READ) ||
+        (permissions & ~(VM_READ | VM_EXEC)))
         return 0;
-    uintptr_t physical = shared_base + (uintptr_t)page * PAGE_SIZE;
     pte_t entry = user_entry(physical, permissions);
     unsigned mapped = 1;
     pte_t *level2 = next_table(&s->root[index_at(address, 1)], true, PXN_TABLE);
@@ -627,10 +573,7 @@ unsigned vm_map_shared(struct vm_space *s, user_ptr address, unsigned page, unsi
         if (!table || table[index_at(address, 3)]) return 0;
         table[index_at(address, 3)] = entry;
     }
-    if (!s->shared) {
-        s->shared = true;
-        ++shared_users;
-    }
+    vm_shared_use(s, block);
     return mapped;
 }
 
@@ -722,7 +665,7 @@ bool vm_protect(struct vm_space *s, user_ptr address, unsigned permissions) {
     }
     if ((*pte & 3) != DESCRIPTOR) return false;
     uintptr_t physical = *pte & ADDRESS;
-    if (shared_page(physical)) return false;
+    if (vm_shared_page(physical)) return false;
     if (permissions & VM_EXEC) clean_user_page(physical);
     *pte = user_entry(physical, permissions);
     epoch_advance();
@@ -736,7 +679,7 @@ bool vm_clear(struct vm_space *s, user_ptr address) {
     pte_t *pte = &table[index_at(address, 3)], entry = *pte;
     if (lazy(entry)) return true;
     uintptr_t physical = entry & ADDRESS;
-    if ((entry & 3) != DESCRIPTOR || shared_page(physical)) return false;
+    if ((entry & 3) != DESCRIPTOR || vm_shared_page(physical)) return false;
     /* The page goes back to the pool; the next touch commits a new one. */
     *pte = lazy_entry(entry_permissions(entry));
     free_user_page(physical);
@@ -797,7 +740,7 @@ bool vm_release(struct vm_space *s, user_ptr address, unsigned count) {
     for (unsigned i = 0; i < count; ++i) {
         user_ptr at = address + (user_ptr)i * PAGE_SIZE;
         pte_t *table = user_table(s, at), pte = table ? table[index_at(at, 3)] : 0;
-        if (!lazy(pte) && ((pte & 3) != DESCRIPTOR || shared_page(pte & ADDRESS))) return false;
+        if (!lazy(pte) && ((pte & 3) != DESCRIPTOR || vm_shared_page(pte & ADDRESS))) return false;
     }
     for (unsigned i = 0; i < count; ++i) {
         user_ptr at = address + (user_ptr)i * PAGE_SIZE;
@@ -911,7 +854,7 @@ bool vm_unmap_begin(struct vm_space *s, user_ptr address, unsigned count) {
         if (!table) return false;
         for (unsigned i = 0; i < n / PAGE_SIZE; ++i) {
             pte_t pte = table[index_at(at, 3) + i];
-            if (!lazy(pte) && ((pte & 3) != DESCRIPTOR || shared_page(pte & ADDRESS)))
+            if (!lazy(pte) && ((pte & 3) != DESCRIPTOR || vm_shared_page(pte & ADDRESS)))
                 return false;
         }
     }

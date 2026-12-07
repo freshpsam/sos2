@@ -46,11 +46,11 @@ PAGE_SIZE = 2048
 # byte; the kernel accepts lc+lp <= 3 and sizes the dictionary to the whole
 # output. lp=1 suits the engine's 2- and 4-byte instructions: LZMA's default
 # lc=3, lp=0 makes the resources about 0.5% larger.
-# The engine's code goes through branch filters first, which make each call's
-# target absolute, so that calls to one function repeat: xz's ARM64 filter
-# for an AArch64 engine, about 7% smaller compressed, and for an ARM32
-# engine, mostly Thumb-2 with ARM libraries, an ARM and a Thumb-2 filter over
-# each instruction set's ranges, about 9%. The header names up to
+# The shared code of the engine and the GL library goes through branch filters
+# first, which make each call's target absolute, so that calls to one function
+# repeat: xz's ARM64 filter for AArch64 code, about 7% smaller compressed, and
+# for ARM32 code, mostly Thumb-2 with ARM libraries, an ARM and a Thumb-2
+# filter over each instruction set's ranges, about 9%. The header names up to
 # SORZ_RANGES filters with their ranges of the expanded data, which the
 # kernel converts back.
 LZMA_FILTERS = [{'id': lzma.FILTER_LZMA1, 'preset': 9 | lzma.PRESET_EXTREME,
@@ -349,13 +349,11 @@ def thumb_branches(data,position,encode):
 BRANCH_FILTERS={SORZ_FILTER_ARM64:arm64_branches,SORZ_FILTER_ARM:arm_branches,SORZ_FILTER_THUMB:thumb_branches}
 
 
-def arm32_ranges(program,offset):
-    """An ARM32 engine's code by instruction set, as filter ranges of the
-    expanded data, where the program starts at offset: its executable segment
-    in 4 KiB blocks, ARM where at least 40% of the words carry ARM's always
-    condition, Thumb-2 elsewhere, the shortest stretches given to their
-    neighbours until SORZ_RANGES remain. Every choice decodes; a poor one only
-    compresses worse."""
+def arm32_runs(program,offset):
+    """An ARM32 program's code by instruction set, as runs [filter, start,
+    end] of the expanded data, where the program starts at offset: its
+    executable segment in 4 KiB blocks, ARM where at least 40% of the words
+    carry ARM's always condition, Thumb-2 elsewhere."""
     phoff,=struct.unpack_from('<I',program,28);size,count=struct.unpack_from('<2H',program,42)
     if size!=32 or phoff+32*count>len(program):return []
     code=[(start,start+length) for kind,start,_,_,length,_,flags,_ in
@@ -368,27 +366,34 @@ def arm32_ranges(program,offset):
     for block in range(start,end,4096):
         words=condition[(block-start)//4:(block-start)//4+1024]
         kind=SORZ_FILTER_ARM if 10*sum(words)>=4*len(words) else SORZ_FILTER_THUMB
-        if runs and runs[-1][0]==kind:runs[-1][2]=min(end,block+4096)
-        else:runs.append([kind,block,min(end,block+4096)])
-    while len(runs)>SORZ_RANGES:
-        i=min(range(len(runs)),key=lambda i:runs[i][2]-runs[i][1])
-        if i==0:runs[1][1]=runs[0][1];del runs[0]
-        elif i==len(runs)-1:runs[i-1][2]=runs[i][2];del runs[i]
-        else:runs[i-1][2]=runs[i+1][2];del runs[i:i+2]
-    return [(kind,offset+first,last-first) for kind,first,last in runs]
+        if runs and runs[-1][0]==kind:runs[-1][2]=offset+min(end,block+4096)
+        else:runs.append([kind,offset+block,offset+min(end,block+4096)])
+    return runs
 
 
 def branch_filters(data):
-    """The branch filters for a SORB, as (filter, start, length): its engine's
-    code, by instruction set."""
+    """The branch filters for a SORB, as (filter, start, length): the shared
+    code (runtime_bundle.SHARED_CODE) by instruction set, AArch64's whole,
+    ARM32's in runs, the shortest of which go to their neighbours in the same
+    program until SORZ_RANGES remain. Every choice decodes; a poor one only
+    compresses worse."""
+    programs=[]
     for i in range(struct.unpack_from('<I',data,12)[0]):
         name,offset,size=struct.unpack_from('<128sII',data,16+i*136)
         program=data[offset:offset+size]
-        if name.split(b'\0',1)[0]!=b'/bin/sos2-browser' or size<52:continue
+        if name.split(b'\0',1)[0] not in runtime_bundle.SHARED_CODE or size<52:continue
         machine,=struct.unpack_from('<H',program,18)
-        if program[:7]==b'\x7fELF\x02\x01\x01' and machine==183:return [(SORZ_FILTER_ARM64,offset,size//4*4)]
-        if program[:7]==b'\x7fELF\x01\x01\x01' and machine==40:return arm32_ranges(program,offset)
-    return []
+        if program[:7]==b'\x7fELF\x02\x01\x01' and machine==183:programs.append([[SORZ_FILTER_ARM64,offset,offset+size//4*4]])
+        if program[:7]==b'\x7fELF\x01\x01\x01' and machine==40:programs.append(arm32_runs(program,offset))
+    while sum(map(len,programs))>SORZ_RANGES:
+        shortest=min(((runs,i) for runs in programs if len(runs)>1 for i in range(len(runs))),
+                     key=lambda c:c[0][c[1]][2]-c[0][c[1]][1],default=None)
+        if not shortest:break
+        runs,i=shortest
+        if i==0:runs[1][1]=runs[0][1];del runs[0]
+        elif i==len(runs)-1:runs[i-1][2]=runs[i][2];del runs[i]
+        else:runs[i-1][2]=runs[i+1][2];del runs[i:i+2]
+    return sorted(((kind,first,last-first) for runs in programs for kind,first,last in runs),key=lambda f:f[1])
 
 
 def filters_valid(filters,expanded):
@@ -558,7 +563,8 @@ def resource_bundle(data,extra_files=None,ram_only=False,release=None,strip_apps
         raise PackagingError('input bundle already names a release')
     if ram_only:files[b'/system/storage-mode']=b'RAM1'
     if release is not None:files[b'/system/release']=validate_release(release)
-    static_executable(files.get(b'/bin/sos2-browser',b''),ELF_ARM32,'/bin/sos2-browser','run make engine')
+    for name in runtime_bundle.SHARED_CODE:
+        static_executable(files.get(name,b''),ELF_ARM32,name.decode(),'run make engine')
     if extra_files:
         for name,content in extra_files.items():
             radio=name==b'/system/wifi-profile' or re.fullmatch(rb'/firmware/wcnss/(?:wcnss\.(?:mdt|b[0-9]{2})|WCNSS_qcom_wlan_nv\.bin)',name)
@@ -592,10 +598,10 @@ def sorb(files):
 
 def sorz(data):
     """The SORZ v3 ramdisk for an expanded SORB, checked by decoding it again;
-    the engine's code goes through the branch filters."""
+    the shared code goes through the branch filters."""
     filters=branch_filters(data)
     if not filters_valid(filters,len(data)) or len(filters)>SORZ_RANGES:
-        raise PackagingError('invalid branch filter ranges for the engine')
+        raise PackagingError('invalid branch filter ranges for the shared code')
     compressed=lzma.compress(apply_filters(data,filters,True),format=lzma.FORMAT_RAW,filters=LZMA_FILTERS)
     ranges=[value for branch_filter in filters for value in branch_filter]
     header=struct.pack(f'<8I{3*SORZ_RANGES}I',SORZ_MAGIC,SORZ_VERSION,SORZ_HEADER,len(compressed),len(data),

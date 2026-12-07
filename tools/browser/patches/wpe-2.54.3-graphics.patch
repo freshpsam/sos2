@@ -4,8 +4,8 @@ Painting, compositing and text on SOS2.
   lanes are long and SOS2's int32_t is int.
 - WebKit's own GPU painting and compositing are built (WebCore's layer
   rules follow Coordinated Graphics) but never run: Skia's GL interface comes
-  from the statically linked Mesa's EGL so that they link, and WebCore
-  paints the scrollbars (no scrolling thread).
+  from the system GL library's EGL (through the SDK's libgles) so that they
+  link, and WebCore paints the scrollbars (no scrolling thread).
 - Filters: wide Gaussian blurs run on a reduced copy (YouTube's poster blur
   took 250 ms on the Nexus 5), and NEON blends never read or write past
   their pixel buffers.
@@ -18,9 +18,10 @@ Painting, compositing and text on SOS2.
   cluster (emoji first where asked), supplementary characters shaped by
   HarfBuzz, and emoji pages resolved character by character.
 - WebGL: ANGLE's OpenGL ES backend on the phones' Adrenos (freedreno
-  through SOS2's render node) when the kernel offers them, else on the
-  statically linked Mesa's software device (softpipe). ANGLE takes SOS2 for Linux
-  without a loader (Mesa's eglGetProcAddress), futexes, signals or uname.
+  through SOS2's render node) when the kernel offers them, else on Mesa's
+  software device (softpipe), both in the system's GL library. ANGLE takes
+  SOS2 for Linux without a loader (the library's eglGetProcAddress), futexes,
+  signals or uname.
   Multisampled renderbuffers, which ES 3.0 and so WebGL 2 require, are
   stored single-sampled. The canvas paints into its layer from pixels read
   back, as a 2D canvas does.
@@ -213,8 +214,8 @@ Painting, compositing and text on SOS2.
  
 -#include <dlfcn.h>
 +#if defined(__sos2__)
-+// SOS2 programs are static, with Mesa's EGL linked in: its eglGetProcAddress
-+// resolves EGL and GL names alike.
++// SOS2 programs are static, with the system GL library's EGL linked in
++// (libgles): its eglGetProcAddress resolves EGL and GL names alike.
 +extern "C" __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *procname);
 +#else
 +#    include <dlfcn.h>
@@ -727,7 +728,7 @@ Painting, compositing and text on SOS2.
  #if USE(LIBEPOXY)
          GrGLInterfaces::MakeEpoxyEGL()
 +#elif OS(SOS2)
-+        // Mesa is linked statically: its EGL resolves every GLES entry point.
++        // The system GL library's EGL (libgles) resolves every GLES entry point.
 +        GrGLMakeAssembledGLESInterface(nullptr, [](void*, const char* name) -> GrGLFuncPtr {
 +            return eglGetProcAddress(name);
 +        })

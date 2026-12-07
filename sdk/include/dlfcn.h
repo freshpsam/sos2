@@ -2,7 +2,9 @@
 #define SOS2_DLFCN_H
 /* SOS2 programs are static: there is no dynamic loader. dlopen always fails
  * and dlsym finds nothing, so code that probes for optional libraries falls
- * back to what it was linked with. */
+ * back to what it was linked with. The one shared library, the system's GL
+ * library, is mapped by the kernel and reached through libgles
+ * (<sos2/gles.h>). */
 #ifdef __cplusplus
 extern "C" {
 #endif

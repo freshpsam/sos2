@@ -142,7 +142,7 @@ def tablet_resources(bundle, release, touch=None, wifi=None, profile=None):
     files = resources.bundle_files(bundle)
     if b'/system/wifi-profile' in files:
         raise PackagingError('input bundle already contains a Wi-Fi profile; supply it with --wifi-profile')
-    for name in (b'/bin/sos2-updater', b'/bin/sos2-filer', b'/bin/sos2-browser'):
+    for name in (b'/bin/sos2-updater', b'/bin/sos2-filer', *resources.runtime_bundle.SHARED_CODE):
         resources.static_executable(files.get(name, b''), resources.ELF_ARM64, name.decode(),
                                     'run make ARCH=arm64 engine')
     packages = resources.app_packages(files, elf=resources.ELF_ARM64)

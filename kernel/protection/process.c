@@ -222,6 +222,9 @@ extern char __image_start[], __image_end[];
  * tiers without rebuilding it. */
 static char engine_options[USER_START_OPTIONS_MAX];
 static const char browser_program[] = "/bin/sos2-browser";
+/* The GL library (sdk/gles), which every process maps; programs that link
+ * libgles use it. */
+static const char gl_library[] = "/lib/sos2-gles";
 
 /* The CPUs that run threads: CPU 0 keeps to the kernel's services when
  * others run. */
@@ -270,9 +273,15 @@ static bool spawn(struct process *p, uint32_t pid, const struct app *app) {
     unsigned char *read = 0;
     unsigned read_pages = 0;
     if (!program && !app_store_program(app, &read, &read_pages, &image, &size)) goto failed;
-    bool loaded = elf_load(&p->space, image, size, !app, &entry);
+    bool loaded = elf_load(&p->space, image, size, app ? ELF_APP : ELF_ENGINE, &entry);
     if (read) vm_cpu_free(read, read_pages);
     if (!loaded) goto failed;
+    const struct runtime_file *library = runtime_file_find(gl_library);
+    /* The library's entry is its header (sdk/runtime/library.h). */
+    user_ptr header = 0;
+    if (library &&
+        !elf_load(&p->space, runtime_file_data(library), library->size, ELF_LIBRARY, &header))
+        goto failed;
     /* The stack takes its pages as it grows into them. */
     user_ptr bottom = USER_STACK_BOTTOM, top = USER_STACK_TOP;
     if (!vm_reserve(&p->space, bottom, (unsigned)((top - bottom) / PAGE_SIZE), VM_READ | VM_WRITE))
@@ -283,6 +292,7 @@ static bool spawn(struct process *p, uint32_t pid, const struct app *app) {
                                .cpus = thread_cpus(),
                                .surface_width = page_host_surface_width(),
                                .surface_height = USER_SURFACE_HEIGHT,
+                               .library = header,
 #if defined(__x86_64__) || defined(__i386__)
                                /* x86 user code cannot read the counter's. */
                                .counter_frequency = arch_counter_frequency()

@@ -34,24 +34,46 @@ def code_alignment(program):
     return 0x100000 if machine == 40 else 0x200000
 
 
+# The executables whose code every process of a kind shares: the engine's and
+# the GL library's (kernel/protection/elf_load.c).
+SHARED_CODE = (b'/bin/sos2-browser', b'/lib/sos2-gles')
+
+
 def sorb(files):
-    """A SORB of these files (guest paths, as bytes, to contents) in their
-    order, each page-aligned after the table, as the kernel reads it
-    (kernel/protection/runtime_files.c), and the engine's code on a megabyte
-    (2 MiB for a 64-bit engine), as the kernels place the whole
-    (phone_resource_arena, boot_memory_resources) and QEMU loads its -initrd,
-    so that pages map it in place (kernel/protection/elf_load.c)."""
+    """A SORB of these files (guest paths, as bytes, to contents), its table
+    in their order, each file page-aligned after it, as the kernel reads it
+    (kernel/protection/runtime_files.c). The shared code of the engine and
+    the GL library lies on a megabyte (2 MiB for 64-bit code and x86), as the
+    kernels place the whole (phone_resource_arena, boot_memory_resources) and
+    QEMU loads its -initrd, so that processes map it in place
+    (kernel/protection/elf_load.c); other files fill the gaps before it, as
+    the whole stays in memory."""
     if not 0 < len(files) <= 128:
         raise ValueError('a resource bundle holds 1 to 128 files')
-    table = bytearray()
     payload = bytearray((16 + 136 * len(files) + 4095) & ~4095)
-    for name, data in files.items():
-        code = code_offset(data) if name == b'/bin/sos2-browser' else None
-        if code is not None:
-            payload += bytes(-(len(payload) + code) % code_alignment(data))
-        table += struct.pack('<128sII', name, len(payload), len(data))
-        payload += data
-        payload += bytes(-len(payload) % 4096)
+    offsets = {}
+
+    def place(name):
+        offsets[name] = len(payload)
+        payload.extend(files[name])
+        payload.extend(bytes(-len(payload) % 4096))
+
+    shared = [name for name in files if name in SHARED_CODE and code_offset(files[name]) is not None]
+    rest = [name for name in files if name not in shared]
+    for name in shared:
+        data = files[name]
+        gap = -(len(payload) + code_offset(data)) % code_alignment(data)
+        for other in sorted(rest, key=lambda other: -len(files[other])):
+            size = (len(files[other]) + 4095) & ~4095
+            if size <= gap:
+                place(other)
+                rest.remove(other)
+                gap -= size
+        payload.extend(bytes(gap))
+        place(name)
+    for name in rest:
+        place(name)
+    table = b''.join(struct.pack('<128sII', name, offsets[name], len(files[name])) for name in files)
     payload[:16] = struct.pack('<IIII', 0x42524f53, 1, len(payload), len(files))  # b'SORB'
     payload[16:16+len(table)] = table
     return bytes(payload)

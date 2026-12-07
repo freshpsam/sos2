@@ -12,6 +12,7 @@ from pathlib import Path
 import arch
 from build_native_runtime import ROOT, SYSROOT
 from host_tools import find_tool
+import build_native_gles as gles
 import build_native_mesa as mesa
 from native_sources import apply_patch, copy_if_changed, digest, download, run_logged, source_tree
 
@@ -97,8 +98,8 @@ def configure():
         options[option]=tool
     unifdef=find_tool('UNIFDEF','unifdef')
     if unifdef:options.update(USE_SYSTEM_UNIFDEF='ON',UNIFDEF_EXECUTABLE=unifdef)
-    # WebGL links Mesa and the libdrm shim.
-    options.update(SOS2_MESA_LIBRARIES=';'.join(map(str,mesa.libraries())))
+    # WebGL links libgles, the GL library's stubs.
+    options.update(SOS2_GLES_LIBRARY=str(gles.LIBRARY))
     signature=hashlib.sha256((json.dumps([options,arch.prefix()])+digest(arch.CMAKE_TOOLCHAIN)).encode()).hexdigest()
     destination=BASE/'webcore-build'
     # Generated header copies outlive CMake's cache, and stale ones from
@@ -123,7 +124,7 @@ def pack_web():
     executable=BASE/'sos2-browser.elf'
     subprocess.run([arch.tool('strip'),'--strip-unneeded','-o',str(executable),str(linked)],check=True)
     # Web documents and assets live on the private writable disk, never here.
-    files={'/bin/sos2-browser':executable,'/fonts/LICENSE':fonts/'LICENSE'}
+    files={'/bin/sos2-browser':executable,'/lib/sos2-gles':gles.STRIPPED,'/fonts/LICENSE':fonts/'LICENSE'}
     roots=ROOT/'third_party/ca-certificates/mozilla.pem'
     if digest(roots)!='427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285':raise RuntimeError('Unexpected Mozilla trust bundle digest')
     # Web content and runtime configuration cannot change trust anchors. The
@@ -159,7 +160,7 @@ def main():
     try:
         if args.command=='fetch':fetch()
         else:
-            mesa.build(args.jobs);configure()
+            mesa.build(args.jobs);gles.build();configure()
             run(['cmake','--build',str(BASE/'webcore-build'),'--target','sos2-browser','-j',str(args.jobs)],'webcore-build')
             pack_web()
     except (OSError,RuntimeError) as error:parser.exit(1,str(error)+'\n')

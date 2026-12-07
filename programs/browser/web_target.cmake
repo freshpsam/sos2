@@ -19,14 +19,10 @@ foreach (library avcodec swscale swresample avutil)
     find_library(SOS2_FFMPEG_${library} ${library} REQUIRED)
     target_link_libraries(sos2-browser PRIVATE "${SOS2_FFMPEG_${library}}")
 endforeach ()
-# WebGL (WebCore/platform/graphics/sos2/GraphicsContextGLSOS2.cpp): Mesa's
-# EGL and OpenGL ES with the SOS2 libdrm shim, built by
-# tools/build_native_mesa.py with 32-bit enums, which the GL interfaces never
-# pass (ARM32's own enums are short; arm64 has only 32-bit ones).
-target_link_libraries(sos2-browser PRIVATE -Wl,--start-group ${SOS2_MESA_LIBRARIES} -Wl,--end-group)
-if (SOS2_SHORT_ENUMS)
-    target_link_libraries(sos2-browser PRIVATE -Wl,--no-enum-size-warning)
-endif ()
+# WebGL (WebCore/platform/graphics/sos2/GraphicsContextGLSOS2.cpp): EGL and
+# OpenGL ES from the system's GL library, /lib/sos2-gles, through libgles
+# (tools/build_native_gles.py).
+target_link_libraries(sos2-browser PRIVATE "${SOS2_GLES_LIBRARY}")
 target_include_directories(sos2-browser PRIVATE ${WebCore_PRIVATE_INCLUDE_DIRECTORIES} ${WebCore_INCLUDE_DIRECTORIES})
 target_compile_definitions(sos2-browser PRIVATE BUILDING_WEBKIT=1)
 set_target_properties(sos2-browser PROPERTIES SUFFIX ".elf")
@@ -37,4 +33,4 @@ target_link_options(sos2-browser PRIVATE "-Wl,-Map,${CMAKE_BINARY_DIR}/bin/sos2-
 set_property(TARGET sos2-browser APPEND PROPERTY LINK_DEPENDS
     "${SOS2_NATIVE}/sdk/libsos2.a" "${SOS2_LINKER_SCRIPT}"
     "${CMAKE_SYSROOT}/lib/libc.a" "${CMAKE_SYSROOT}/lib/libm.a"
-    "${CMAKE_SYSROOT}/lib/libstdc++.a" ${SOS2_MESA_LIBRARIES})
+    "${CMAKE_SYSROOT}/lib/libstdc++.a" "${SOS2_GLES_LIBRARY}")

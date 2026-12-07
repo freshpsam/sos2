@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build Mesa's EGL, OpenGL ES and its Gallium drivers as static archives for
-SOS2 pages' WebGL: softpipe, the CPU renderer, and on ARM32 freedreno for the
-phones' Adreno 3xx, with the libdrm shim (sdk/drm) that serves its msm render
-node over SYS_GPU."""
+the system's GL library (tools/build_native_gles.py): softpipe, the CPU
+renderer, and on ARM32 freedreno for the phones' Adreno 3xx, with the libdrm
+shim (sdk/drm) that serves its msm render node over SYS_GPU."""
 import argparse
 import hashlib
 import json
@@ -34,6 +34,8 @@ OPTIONS = [
     '-Dexpat=disabled', '-Dxmlconfig=disabled', '-Dvalgrind=disabled', '-Dlibunwind=disabled',
     '-Dlmsensors=disabled', '-Dandroid-libbacktrace=disabled', '-Dperfetto=false', '-Dbuild-tests=false',
     '-Dtools=', '-Dhtml-docs=disabled',
+    # Nothing unwinds through the GL library (sdk/gles/library_cxx.cpp).
+    '-Dcpp_eh=none',
 ]
 
 
@@ -43,14 +45,14 @@ def compile_flags(cxx=False):
     enum types, so programs may mix either size. On x64, Mesa's C++ reads
     its thread_local GL context (statically initialized) without TLS-init
     wrappers: their undefined weak calls would resolve to address 0, out of a
-    call's reach from the engine at 0x1010000000."""
+    call's reach from the GL library at 0x1000000000."""
     return [*CPU, *(['-fno-short-enums'] if arch.SHORT_ENUMS else []),
             *(['-fno-extern-tls-init'] if cxx and arch.X64 else []), '-DEGL_NO_PLATFORM_SPECIFIC_TYPES',
             '-ffunction-sections', '-fdata-sections', *sdk_includes(cxx)]
 
 
 def libraries():
-    """Static archives a GLES program links, inside one group."""
+    """The static archives the GL library links, inside one group."""
     return [BUILD/'src/egl/libEGL.a', BUILD/'src/mesa/glapi/es2api/libGLESv2.a',
             BUILD/'src/gallium/targets/dri'/('libgallium-'+RECORDS['mesa']['version']+'.a'), SHIM/'libdrm.a']
 

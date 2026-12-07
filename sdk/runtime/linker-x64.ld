@@ -42,18 +42,27 @@ SECTIONS
         KEEP(*(.fini_array))
         __fini_array_end = .;
     } :data
-    .tdata : {
+    /* The last USER_TLS_LIBRARY (256) bytes, next to the thread pointer, are
+     * the GL library's (include/user_abi.h), the runtime's .sos2.library_tls
+     * (threads.c); the program's own TLS lies below them. Both are aligned
+     * to USER_TLS_ALIGN (16), so their offsets from the thread pointer
+     * agree. */
+    .tdata : ALIGN(16) {
         __tls_start = .;
         *(.tdata .tdata.*)
         __tls_data_end = .;
     } :data :tls
     .tbss (NOLOAD) : {
         *(.tbss .tbss.*)
+        . = ALIGN(16);
+        __tls_library = .;
+        KEEP(*(.sos2.library_tls))
         __tls_end = .;
     } :data :tls
-    /* The TLS segment's own alignment, to which ld rounds the block when it
-     * computes offsets from the thread pointer (variant 2). */
-    __tls_align = MAX(1, MAX(ALIGNOF(.tdata), ALIGNOF(.tbss)));
+    /* ld rounds the block to the TLS segment's alignment when it computes
+     * offsets from the thread pointer (variant 2), the runtime to 16. */
+    ASSERT(MAX(ALIGNOF(.tdata), ALIGNOF(.tbss)) <= 16, "Thread-local data aligned beyond USER_TLS_ALIGN")
+    ASSERT(__tls_end - __tls_library == 256, "No GL library TLS reserve: link libsos2.a whole")
     . = __tls_end;
     .bss (NOLOAD) : { *(.bss .bss.* COMMON) } :data
     ASSERT(. < 0x1020000000, "Native program exceeds image window")

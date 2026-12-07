@@ -66,11 +66,15 @@ editor, `/bin/sos2-filer`.
   except the scheduler's and the page allocator's, which every CPU uses
   under their locks, and the audio mixer's and network stack's, which only
   CPU 0 uses. On x64 and x86 all RAM is write-back ([x64](x64.md#memory)).
-- The engine's code and constants load once and are shared by every page:
+- The engine's code and constants load once and are shared by every page,
+  and so are those of the GL library, `/lib/sos2-gles`, which every process
+  maps below its program for OpenGL ES ([GPU](gpu.md#the-gl-library)):
   mapped where the packager aligned them in the resources
-  (`tools/package_redmi2.py`), else copied once into a shared block
-  (`kernel/protection/elf_load.c`), with 2 MiB blocks on 64-bit systems and
-  1 MiB sections on ARM32.
+  (`tools/runtime_bundle.py`, which fills the gaps before them with smaller
+  files, as the resources stay in memory), else copied once into a shared
+  block of their own (`kernel/protection/elf_load.c`, `vm_shared.c`), with
+  2 MiB blocks on 64-bit systems and x86 and 1 MiB sections on ARM32. A program's zeroed data
+  takes its pages as they are touched.
 - A private mapping takes no RAM until it is used. The CPU whose thread
   first touches a page commits it, zeroed (`vm_fault`, `include/vm.h`), and
   the kernel commits the pages a system call has it read or write. So
@@ -234,8 +238,9 @@ Each opens with what it changes.
   Japanese and Korean legacy encodings still decode.
 - **Size:** these cuts let the system, engine included, fit each device's
   boot partition; the Nexus 5's 22 MiB is the smallest. The engine is built at
-  -O2 and position-dependent, and branch filters make its call targets
-  absolute before compression (`include/boot_bundle.h`).
+  -O2 and position-dependent, and branch filters make its and the GL
+  library's call targets absolute before compression
+  (`include/boot_bundle.h`).
 
 ### Rendering
 
@@ -444,8 +449,9 @@ installed system keeps them in an app store ([details](redmi2.md#apps)). The
 dock shows up to ten, one instance each. An app runs like a page, with its
 own profile, and starts only on the ABI it was built for (`USER_ABI_VERSION`).
 Sources live in `apps/<id>/`: `app.json` (the name and any SDK `libraries`,
-such as `terminal`, `sdk/terminal`'s), `icon.txt` (pixel art) and C
-files, built by `tools/build_native_apps.py`.
+such as `terminal`, `sdk/terminal`'s, or `gles` for OpenGL ES through the
+system's GL library), `icon.txt` (pixel art) and C files, built by
+`tools/build_native_apps.py`.
 The **Calculator** gives multiplication and division precedence, shows
 `Error` on division by zero and takes keyboard input. [**Rabbit**](rabbit.md)
 provides an interactive prompt and runs scripts stored in its profile.
