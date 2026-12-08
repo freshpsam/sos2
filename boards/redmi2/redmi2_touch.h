@@ -1,13 +1,16 @@
 #ifndef SOS2_REDMI2_TOUCH_H
 #define SOS2_REDMI2_TOUCH_H
 #include "graphics.h"
+#include "touch.h"
 
 /* WT88047's standard FT5x06-style report layout, I2C address 0x38. Hardware
  * identity must be checked before calling init. No firmware is programmed.
  * Initialization discards an inherited held touch until an all-up report.
  */
 bool redmi2_touch_init(uint32_t width, uint32_t height);
-bool redmi2_touch_poll(struct pointer_event *event);
+/* Returns whether a legacy pointer event is ready. A requested contact
+ * frame may change even when the legacy pointer did not. */
+bool redmi2_touch_poll(struct pointer_event *event, struct touch_frame *frame);
 
 /* Of the capacitive keys below the display, Home, in the middle, is
  * reported (Menu, on the left, and Back, on the right, are not).

@@ -105,7 +105,9 @@ enum board_power board_power_poll(void) {
 }
 
 void board_input(struct pointer_event *event) {
-    if (gta7lite_touch_poll(event)) page_host_input(event);
+    struct touch_frame frame = {0};
+    bool primary = gta7lite_touch_poll(event, page_host_touch_wanted() ? &frame : 0);
+    page_host_touch(&frame, primary ? event : 0);
     usb_desktop_poll();
     volume_poll();
     gta7lite_cpu_clock_poll(process_user_us());

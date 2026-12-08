@@ -1,6 +1,7 @@
 #ifndef SOS2_PHONE_INPUT_H
 #define SOS2_PHONE_INPUT_H
 #include "graphics.h"
+struct touch_frame;
 /* Call only after validating the board and framebuffer. */
 bool phone_input_init(uint32_t width, uint32_t height);
 
@@ -10,7 +11,7 @@ bool phone_input_init(uint32_t width, uint32_t height);
  * unchanged. */
 enum phone_input_source { PHONE_INPUT_TOUCH, PHONE_INPUT_KEY_PRESS, PHONE_INPUT_HOME };
 
-bool phone_input_poll(struct pointer_event *, enum phone_input_source *);
+bool phone_input_poll(struct pointer_event *, enum phone_input_source *, struct touch_frame *);
 /* Requires a fresh all-up report before the next touch, without touching the
  * controller. */
 void phone_input_cancel(void);

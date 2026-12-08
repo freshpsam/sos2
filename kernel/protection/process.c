@@ -729,6 +729,9 @@ static void syscall(struct process *p) {
         case SYS_SURFACE_KEYBOARD:
             r[0] = (user_reg)page_host_surface_keyboard(p->pid - 1, (uint32_t)r[0]);
             break;
+        case SYS_SURFACE_MULTITOUCH:
+            r[0] = (user_reg)page_host_surface_multitouch(p->pid - 1, (uint32_t)r[0]);
+            break;
         case SYS_EVENT_READ: {
             int32_t count = page_host_event_read(p->pid - 1, &p->space, r[0], (uint32_t)r[1]);
             uint32_t timeout = (uint32_t)r[2];

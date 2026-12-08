@@ -7,13 +7,18 @@ damage on impact.
 
 | Action | Keyboard and pointer | Touch |
 | --- | --- | --- |
-| Move | WASD | Direction pad |
+| Move | WASD | Drag the lower-left joystick. Tilt farther to move faster. |
 | Look | Arrows or drag the arena | Drag the arena |
 | Fire | F, Enter, or click the arena | Tap the arena, or hold and drag Fire |
 | Switch weapons | 1 for Pulse, 2 for Orb | Tap the weapon |
 | Jump | Space | Jump |
 | Scores | Tab | Scores |
 | Restart | R | Play Again on the final scoreboard |
+
+On a multitouch-enabled SOS2 system, hold the joystick with one thumb and
+hold Fire with the other. Drag from Fire to aim as you shoot. Releasing
+either thumb ends its own gesture. Earlier systems provide one touch
+gesture at a time.
 
 ## Build and run
 

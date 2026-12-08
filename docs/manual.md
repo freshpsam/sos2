@@ -367,6 +367,10 @@ keeps its own copy of what was presented, and scales it to the screen.
 - **`SYS_SURFACE_KEYBOARD`** asks for the touch keyboard (1) or puts it
   away (0). While it is up, 218 rows of the surface show above it; a
   surface event tells.
+- **`SYS_SURFACE_MULTITOUCH`** opts a native app in (1) or out (0) of
+  per-contact events from built-in touchscreens. Mouse and remote input
+  still send pointer events. An older kernel returns `USER_ENOSYS`, so the
+  app can continue consuming its single-pointer events.
 - **`SYS_EVENT_READ`** stores up to `count` waiting events and returns how
   many. With none waiting it returns 0 at once for a timeout of 0, and
   otherwise waits for the first event, for at most the timeout
@@ -389,6 +393,7 @@ keeps its own copy of what was presented, and scales it to the screen.
 | `USER_EVENT_RESET` (5) | Input was lost (a full queue, a keyboard that failed or reset): no key or button is down any more. |
 | `USER_EVENT_SURFACE` (6) | What the surface is now: `x` is its width and `y` the rows in view, 432, 218 above the touch keyboard, or 0 while the surface is not on screen, when a program may skip drawing. A process's first event is one, and another comes whenever any of this changes; it is never lost to a full queue. |
 | `USER_EVENT_COMMAND` (7) | A web page's: [`SYS_BROWSER_COMMAND`](#system-programs) has a command. |
+| `USER_EVENT_TOUCH` (8) | A contact at (`x`, `y`) on the surface. `code` is its ID, from 0 to `USER_TOUCH_CONTACT_MAX - 1`. `DOWN` with `TOUCH_BEGIN` starts a contact, `DOWN` alone moves it, no flags release it, and `CANCEL` ends it without a release. Motion can be coalesced per ID. Release and cancellation positions are the last known points in the surface. |
 
 `modifiers` holds `USER_KEY_SHIFT` (1), `USER_KEY_CTRL` (2), `USER_KEY_ALT`
 (4), `USER_KEY_META` (8) and `USER_KEY_CAPS_LOCK` (16).
@@ -563,6 +568,7 @@ It also brings in `user_abi.h` for the structures and constants.
 | `unsigned sos2_surface_width(void)` | The surface's width in pixels; its height is `USER_SURFACE_HEIGHT`. From the start block: no call. |
 | `int sos2_surface_present(pixels, scroll, rects, count)` | Shows the buffer at `pixels`: with `count` rectangles (12 at most) only those, with a scroll (or `NULL`) the rows it moved first, with neither the whole surface. See [`SYS_SURFACE_PRESENT`](#surface-and-events). |
 | `int sos2_surface_keyboard(int wanted)` | Raises or lowers the touch keyboard. A surface event follows when the rows in view change. |
+| `int sos2_surface_multitouch(int wanted)` | Requests or releases per-contact touchscreen input. See [surface and events](#surface-and-events). |
 | `int sos2_event_read(struct user_event *events, unsigned count, uint32_t timeout_us)` | Stores up to `count` events and returns how many. With none waiting: 0 at once for a timeout of 0, else it waits up to `timeout_us`, or for `USER_THREAD_WAIT_FOREVER` until one arrives. |
 | `int sos2_haptic_tap(void)` | A buzz for a press on one of the app's own buttons, until 250 ms after the latest; `-EAGAIN` when no press waits. |
 | `int sos2_audio_write(const int16_t *frames, unsigned count)` | Queues stereo frames at 48 kHz and returns how many it took, fewer or 0 while the queue is full. The first write or pause starts the stream. |

@@ -119,6 +119,7 @@
 #define SYS_UPDATE           47 /* USER_UPDATE_*, address, size */
 #define SYS_BROWSER_COMMAND  48 /* struct user_browser_command *: 1, or 0 for none */
 #define SYS_BROWSER_STATE    49 /* const struct user_browser_state * */
+#define SYS_SURFACE_MULTITOUCH 50 /* 1 or 0, native apps */
 
 /* Errors: the C library's errno values, negated (the same in the four
  * builds; sdk/runtime/system.c checks them against <errno.h>). */
@@ -243,7 +244,9 @@
  * fewer while the touch keyboard is up and 0 while the surface is not on
  * screen. A process gets one before any other event and whenever one of
  * these changes.
- * COMMAND: SYS_BROWSER_COMMAND has one. */
+ * COMMAND: SYS_BROWSER_COMMAND has one. TOUCH: x, y on the surface and
+ * code is the contact ID. DOWN|TOUCH_BEGIN starts it, DOWN moves it, no
+ * flags release it, and CANCEL ends it without a release. */
 #define USER_EVENT_POINTER    1u
 #define USER_EVENT_KEY        2u
 #define USER_EVENT_WHEEL      3u
@@ -251,10 +254,13 @@
 #define USER_EVENT_RESET      5u
 #define USER_EVENT_SURFACE    6u
 #define USER_EVENT_COMMAND    7u
+#define USER_EVENT_TOUCH      8u
 #define USER_EVENT_DOWN       1u /* flags */
 #define USER_EVENT_REPEAT     2u
 #define USER_EVENT_CANCEL     4u
 #define USER_EVENT_FOCUSED    8u
+#define USER_EVENT_TOUCH_BEGIN 16u
+#define USER_TOUCH_CONTACT_MAX 10u /* TOUCH codes run from 0 to this minus 1 */
 #define USER_KEY_SHIFT        1u /* modifiers */
 #define USER_KEY_CTRL         2u
 #define USER_KEY_ALT          4u

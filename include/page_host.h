@@ -1,6 +1,7 @@
 #ifndef SOS2_PAGE_HOST_H
 #define SOS2_PAGE_HOST_H
 #include "graphics.h"
+#include "touch.h"
 #include "vm.h"
 #include "user_abi.h"
 void page_host_init(struct framebuffer *screen);
@@ -10,6 +11,10 @@ void page_host_init(struct framebuffer *screen);
  * refuse stops the boot. For unattended runs (docs/wpt.md). */
 void page_host_open_at_boot(const char *bootargs);
 bool page_host_input(const struct pointer_event *event);
+/* Built-in touchscreens can give the shell their legacy pointer and, when
+ * requested, a complete contact frame from the same report. */
+bool page_host_touch_wanted(void);
+void page_host_touch(const struct touch_frame *frame, const struct pointer_event *primary);
 void page_host_keyboard(const struct user_event *event);
 /* The phone's Home key: the desktop, from a page, an app or the Wi-Fi
  * screen; pages keep running. */
@@ -86,6 +91,8 @@ int32_t page_host_event_read(unsigned slot, const struct vm_space *, user_ptr ad
 bool page_host_event_pending(unsigned slot);
 /* SYS_SURFACE_KEYBOARD. */
 int32_t page_host_surface_keyboard(unsigned slot, unsigned enabled);
+/* SYS_SURFACE_MULTITOUCH. */
+int32_t page_host_surface_multitouch(unsigned slot, unsigned enabled);
 /* SYS_HAPTIC_TAP: a buzz for each press the slot was sent (four at most wait),
  * until 250 ms after the latest; USER_EAGAIN without one, or with the screen
  * off. */

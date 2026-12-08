@@ -71,12 +71,13 @@ _Noreturn void nexus5_restart(bool bootloader);
  * clocks and pins, the controller (reset if it does not answer) and its
  * registers. Touches map onto a width x height screen. NULL, or why touch
  * is unavailable. Poll reads a report when the controller signals one and
- * follows the first finger down until it lifts; reports that keep failing
- * cancel the gesture. False when there is nothing new. Standby puts the
- * sensor to sleep and forgets the finger; waking drops what was pending. */
+ * follows the first finger down for the legacy pointer. A caller can also
+ * request all the contacts. The result says whether the pointer changed.
+ * Standby sleeps the sensor and drops pending input. */
 struct pointer_event;
+struct touch_frame;
 const char *nexus5_touch_init(uint32_t width, uint32_t height);
-bool nexus5_touch_poll(struct pointer_event *event);
+bool nexus5_touch_poll(struct pointer_event *event, struct touch_frame *frame);
 void nexus5_touch_standby(bool on);
 
 /* An I2C bus of BLSP1 or BLSP2 (i2c.c): its clocks on, its pins (the SDA

@@ -90,10 +90,11 @@ enum board_power board_power_poll(void) {
 }
 
 void board_input(struct pointer_event *event) {
-    if (nexus5_touch_poll(event)) {
+    struct touch_frame frame = {0};
+    bool primary = nexus5_touch_poll(event, page_host_touch_wanted() ? &frame : 0);
+    if (primary || (frame.state == TOUCH_FRAME_REPORT && frame.active))
         nexus5_cpu_clock_touch();
-        page_host_input(event);
-    }
+    page_host_touch(&frame, primary ? event : 0);
     usb_desktop_poll();
     nexus5_cpu_clock_poll(process_user_us());
     /* The volume keys step the loudspeaker's level, which the header shows. */

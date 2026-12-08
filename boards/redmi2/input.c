@@ -25,11 +25,12 @@ void phone_input_resume(void) {
     suspended = false;
 }
 
-bool phone_input_poll(struct pointer_event *event, enum phone_input_source *source) {
+bool phone_input_poll(struct pointer_event *event, enum phone_input_source *source,
+                      struct touch_frame *frame) {
     /* A failed driver may still owe the browser a gesture cancellation. */
     if (!event || !ready || suspended) return false;
     enum phone_input_source found = PHONE_INPUT_TOUCH;
-    if (!redmi2_touch_poll(event)) {
+    if (!redmi2_touch_poll(event, frame)) {
         if (redmi2_touch_home_pressed()) found = PHONE_INPUT_KEY_PRESS;
         else if (redmi2_touch_home_tapped()) found = PHONE_INPUT_HOME;
         else return false;

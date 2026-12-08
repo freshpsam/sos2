@@ -23,6 +23,9 @@ int sos2_surface_present(const uint32_t *pixels, const struct user_surface_scrol
 /* Asks for the touch keyboard (1) or lets it go (0). A surface event follows
  * when the rows in view change. */
 int sos2_surface_keyboard(int wanted);
+/* Native apps can request per-contact USER_EVENT_TOUCH from built-in
+ * touchscreens. Mouse and remote input still arrive as USER_EVENT_POINTER. */
+int sos2_surface_multitouch(int wanted);
 /* Fills up to count events and returns how many. With none waiting it
  * returns 0 at once for a timeout of 0, else waits up to timeout_us
  * microseconds (USER_THREAD_WAIT_FOREVER: until one arrives). A new process

@@ -132,6 +132,8 @@ int sos2_surface_present(const uint32_t *pixels, const struct user_surface_scrol
 
 int sos2_surface_keyboard(int wanted) { return call(SYS_SURFACE_KEYBOARD, wanted != 0, 0); }
 
+int sos2_surface_multitouch(int wanted) { return call(SYS_SURFACE_MULTITOUCH, wanted != 0, 0); }
+
 int sos2_event_read(struct user_event *events, unsigned count, uint32_t timeout_us) {
     return call3(SYS_EVENT_READ, sos2_ptr(events), count, timeout_us);
 }

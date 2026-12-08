@@ -84,12 +84,11 @@ bool gta7lite_download_mode(bool on);
  * found (lcm_name), then the latch for its interrupt line. Touches map onto
  * a width x height screen. Returns NULL or why touch is unavailable. */
 const char *gta7lite_touch_init(const char *panel, uint32_t width, uint32_t height);
-/* A pointer event from the report the controller signalled, read once its
- * interrupt's edge has latched (polled: the line raises no interrupt). The
- * first finger down is followed until it lifts; it is released when its
- * reports stop, and the gesture cancelled when they keep failing their
- * checks. False when there is nothing new. */
-bool gta7lite_touch_poll(struct pointer_event *event);
+/* Read the signalled report once its interrupt edge has latched. The
+ * result says whether the legacy pointer changed. A requested frame can
+ * carry updates for other fingers independently. */
+struct touch_frame;
+bool gta7lite_touch_poll(struct pointer_event *event, struct touch_frame *frame);
 /* Standby, which cancels the pointer itself: entering forgets the finger,
  * leaving drops edges latched meanwhile. The controller keeps running. */
 void gta7lite_touch_standby(bool active);

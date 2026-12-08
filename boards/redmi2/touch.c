@@ -18,8 +18,8 @@
  * https://github.com/LineageOS/android_device_wingtech_wt88047/blob/lineage-17.1/keylayout/ft5x06_ts.kl
  * https://www.androidheadlines.com/2015/02/featured-review-xiaomi-redmi-2-prince-pauper.html
  *
- * This is a single-pointer consumer, not a multitouch gesture engine; of the
- * keys, Home is reported: as a finger lands on it, for feedback
+ * The desktop follows a single pointer, and apps can request all contacts.
+ * Of the keys, Home is reported: as a finger lands on it, for feedback
  * (redmi2_touch_home_pressed), and as a tap (redmi2_touch_home_tapped). No
  * source gives the keys' contact positions; Back is the right third of the
  * row, as taps on the handset confirmed, so Home is taken as the middle one.
@@ -38,7 +38,6 @@ enum {
     REPORT_BYTES = 3 + CONTACTS * 6,
     /* Idle and one-finger reports end within two records: read those first. */
     PREFIX_RECORDS = 2,
-    PREFIX_BYTES = 3 + PREFIX_RECORDS * 6,
     SENSOR_WIDTH = 720,
     SENSOR_HEIGHT = 1280,
     /* Three keys share the width below the display: Menu, Home and Back. */
@@ -67,7 +66,7 @@ struct touch_report {
     uint16_t x[CONTACTS], y[CONTACTS]; /* On and off the display. */
 };
 
-static bool available, wait_for_all_up, down;
+static bool available, wait_for_all_up, down, contacts_live;
 static bool suspended, hibernating;
 static uint64_t start_after; /* After waking from hibernation: no reads before. */
 static uint8_t tracked_id;
@@ -161,13 +160,17 @@ static uint32_t scale_coordinate(uint16_t value, uint32_t extent, uint32_t senso
     return (uint32_t)((uint64_t)value * (extent - 1) / (sensor_extent - 1));
 }
 
+static struct touch_point report_point(const struct touch_report *report, unsigned id) {
+    return (struct touch_point){
+        scale_coordinate(report->x[id], display_width, SENSOR_WIDTH),
+        scale_coordinate(report->y[id], display_height, SENSOR_HEIGHT)
+    };
+}
+
 /* On the Home key; Menu and Back are unused. */
 static bool on_home(uint16_t x, uint16_t y) {
     return y >= SENSOR_HEIGHT && x >= HOME_KEY_LEFT && x < HOME_KEY_RIGHT;
 }
-
-/* A finger on the display or a key: reports must keep arriving. */
-static bool holding(void) { return down || key_id != NO_CONTACT; }
 
 static bool cancel(struct pointer_event *event) {
     bool had_pointer = down;
@@ -184,15 +187,21 @@ static bool cancel(struct pointer_event *event) {
     return false;
 }
 
-/* A lost or invalid report cancels the gesture; three in a row disable touch. */
-static bool bad_report(struct pointer_event *event) {
-    if (++failures >= MAX_FAILURES) available = false;
+static bool lost_report(struct pointer_event *event, struct touch_frame *frame) {
+    contacts_live = false;
+    if (frame) frame->state = TOUCH_FRAME_LOST;
     return cancel(event);
+}
+
+/* A lost or invalid report cancels the gesture; three in a row disable touch. */
+static bool bad_report(struct pointer_event *event, struct touch_frame *frame) {
+    if (++failures >= MAX_FAILURES) available = false;
+    return lost_report(event, frame);
 }
 
 bool redmi2_touch_init(uint32_t width, uint32_t height) {
     available = false;
-    down = false;
+    down = contacts_live = false;
     wait_for_all_up = true;
     failures = 0;
     suspended = hibernating = false;
@@ -246,7 +255,7 @@ bool redmi2_touch_home_tapped(void) {
 }
 
 void redmi2_touch_cancel(void) {
-    down = false;
+    down = contacts_live = false;
     tracked_id = NO_CONTACT;
     key_id = NO_CONTACT;
     home = home_pressed = home_tapped = false;
@@ -294,35 +303,37 @@ void redmi2_touch_resume(void) {
     suspended = false;
 }
 
-bool redmi2_touch_poll(struct pointer_event *event) {
+bool redmi2_touch_poll(struct pointer_event *event, struct touch_frame *frame) {
     if (suspended || !available || !event) return false;
     uint64_t timestamp = now_us();
     if (timestamp < start_after) return false;
-    if (holding() && timestamp - last_good_report > LOST_REPORT_US) return cancel(event);
+    bool holding = down || key_id != NO_CONTACT || (frame && contacts_live);
+    if (holding && timestamp - last_good_report > LOST_REPORT_US) return lost_report(event, frame);
     uint64_t elapsed = timestamp - last_read;
     if (elapsed < SAMPLE_INTERVAL_US) return false;
-    if (!holding() && !wait_for_all_up && !redmi2_touch_irq_pending() && elapsed < IDLE_INTERVAL_US)
+    if (!holding && !wait_for_all_up && !redmi2_touch_irq_pending() && elapsed < IDLE_INTERVAL_US)
         return false;
 
     uint8_t bytes[REPORT_BYTES];
     struct touch_report report;
     /* A 100 kHz read of the whole report busy-waits CPU 0 for about 6 ms.
-     * Most reports end within the first two records; only when those cannot
-     * settle a report, read the complete one again in a single transaction,
-     * so records from two controller frames are never combined. */
-    bool read_ok = qup_i2c_read(&touch_bus, TOUCH_ADDRESS, 0x00, bytes, PREFIX_BYTES);
-    int decoded = read_ok ? decode_records(bytes, PREFIX_RECORDS, &report) : DECODE_BAD;
+     * Read one more record while tracking two fingers to leave room for the
+     * terminator. A short prefix is replaced by one complete transaction. */
+    unsigned prefix = PREFIX_RECORDS;
+    if (frame && (present & (present - 1))) ++prefix;
+    bool read_ok = qup_i2c_read(&touch_bus, TOUCH_ADDRESS, 0x00, bytes, 3 + prefix * 6);
+    int decoded = read_ok ? decode_records(bytes, prefix, &report) : DECODE_BAD;
     if (decoded == DECODE_SHORT) {
         read_ok = qup_i2c_read(&touch_bus, TOUCH_ADDRESS, 0x00, bytes, sizeof(bytes));
         decoded = read_ok ? decode_records(bytes, CONTACTS, &report) : DECODE_BAD;
     }
     /* Rate-limit from completion, not the start of a possibly slow transaction. */
     last_read = now_us();
-    if (decoded != DECODE_OK) return bad_report(event);
+    if (decoded != DECODE_OK) return bad_report(event, frame);
     /* A read may begin within the gesture deadline and finish after it. Do
      * not let even valid all-up data turn that uncertain gap into a click.
      * Failed/malformed reads above retain their failure-counting behavior. */
-    if (holding() && last_read - last_good_report > LOST_REPORT_US) return cancel(event);
+    if (holding && last_read - last_good_report > LOST_REPORT_US) return lost_report(event, frame);
     /* No contact update: do not release, synchronize, forgive earlier errors,
      * or extend the last valid report's deadline for an outstanding gesture. */
     if (report.no_events) return false;
@@ -331,6 +342,16 @@ bool redmi2_touch_poll(struct pointer_event *event) {
     uint16_t contacts = (uint16_t)(report.active | report.off_panel);
     uint16_t appeared = (uint16_t)(contacts & ~present);
     present = contacts;
+    contacts_live = contacts != 0;
+    /* The legacy pointer can end when its finger lifts before the others.
+     * The full report remains valid for the app that owns those contacts. */
+    if (frame) {
+        frame->state = TOUCH_FRAME_REPORT;
+        frame->active = report.active;
+        frame->off_panel = report.off_panel;
+        for (unsigned id = 0; id < CONTACTS; ++id)
+            if (report.active & (1u << id)) frame->points[id] = report_point(&report, id);
+    }
     if (wait_for_all_up) {
         if (!contacts) wait_for_all_up = false;
         return false;
@@ -374,8 +395,8 @@ bool redmi2_touch_poll(struct pointer_event *event) {
         for (tracked_id = 0; tracked_id < CONTACTS; ++tracked_id)
             if (report.active & (1u << tracked_id)) break;
     }
-    uint32_t x = scale_coordinate(report.x[tracked_id], display_width, SENSOR_WIDTH);
-    uint32_t y = scale_coordinate(report.y[tracked_id], display_height, SENSOR_HEIGHT);
+    struct touch_point point = frame ? frame->points[tracked_id] : report_point(&report, tracked_id);
+    uint32_t x = point.x, y = point.y;
     bool changed = !down || x != pointer_x || y != pointer_y;
     pointer_x = x;
     pointer_y = y;

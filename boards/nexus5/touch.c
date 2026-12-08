@@ -2,6 +2,7 @@
 #include "graphics.h"
 #include "platform.h"
 #include "qup_i2c.h"
+#include "touch.h"
 
 /* The touch screen: a Synaptics S3350 (product ID PLG218) at I2C address
  * 0x70 on BLSP1 QUP2 (GPIO6 SDA, GPIO7 SCL), its attention line on GPIO5
@@ -51,7 +52,7 @@ enum {
     F01_CONFIGURED = 1 << 7,
     IRQ_BYTES = 4,
     OBJECT_BYTES = 8,
-    OBJECTS = 5, /* read: the first finger down is followed, in its slot */
+    OBJECTS = 5,
     OBJECT_NONE = 0,
     OBJECT_FINGER = 1,
     OBJECT_STYLUS = 2,
@@ -62,6 +63,7 @@ enum {
     START_US = 1000000,
     ANSWER_POLL_US = 50000,
     RETRY_US = 2000,
+    RECOVERY_POLL_US = 50000,
     FAILURES = 3,
     NO_SLOT = 0xff,
 };
@@ -85,6 +87,7 @@ static struct qup_i2c bus = {.base = 0xf9924000, .khz = 355};
 
 static struct touch_state {
     bool ready, asleep, down, waking; /* waking: a wake the controller missed */
+    bool contacts_down, retry_report;
     struct function f01, f12;
     unsigned irq_bytes, page;
     unsigned data1_offset, objects; /* Data1's place in F12's data, and its size */
@@ -294,6 +297,13 @@ static uint32_t scale(uint32_t value, uint32_t max, uint32_t size) {
     return (uint32_t)((uint64_t)value * (size - 1) / max);
 }
 
+static struct touch_point object_point(const uint8_t *object) {
+    return (struct touch_point){
+        scale(object[1] | (uint32_t)object[2] << 8, touch.max_x, touch.width),
+        scale(object[3] | (uint32_t)object[4] << 8, touch.max_y, touch.height)
+    };
+}
+
 /* The followed finger from F12's objects. */
 static bool follow(const uint8_t *objects, struct pointer_event *event) {
     if (touch.slot == NO_SLOT) {
@@ -311,8 +321,8 @@ static bool follow(const uint8_t *objects, struct pointer_event *event) {
         *event = (struct pointer_event){touch.x, touch.y, false, false};
         return true;
     }
-    uint32_t x = scale(o[1] | (uint32_t)o[2] << 8, touch.max_x, touch.width);
-    uint32_t y = scale(o[3] | (uint32_t)o[4] << 8, touch.max_y, touch.height);
+    struct touch_point point = object_point(o);
+    uint32_t x = point.x, y = point.y;
     if (touch.down && x == touch.x && y == touch.y) return false;
     touch.down = true;
     touch.x = x;
@@ -321,17 +331,32 @@ static bool follow(const uint8_t *objects, struct pointer_event *event) {
     return true;
 }
 
-/* A failed read: after a few in a row, the gesture is cancelled. */
-static bool failed(struct pointer_event *event) {
-    touch.retry_after = time_us() + RETRY_US;
-    if (++touch.failures < FAILURES || !touch.down) return false;
-    touch.down = false;
+static bool cancel(struct pointer_event *event, struct touch_frame *frame) {
+    if (frame && touch.contacts_down) {
+        frame->state = TOUCH_FRAME_LOST;
+        touch.retry_report = true;
+    }
+    touch.contacts_down = false;
     touch.slot = NO_SLOT;
+    if (!touch.down) return false;
+    touch.down = false;
     *event = (struct pointer_event){touch.x, touch.y, false, true};
     return true;
 }
 
-bool nexus5_touch_poll(struct pointer_event *event) {
+/* A failed read: after a few in a row, the gesture is cancelled. */
+static bool failed(struct pointer_event *event, struct touch_frame *frame) {
+    /* Reading status acknowledges the IRQ. If the position read then
+     * fails, there may be no fresh IRQ for a lift. Retry while an app is
+     * tracking contacts, then keep checking at a lower rate after loss. */
+    touch.retry_report = frame && (touch.contacts_down || touch.retry_report);
+    if (touch.failures < FAILURES) ++touch.failures;
+    bool exhausted = touch.failures == FAILURES;
+    touch.retry_after = time_us() + (exhausted && touch.retry_report ? RECOVERY_POLL_US : RETRY_US);
+    return exhausted && cancel(event, frame);
+}
+
+bool nexus5_touch_poll(struct pointer_event *event, struct touch_frame *frame) {
     if (!touch.ready || touch.asleep || loop_time_us() < touch.retry_after) return false;
     uint8_t state[1 + IRQ_BYTES];
     if (touch.waking) {
@@ -343,33 +368,48 @@ bool nexus5_touch_poll(struct pointer_event *event) {
         touch.waking = false;
         (void)status(state);
     }
-    if (mmio_read32(nexus5_gpio(ATTENTION) + 4) & PIN_IN) return false;
-    if (!status(state)) return failed(event);
-    touch.failures = 0;
-    if (state[0] & F01_UNCONFIGURED) {
-        /* The controller restarted (its page back to 0): set it up again;
-         * any gesture is over. */
-        touch.page = ~0u;
-        if (!configure(false)) return failed(event);
-        if (!touch.down) return false;
-        touch.down = false;
-        touch.slot = NO_SLOT;
-        *event = (struct pointer_event){touch.x, touch.y, false, true};
-        return true;
+    bool read_report = frame && touch.retry_report;
+    if (!(mmio_read32(nexus5_gpio(ATTENTION) + 4) & PIN_IN)) {
+        if (!status(state)) return failed(event, frame);
+        if (state[0] & F01_UNCONFIGURED) {
+            /* The controller restarted (its page back to 0): set it up again;
+             * any gesture is over. */
+            touch.page = ~0u;
+            if (!configure(false)) return failed(event, frame);
+            touch.failures = 0;
+            return cancel(event, frame);
+        }
+        read_report |= (state[1 + touch.f12.irq / 8] >> touch.f12.irq % 8 & 1) != 0;
     }
-    if (!(state[1 + touch.f12.irq / 8] >> touch.f12.irq % 8 & 1)) return false;
-    /* Objects up to the followed one; all of them to find one. */
-    unsigned objects = touch.slot == NO_SLOT ? touch.objects : touch.slot + 1u;
+    if (!read_report) return false;
+    /* Keep the short read for the legacy pointer. A full read also lets the
+     * app see a second finger while the first one stays still. */
+    unsigned objects = frame || touch.slot == NO_SLOT ? touch.objects : touch.slot + 1u;
     uint8_t data[QUP_I2C_MAX_READ];
     if (!rmi_read(touch.f12.data, data, touch.data1_offset + objects * OBJECT_BYTES))
-        return failed(event);
+        return failed(event, frame);
     touch.failures = 0;
-    return follow(data + touch.data1_offset, event);
+    touch.retry_report = false;
+    const uint8_t *first = data + touch.data1_offset;
+    if (frame) {
+        frame->state = TOUCH_FRAME_REPORT;
+        for (unsigned id = 0; id < objects; ++id) {
+            const uint8_t *object = first + id * OBJECT_BYTES;
+            if (!contact(object[0])) continue;
+            frame->active |= 1u << id;
+            frame->points[id] = object_point(object);
+        }
+    }
+    touch.contacts_down = frame && frame->active;
+    return follow(first, event);
 }
 
 void nexus5_touch_standby(bool on) {
     if (!touch.ready) return;
     touch.down = false;
+    /* A lift while asleep can leave no IRQ to read on wake. Read the
+     * current slots once to resynchronize any cancelled touch sequence. */
+    touch.retry_report |= touch.contacts_down;
     touch.slot = NO_SLOT;
     touch.asleep = on;
     touch.waking = false;

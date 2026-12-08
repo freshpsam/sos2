@@ -2,6 +2,7 @@
 #include "platform.h"
 #include "wire.h"
 #include "runtime_files.h"
+#include "touch.h"
 
 /* The Galaxy Tab A7 Lite's touch screen: the touch half of the panel's
  * Novatek NT36523, on MT6765's SPI1 (spi@11010000; stock DT novatek@1),
@@ -66,6 +67,7 @@ enum {
     EINT_POL_SET = 0x340,
     EINT_DOM_EN = 0x400,
     TOUCH_INT = 1 << 10,
+    CONTACT_SLOTS = 10,
     /* A finger is followed while its reports keep coming: none for 100 ms
      * means it lifted and its last report was lost; reports that all fail
      * their checks for 250 ms cancel the gesture, as on the Redmi 2. */
@@ -346,7 +348,7 @@ static bool download(void) {
 }
 
 static struct {
-    bool ready, down;
+    bool ready, down, contacts_down, valid_edge;
     unsigned id; /* the followed finger, 1-10 */
     uint32_t x, y, max_x, max_y, width, height;
     uint64_t edge, report; /* when the last edge latched, and the last good report */
@@ -412,17 +414,49 @@ static bool report_valid(const uint8_t *report) {
     return !handshake && (uint8_t)(~sum + 1) == report[64];
 }
 
-/* Ten 6-byte slots: id[7:3] and status[2:0], x[11:4], y[11:4], x[3:0] y[3:0],
- * width, pressure. Statuses 1, 2, 5, 6 and 7 are down (enter, move, palm,
- * glove, metal jig); the first finger down is followed until it lifts. */
-static bool follow(const uint8_t *report, struct pointer_event *event) {
-    for (unsigned i = 0; i < 10; ++i) {
+/* Each slot has an ID and status, 12-bit x and y, width and pressure.
+ * Statuses 1, 2, 5, 6 and 7 are down (enter, move, palm, glove, metal jig). */
+static bool contact_down(const uint8_t *slot) {
+    unsigned status = slot[0] & 7;
+    return status == 1 || status == 2 || status == 5 || status == 6 || status == 7;
+}
+
+static struct touch_point contact_point(const uint8_t *slot) {
+    return (struct touch_point){
+        scale((uint32_t)slot[1] << 4 | slot[3] >> 4, touch.max_x, touch.width),
+        scale((uint32_t)slot[2] << 4 | (slot[3] & 15), touch.max_y, touch.height)
+    };
+}
+
+static void read_contacts(struct touch_frame *frame, const uint8_t *report) {
+    for (unsigned i = 0; i < CONTACT_SLOTS; ++i) {
         const uint8_t *slot = report + 6 * i;
-        unsigned id = slot[0] >> 3, status = slot[0] & 7;
-        bool pressed = status == 1 || status == 2 || status == 5 || status == 6 || status == 7;
-        if (!id || !pressed || (touch.down && id != touch.id)) continue;
-        uint32_t x = scale((uint32_t)slot[1] << 4 | slot[3] >> 4, touch.max_x, touch.width);
-        uint32_t y = scale((uint32_t)slot[2] << 4 | (slot[3] & 15), touch.max_y, touch.height);
+        unsigned id = slot[0] >> 3;
+        if (!id || !contact_down(slot)) continue;
+        if (id > CONTACT_SLOTS || (frame->active & (1u << (id - 1)))) {
+            frame->state = TOUCH_FRAME_LOST;
+            return;
+        }
+        frame->active |= 1u << (id - 1);
+        frame->points[id - 1] = contact_point(slot);
+    }
+    frame->state = TOUCH_FRAME_REPORT;
+}
+
+static bool finish_pointer(struct pointer_event *event, bool cancelled) {
+    if (!touch.down) return false;
+    touch.down = false;
+    *event = (struct pointer_event){touch.x, touch.y, false, cancelled};
+    return true;
+}
+
+static bool follow(const uint8_t *report, struct pointer_event *event) {
+    for (unsigned i = 0; i < CONTACT_SLOTS; ++i) {
+        const uint8_t *slot = report + 6 * i;
+        unsigned id = slot[0] >> 3;
+        if (!id || !contact_down(slot) || (touch.down && id != touch.id)) continue;
+        struct touch_point point = contact_point(slot);
+        uint32_t x = point.x, y = point.y;
         if (touch.down && x == touch.x && y == touch.y) return false;
         touch.down = true;
         touch.id = id;
@@ -431,37 +465,55 @@ static bool follow(const uint8_t *report, struct pointer_event *event) {
         *event = (struct pointer_event){x, y, true, false};
         return true;
     }
-    if (!touch.down) return false;
-    touch.down = false;
-    *event = (struct pointer_event){touch.x, touch.y, false, false};
-    return true;
+    return finish_pointer(event, false);
 }
 
 /* One report per edge, as Samsung's driver reads them: reports read on a
  * timer instead mostly fail their checksum, and a lift's report goes unread. */
-bool gta7lite_touch_poll(struct pointer_event *event) {
+bool gta7lite_touch_poll(struct pointer_event *event, struct touch_frame *frame) {
     if (!touch.ready) return false;
     uint64_t now = time_us();
     if (mmio_read32(EINT + EINT_STA) & TOUCH_INT) {
         /* Acknowledged first, so an edge during the read latches again. */
         mmio_write32(EINT + EINT_ACK, TOUCH_INT);
         touch.edge = now;
+        touch.valid_edge = false;
         uint8_t report[POINT_DATA_LEN];
         if (nvt_read_here(0, report, sizeof report) && report_valid(report)) {
+            if (frame) {
+                read_contacts(frame, report);
+                if (frame->state == TOUCH_FRAME_LOST)
+                    return finish_pointer(event, true);
+            }
             touch.report = now;
+            touch.valid_edge = true;
+            touch.contacts_down = frame && frame->active;
             return follow(report, event);
         }
     }
-    if (!touch.down) return false;
+    if (!touch.down && !(frame && touch.contacts_down)) return false;
     bool lifted = now - touch.edge >= LIFT_US;
     if (!lifted && now - touch.report < LOST_US) return false;
-    touch.down = false;
-    *event = (struct pointer_event){touch.x, touch.y, false, !lifted};
-    return true;
+    bool cancelled = !lifted || (frame && !touch.valid_edge);
+    if (frame) {
+        if (!lifted) frame->state = TOUCH_FRAME_LOST;
+        else frame->state = cancelled ? TOUCH_FRAME_IDLE : TOUCH_FRAME_REPORT;
+    }
+    /* Keep watching for an idle panel after cancelling a stream of bad
+     * reports. A quiet panel can then end the shell's cancelled gesture. */
+    if (lifted || !frame) touch.contacts_down = false;
+    return finish_pointer(event, cancelled);
 }
 
 void gta7lite_touch_standby(bool active) {
     if (!touch.ready) return;
-    if (active) touch.down = false;
-    else mmio_write32(EINT + EINT_ACK, TOUCH_INT);
+    if (active) {
+        touch.down = false;
+    } else {
+        mmio_write32(EINT + EINT_ACK, TOUCH_INT);
+        /* The release may have happened in standby. Allow a quiet interval
+         * after wake to establish idle even if the last edge was dropped. */
+        touch.edge = touch.report = time_us();
+        touch.valid_edge = false;
+    }
 }

@@ -18,7 +18,7 @@
 struct page {
     struct page *next;
     unsigned slot, head, count, viewport;
-    bool ready, keyboard_wanted;
+    bool ready, keyboard_wanted, multitouch;
     /* What the process's last surface event told it (USER_EVENT_SURFACE):
      * the rows in view; surface_told is false until its first. Read when the
      * process reads its events (surface_changed), so no change of the
@@ -239,6 +239,14 @@ static char entropy_message[73], device_message[DEVICES][73];
 static bool entropy_ready, storage_ready, storage_session;
 static unsigned selected, current_modifiers;
 static int toolbar_press = -1, focused = -1, pointer_owner = -1, soft_owner = -1, key_owners[256];
+/* The physical screen stays on its chosen input path until every contact
+ * lifts. The owner can disappear sooner, for example when Home is pressed. */
+static struct touchscreen {
+    int owner;
+    bool raw, primary_down;
+    uint16_t present, captured;
+    struct touch_point points[USER_TOUCH_CONTACT_MAX], starts[USER_TOUCH_CONTACT_MAX];
+} touch = {.owner = -1};
 static struct screen_keyboard keyboard;
 /* CPU-only retained composition, screen_width by SCREEN_HEIGHT. Device queues
  * take their own snapshots; no DMA engine sees this cached surface or the
@@ -408,21 +416,74 @@ static struct user_event focus_event(unsigned slot, unsigned type) {
                                .modifiers = focused == (int)slot ? current_modifiers : 0};
 }
 
+static void forget_touches(int slot) {
+    if (touch.owner != slot) return;
+    touch.owner = -1;
+    touch.captured = 0;
+}
+
+static bool touch_motion(const struct user_event *event) {
+    return event->type == USER_EVENT_TOUCH && event->flags == USER_EVENT_DOWN;
+}
+
+static unsigned touch_distance(const struct user_event *event) {
+    struct touch_point start = touch.starts[event->code];
+    int dx = event->x - (int)start.x, dy = event->y - (int)start.y;
+    return (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+}
+
+static bool merge_touch_motion(struct page *p, const struct user_event *event) {
+    if (!touch_motion(event)) return false;
+    /* Keep the latest and farthest reports for each contact in the trailing
+     * run of moves, so a swipe back to its start cannot become a tap. */
+    unsigned latest = 0, latest_distance = 0, replace = 0;
+    unsigned distance = touch_distance(event);
+    for (unsigned back = 1; back <= p->count && back <= 2 * USER_TOUCH_CONTACT_MAX; ++back) {
+        unsigned at = (p->head + p->count - back) % EVENT_COUNT;
+        const struct user_event *prior = &p->events[at];
+        if (!touch_motion(prior) || prior->modifiers != event->modifiers) break;
+        if (prior->code != event->code) continue;
+        unsigned prior_distance = touch_distance(prior);
+        if (latest) {
+            replace = prior_distance < latest_distance ? back : latest;
+            break;
+        }
+        if (prior_distance <= distance) {
+            replace = back;
+            break;
+        }
+        latest = back;
+        latest_distance = prior_distance;
+    }
+    if (!replace) return false;
+    unsigned at = (p->head + p->count - replace) % EVENT_COUNT;
+    for (unsigned i = 1; i < replace; ++i)
+        p->events[(at + i - 1) % EVENT_COUNT] = p->events[(at + i) % EVENT_COUNT];
+    p->events[(p->head + p->count - 1) % EVENT_COUNT] = *event;
+    return true;
+}
+
+static void reset_page_input(struct page *p) {
+    unsigned slot = p->slot;
+    p->head = 0;
+    p->count = 1;
+    forget_keys(slot);
+    if (pointer_owner == (int)slot) pointer_owner = -1;
+    forget_touches((int)slot);
+    p->events[0] = focus_event(slot, USER_EVENT_RESET);
+}
+
 static void enqueue(unsigned slot, struct user_event event) {
     struct page *p = page(slot);
-    if (!p) return;
+    if (!p || merge_touch_motion(p, &event)) return;
     if (p->count == EVENT_COUNT) {
         /* Lost releases cannot leave a drag, modifier or key held. Drop stale
          * input and explicitly reset WebKit instead of synthesizing a click. */
-        p->head = 0;
-        p->count = 1;
-        forget_keys(slot);
-        if (pointer_owner == (int)slot) pointer_owner = -1;
+        reset_page_input(p);
         if (focused == (int)slot) {
             screen_keyboard_cancel(&keyboard, 0, 0);
             dirty = true;
         }
-        p->events[0] = focus_event(slot, USER_EVENT_RESET);
         return;
     }
     /* Pure motion can replace pure motion, never a button/key transition. */
@@ -438,6 +499,32 @@ static void enqueue(unsigned slot, struct user_event event) {
     p->events[(p->head + p->count++) % EVENT_COUNT] = event;
 }
 
+static void enqueue_touch(unsigned slot, unsigned id, unsigned flags) {
+    struct touch_point point = touch.points[id];
+    enqueue(slot, (struct user_event){.type = USER_EVENT_TOUCH, .code = id, .flags = flags,
+                                      .modifiers = current_modifiers, .x = point.x, .y = point.y});
+}
+
+static void end_touch(unsigned slot, unsigned id, unsigned flags) {
+    touch.captured &= ~(1u << id);
+    enqueue_touch(slot, id, flags);
+}
+
+static void cancel_touches(void) {
+    if (touch.owner < 0) return;
+    unsigned slot = (unsigned)touch.owner;
+    for (unsigned id = 0; id < USER_TOUCH_CONTACT_MAX; ++id)
+        if (touch.captured & (1u << id)) end_touch(slot, id, USER_EVENT_CANCEL);
+    forget_touches((int)slot);
+}
+
+static void credit_tap(struct page *p) {
+    uint64_t now = time_us();
+    if (now >= p->tap_until) p->taps = 0;
+    if (p->taps < TAP_CREDITS) ++p->taps;
+    p->tap_until = now + TAP_WINDOW_US;
+}
+
 static void set_focus(int next) {
     if (next >= 0 && !page((unsigned)next)) next = -1;
     if (focused == next) return;
@@ -447,6 +534,7 @@ static void set_focus(int next) {
     int old = focused;
     focused = next;
     if (old >= 0) {
+        forget_touches(old);
         page(old)->count = page(old)->head = 0;
         forget_keys(old);
         enqueue(old, focus_event(old, USER_EVENT_FOCUS));
@@ -508,6 +596,10 @@ static void update_keyboard(void) {
         unsigned height = visible && !panel && selected == slot
                               ? screen_keyboard_top(&keyboard) - SURFACE_TOP
                               : USER_SURFACE_HEIGHT;
+        if (touch.owner == (int)slot && height < p->viewport)
+            for (unsigned id = 0; id < USER_TOUCH_CONTACT_MAX; ++id)
+                if ((touch.captured & (1u << id)) && touch.points[id].y >= height)
+                    end_touch(slot, id, USER_EVENT_CANCEL);
         p->viewport = height;
     }
 }
@@ -518,6 +610,16 @@ int32_t page_host_surface_keyboard(unsigned slot, unsigned enabled) {
     if (!display || !p) return USER_ENODEV;
     p->keyboard_wanted = enabled != 0;
     update_keyboard();
+    return 0;
+}
+
+int32_t page_host_surface_multitouch(unsigned slot, unsigned enabled) {
+    struct page *p = page(slot);
+    if (enabled > 1) return USER_EINVAL;
+    if (!display || !p) return USER_ENODEV;
+    if (!p->app) return USER_ENOSYS;
+    p->multitouch = enabled != 0;
+    if (!enabled && touch.owner == (int)slot) cancel_touches();
     return 0;
 }
 
@@ -594,6 +696,7 @@ void page_host_init(struct framebuffer *screen) {
     memset(key_owners, 0xff, sizeof(key_owners));
     screen_keyboard_init(&keyboard, screen_width, SCREEN_HEIGHT);
     panel = true;
+    touch = (struct touchscreen){.owner = -1};
     address_edit = address_all = false;
     panel_press = -1;
     browser_message = 0;
@@ -649,6 +752,80 @@ bool page_host_input(const struct pointer_event *event) {
     if (!display || !event) return false;
     struct pointer_event logical = logical_pointer(event);
     return desktop_pointer(&logical);
+}
+
+static bool in_surface(const struct page *p, const struct pointer_event *point) {
+    return point->x < screen_width && point->y >= SURFACE_TOP && point->y < SURFACE_TOP + p->viewport;
+}
+
+static struct page *multitouch_page(void) {
+    if (!display || !screen_active || panel || focused < 0 || (unsigned)focused != selected) return 0;
+    struct page *p = page(selected);
+    return p && p->multitouch ? p : 0;
+}
+
+bool page_host_touch_wanted(void) { return touch.raw || multitouch_page(); }
+
+static void route_contacts(struct page *p, const struct touch_frame *frame, uint16_t previous) {
+    for (unsigned id = 0; id < USER_TOUCH_CONTACT_MAX; ++id) {
+        unsigned bit = 1u << id;
+        if ((touch.captured & bit) && !(frame->active & bit))
+            end_touch(p->slot, id, frame->off_panel & bit ? USER_EVENT_CANCEL : 0);
+    }
+    for (unsigned id = 0; id < USER_TOUCH_CONTACT_MAX && touch.owner == (int)p->slot; ++id) {
+        unsigned bit = 1u << id;
+        if (!(frame->active & bit)) continue;
+        bool captured = (touch.captured & bit) != 0;
+        if (!captured && (previous & bit)) continue; /* Already down outside this surface. */
+        struct pointer_event point = logical_pointer(&(struct pointer_event){
+            .x = frame->points[id].x, .y = frame->points[id].y
+        });
+        if (!in_surface(p, &point)) {
+            if (captured) end_touch(p->slot, id, USER_EVENT_CANCEL);
+            continue;
+        }
+        struct touch_point local = {point.x, point.y - SURFACE_TOP};
+        if (captured && local.x == touch.points[id].x && local.y == touch.points[id].y) continue;
+        if (!captured) touch.starts[id] = local;
+        touch.points[id] = local;
+        touch.captured |= bit;
+        enqueue_touch(p->slot, id, USER_EVENT_DOWN | (captured ? 0 : USER_EVENT_TOUCH_BEGIN));
+        if (!captured && touch.owner == (int)p->slot) credit_tap(p);
+    }
+}
+
+void page_host_touch(const struct touch_frame *frame, const struct pointer_event *primary) {
+    bool press = primary && primary->down && !primary->cancelled && !touch.primary_down;
+    if (primary) touch.primary_down = primary->down && !primary->cancelled;
+    uint16_t previous = touch.present;
+    bool report = frame->state == TOUCH_FRAME_REPORT;
+    bool idle = frame->state == TOUCH_FRAME_IDLE;
+    if (report) touch.present = frame->active | frame->off_panel;
+    if (idle) touch.present = 0;
+    if ((report || idle) && !touch.present) touch.primary_down = false;
+
+    struct page *p = multitouch_page();
+    if (!touch.raw && p && press && !previous && report && frame->active) {
+        struct pointer_event point = logical_pointer(primary);
+        if (in_surface(p, &point)) {
+            touch.raw = true;
+            touch.owner = (int)p->slot;
+        }
+    }
+    if (!touch.raw) {
+        if (!p && frame->state == TOUCH_FRAME_NONE) touch.present = 0;
+        if (primary) page_host_input(primary);
+        return;
+    }
+
+    if (frame->state == TOUCH_FRAME_LOST || idle)
+        cancel_touches();
+    else if (report && p && touch.owner == (int)p->slot)
+        route_contacts(p, frame, previous);
+    if ((report || idle) && !touch.present) {
+        touch.raw = false;
+        forget_touches(touch.owner);
+    }
 }
 
 void page_host_remote_pointer(const struct pointer_event *point, int32_t wheel) {
@@ -741,8 +918,7 @@ static bool desktop_pointer(const struct pointer_event *event) {
         browser_panel(true);
         return true;
     }
-    if (event->x >= screen_width || event->y < SURFACE_TOP ||
-        event->y >= SURFACE_TOP + p->viewport) {
+    if (!in_surface(p, event)) {
         cancel_pointer(selected);
         if (release && toolbar >= 0 && toolbar == toolbar_press) browser_action((unsigned)toolbar);
         if (!event->down) toolbar_press = -1;
@@ -752,10 +928,7 @@ static bool desktop_pointer(const struct pointer_event *event) {
     if (press) {
         set_focus(selected);
         pointer_owner = (int)selected;
-        uint64_t now = time_us();
-        if (now >= p->tap_until) p->taps = 0;
-        if (p->taps < TAP_CREDITS) ++p->taps;
-        p->tap_until = now + TAP_WINDOW_US;
+        credit_tap(p);
     }
     /* A drag cannot migrate out of trusted controls or another page. */
     if ((event->down || release) && pointer_owner != (int)selected) return true;
@@ -804,6 +977,7 @@ void page_host_keyboard(const struct user_event *event) {
     if (event->type == USER_EVENT_RESET) {
         soft_cancel();
         pointer_owner = -1;
+        forget_touches(touch.owner);
         dirty = true;
         current_modifiers = 0;
         memset(key_owners, 0xff, sizeof(key_owners));
@@ -882,6 +1056,19 @@ static bool surface_changed(const struct page *p) {
 }
 
 void page_host_screen_active(bool active) {
+    if (!active) {
+        struct page *p = multitouch_page();
+        if (p) {
+            /* Standby can end and start visibility between two event reads.
+             * Leave an explicit input reset ahead of any post-wake input. */
+            touch.raw |= touch.present != 0;
+            reset_page_input(p);
+        } else {
+            cancel_touches();
+        }
+        touch.primary_down = false;
+        if (!touch.raw) touch.present = 0;
+    }
     screen_active = active;
     if (active) dirty = true;
 }
@@ -1010,6 +1197,7 @@ void page_host_closed(unsigned slot) {
         boot_url_due = true;
     }
     if (focused == (int)slot) set_focus(-1);
+    forget_touches((int)slot);
     struct page *p = *link;
     *link = p->next;
     view_closed(slot);
@@ -1069,6 +1257,7 @@ bool page_host_opened(unsigned slot, const struct app *app) {
         *link = p;
     }
     view_closed(slot); /* A new process lifetime must not reuse old pixels. */
+    forget_touches((int)slot);
     p->app = app;
     p->viewport = USER_SURFACE_HEIGHT;
     p->ready = p->parked = false;
@@ -1076,6 +1265,7 @@ bool page_host_opened(unsigned slot, const struct app *app) {
     p->shown = loop_time_us();
     p->head = p->count = 0;
     p->keyboard_wanted = false;
+    p->multitouch = false;
     p->taps = 0;
     p->tap_until = 0;
     enqueue(slot, focus_event(slot, USER_EVENT_FOCUS));

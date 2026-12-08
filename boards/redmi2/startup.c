@@ -95,7 +95,7 @@ static void update(enum boot_phase phase, uint32_t done, uint32_t total) {
     /* Keep the controller serviced while loading; gestures belong to this
      * screen and must not become clicks when the desktop opens. */
     struct pointer_event event;
-    (void)phone_input_poll(&event, 0);
+    (void)phone_input_poll(&event, 0, 0);
     unsigned first = phase_start[phase], last = phase == BOOT_WIFI ? 100 : phase_start[phase + 1];
     unsigned percent =
         first +

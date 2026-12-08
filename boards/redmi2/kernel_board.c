@@ -139,10 +139,12 @@ static void volume_poll(void) {
 
 void board_input(struct pointer_event *event) {
     enum phone_input_source source = PHONE_INPUT_TOUCH;
-    if (phone_input_poll(event, &source)) {
+    struct touch_frame frame = {0};
+    bool input = phone_input_poll(event, &source, page_host_touch_wanted() ? &frame : 0);
+    page_host_touch(&frame, input && source == PHONE_INPUT_TOUCH ? event : 0);
+    if (input) {
         if (source == PHONE_INPUT_KEY_PRESS) haptics_tap();
         else if (source == PHONE_INPUT_HOME) page_host_home();
-        else page_host_input(event);
     }
     usb_desktop_poll();
     volume_poll();
