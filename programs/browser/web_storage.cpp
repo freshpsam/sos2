@@ -386,6 +386,7 @@ void saveStorage() {
 void configureStorage(PageConfiguration &configuration) {
     configuration.cookieJar = adoptRef(*new NativeCookieJar);
     configuration.storageNamespaceProvider = adoptRef(*new NativeStorageProvider);
+    configureDatabases(configuration);
 }
 
 std::string requestCookies(const ResourceRequest &request, bool crossSiteRedirect) {

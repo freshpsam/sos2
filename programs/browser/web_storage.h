@@ -12,7 +12,9 @@ class ResourceRequest;
 }
 
 namespace SOS2 {
+// Cookies, web storage and IndexedDB (configureDatabases, web_indexeddb.cpp).
 void configureStorage(WebCore::PageConfiguration &);
+void configureDatabases(WebCore::PageConfiguration &);
 // The profile's durable cookies and local storage, once changes settle.
 void saveStorage();
 std::string requestCookies(const WebCore::ResourceRequest &, bool crossSiteRedirect);

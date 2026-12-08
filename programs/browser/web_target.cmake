@@ -1,7 +1,7 @@
 add_executable(sos2-browser "${SOS2_ROOT}/programs/browser/web_main.cpp" "${SOS2_ROOT}/programs/browser/web_platform.cpp" "${SOS2_ROOT}/programs/browser/web_content.cpp" "${SOS2_ROOT}/programs/browser/web_input.cpp")
 target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/http_parser.cpp" "${SOS2_ROOT}/programs/browser/http_client.cpp" "${SOS2_ROOT}/programs/browser/web_network.cpp" "${SOS2_ROOT}/programs/browser/web_navigation.cpp")
 target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/http2_session.cpp")
-target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_state.cpp" "${SOS2_ROOT}/programs/browser/web_storage.cpp")
+target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_state.cpp" "${SOS2_ROOT}/programs/browser/web_storage.cpp" "${SOS2_ROOT}/programs/browser/web_indexeddb.cpp")
 target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_workers.cpp")
 target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_browser.cpp" "${SOS2_ROOT}/programs/browser/web_compositor.cpp" "${SOS2_ROOT}/programs/browser/web_bar.cpp")
 if (USE_MIMALLOC)

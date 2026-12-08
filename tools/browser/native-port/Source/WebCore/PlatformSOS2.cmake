@@ -48,6 +48,10 @@ list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES
     "${THIRDPARTY_DIR}/ANGLE/include"
 )
 list(APPEND WebCore_SOURCES
+    # IndexedDB's server (programs/browser/web_indexeddb.cpp) encodes key
+    # paths with them (Modules/indexeddb/server/IDBSerialization.cpp).
+    platform/generic/KeyedDecoderGeneric.cpp
+    platform/generic/KeyedEncoderGeneric.cpp
     platform/generic/ScrollbarsControllerGeneric.cpp
     platform/graphics/opentype/OpenTypeVerticalData.cpp
     platform/text/Hyphenation.cpp

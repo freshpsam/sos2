@@ -38,6 +38,7 @@
 #include <time.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <thread>
 #include <vector>
 #include "MediaRendererSOS2.h"
@@ -427,7 +428,6 @@ void applySettings(Settings &settings) {
     settings.setHiddenPageDOMTimerThrottlingEnabled(true);
     settings.setHiddenPageCSSAnimationSuspensionEnabled(true);
     settings.setLocalStorageEnabled(true);
-    settings.setIndexedDBAPIEnabled(false);
     settings.setSessionStorageEnabled(true);
     settings.setCookieEnabled(true);
     settings.setAsyncClipboardAPIEnabled(false);
@@ -438,9 +438,9 @@ void applySettings(Settings &settings) {
     settings.setStorageBlockingPolicy(StorageBlockingPolicy::BlockThirdParty);
     // The web features WPE WebKit turns on (UnifiedWebPreferences.yaml's
     // WebKit defaults) and WebCore's own defaults leave off. Still off:
-    // IndexedDB, service workers, the Cache API, the download attribute and
-    // directory uploads, which need storage, downloads and file uploads SOS2
-    // lacks (docs/architecture.md).
+    // service workers, the Cache API, the download attribute and directory
+    // uploads, which need storage, downloads and file uploads SOS2 lacks
+    // (docs/architecture.md).
     settings.setLazyImageLoadingEnabled(true);
     settings.setLazyIframeLoadingEnabled(true);
     settings.setNavigationAPIEnabled(true);
@@ -789,6 +789,13 @@ int main() {
         if (schedule.updatePending ||
             ((schedule.hasDamage() || compositeDue) && (visible || !painted)))
             delayUs = nextFrame > now ? std::min<uint64_t>(4000, nextFrame - now) : 1;
+        // WebKit's queued work runs at once and its timers when due, not at
+        // the end of a sleep: a request's reply and a zero timeout would each
+        // wait up to 8 ms. Work that another thread queues during a sleep
+        // waits for its end, as no call ends another thread's event wait.
+        double workUs = RunLoop::mainSingleton().nextWorkTime().secondsSinceEpoch().microseconds();
+        if (workUs < double(now + delayUs))
+            delayUs = workUs > now ? uint64_t(std::ceil(workUs)) - now : 0;
         waitUs = uint32_t(delayUs);
     }
 }

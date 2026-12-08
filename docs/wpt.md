@@ -89,8 +89,8 @@ the platform SOS2's pages use:
   media-capabilities, visual-viewport, screen-wake-lock, fullscreen,
   loading.
 
-SOS2 has no WebSocket or IndexedDB ([Architecture](architecture.md)); their
-tests stay in the set, failing, to show it.
+SOS2 has no WebSocket ([Architecture](architecture.md)); its tests stay in
+the set, failing, to show it.
 
 ## Moving the pin
 
@@ -110,9 +110,10 @@ nothing, so SOS2 is restarted):
 | --- | --- | --- |
 | `html/semantics/embedded-content/the-area-element/area-processing.html` | Flaky | 12 or 14 of its 14 subtests pass |
 | Some WebSocket tests | Flaky | TIMEOUT or OK, failing either way |
-| `html/semantics/embedded-content/media-elements/event_canplaythrough_noautoplay.html` | Flaky | Crashed in one full run; otherwise, as in the baseline, 2 of 4 pass |
+| `html/semantics/embedded-content/media-elements/event_canplaythrough_noautoplay.html` | Flaky | Crashed in two full runs, this baseline's among them; otherwise 2 of 4 pass |
 | `html/semantics/document-metadata/the-style-element/no-browsing-context-import.html` | Flaky | Passes in the baseline and alone; timed out in one full run, and times out or passes by the tests run before it in the same SOS2 |
 | Five `:has()` tests in `css/selectors/invalidation` | Flaky | Fail when the hook comes from the cache, pass when it is fetched |
+| `fetch/api/credentials/cookies.any.worker.html` and `.sharedworker.html` | Order | 2 of 7 pass when `fetch/api/cors/cors-expose-star.sub.any.js` ran before them in the same SOS2: its credentialed fetch stores the nameless cookie `X`, which their requests then carry |
 | The lazy-image tests in `html/semantics/embedded-content/the-img-element` | Flaky | Race their images' loads (lazy loading is on) |
 | `html/semantics/forms/the-select-element/options-length-too-large.html` | Stall | WebKit takes longer to place its 100,000 options than the watchdog waits |
 | `html/syntax/parsing/foster-parenting-moved-table.window.html` | Stall | |
@@ -125,7 +126,7 @@ nothing, so SOS2 is restarted):
 
 <!-- wpt-results: begin (tools/wpt.py run --update) -->
 
-2026-12-05, x64, WPT 742664426f10 (merge_pr_65919): 13042 tests, 12085 OK, 789 TIMEOUT, 164 ERROR, 4 CRASH; 347845 of 379739 subtests pass (91.6%).
+2026-12-08, x64, WPT 742664426f10 (merge_pr_65919): 13042 tests, 12137 OK, 787 TIMEOUT, 113 ERROR, 5 CRASH; 352212 of 380669 subtests pass (92.5%).
 
 | Area | Tests | Harness OK | Subtests passing |
 | --- | ---: | ---: | ---: |
@@ -135,22 +136,22 @@ nothing, so SOS2 is restarted):
 | custom-elements | 214 | 206 | 3495 / 4732 (73.9%) |
 | selection | 134 | 133 | 34208 / 34330 (99.6%) |
 | html/dom | 254 | 240 | 64276 / 66298 (97.0%) |
-| html/semantics | 2252 | 2016 | 13012 / 16732 (77.8%) |
+| html/semantics | 2252 | 2015 | 13010 / 16728 (77.8%) |
 | html/syntax | 406 | 403 | 8645 / 9004 (96.0%) |
 | html/webappapis | 352 | 336 | 3198 / 3349 (95.5%) |
 | html/cross-origin-opener-policy | 5 | 0 | 0 / 10 (0.0%) |
 | html/cross-origin-embedder-policy | 7 | 2 | 2 / 12 (16.7%) |
 | url | 79 | 79 | 12344 / 12549 (98.4%) |
 | encoding | 120 | 113 | 23116 / 23967 (96.4%) |
-| fetch/api | 404 | 400 | 5177 / 5753 (90.0%) |
-| xhr | 439 | 432 | 1857 / 2300 (80.7%) |
+| fetch/api | 404 | 400 | 5170 / 5753 (89.9%) |
+| xhr | 439 | 432 | 1858 / 2300 (80.8%) |
 | streams | 234 | 229 | 4278 / 4379 (97.7%) |
 | FileAPI | 106 | 97 | 1388 / 1604 (86.5%) |
 | compression | 57 | 57 | 699 / 957 (73.0%) |
 | webstorage | 53 | 43 | 1271 / 1290 (98.5%) |
 | eventsource | 107 | 107 | 148 / 154 (96.1%) |
 | websockets | 555 | 292 | 767 / 1503 (51.0%) |
-| IndexedDB | 629 | 564 | 75 / 3590 (2.1%) |
+| IndexedDB | 629 | 617 | 4426 / 4524 (97.8%) |
 | beacon | 8 | 7 | 43 / 46 (93.5%) |
 | clear-site-data | 3 | 2 | 4 / 10 (40.0%) |
 | css/cssom | 275 | 275 | 4277 / 4470 (95.7%) |
@@ -169,7 +170,7 @@ nothing, so SOS2 is restarted):
 | web-animations | 141 | 141 | 4030 / 4207 (95.8%) |
 | svg | 819 | 766 | 14243 / 15860 (89.8%) |
 | mathml | 214 | 212 | 3599 / 4261 (84.5%) |
-| workers | 314 | 301 | 1419 / 1539 (92.2%) |
+| workers | 314 | 301 | 1443 / 1539 (93.8%) |
 | webmessaging | 164 | 148 | 245 / 309 (79.3%) |
 | hr-time | 14 | 14 | 117 / 120 (97.5%) |
 | intersection-observer | 162 | 156 | 349 / 452 (77.2%) |
@@ -188,20 +189,20 @@ The web features with the most tests run ([web-features](https://github.com/web-
 
 | Feature | Tests | Subtests passing |
 | --- | ---: | ---: |
-| indexeddb | 623 | 75 / 3551 (2.1%) |
+| indexeddb | 623 | 4264 / 4362 (97.8%) |
 | grid | 574 | 9059 / 9267 (97.8%) |
 | websockets | 555 | 767 / 1503 (51.0%) |
 | navigation | 498 | 147 / 555 (26.5%) |
-| xhr | 439 | 1857 / 2300 (80.7%) |
+| xhr | 439 | 1858 / 2300 (80.8%) |
 | flexbox | 391 | 4683 / 4933 (94.9%) |
-| fetch | 386 | 4919 / 5438 (90.5%) |
+| fetch | 386 | 4912 / 5438 (90.3%) |
 | smil-svg-animations | 304 | 83 / 388 (21.4%) |
 | script | 299 | 1936 / 1978 (97.9%) |
 | trusted-types | 228 | 3485 / 3643 (95.7%) |
 | mathml | 218 | 3619 / 4281 (84.5%) |
 | streams | 169 | 3176 / 3199 (99.3%) |
 | selectors | 156 | 2062 / 2141 (96.3%) |
-| dedicated-workers | 148 | 466 / 484 (96.3%) |
+| dedicated-workers | 148 | 478 / 484 (98.8%) |
 | document-write | 147 | 261 / 284 (91.9%) |
 | web-animations | 141 | 4030 / 4207 (95.8%) |
 | js-modules | 138 | 375 / 440 (85.2%) |
@@ -227,6 +228,6 @@ The web features with the most tests run ([web-features](https://github.com/web-
 | custom-properties | 65 | 510 / 594 (85.9%) |
 | blocking-render | 60 | 98 / 113 (86.7%) |
 | move-before | 60 | 3 / 174 (1.7%) |
-| shared-workers | 60 | 193 / 220 (87.7%) |
+| shared-workers | 60 | 205 / 220 (93.2%) |
 
 <!-- wpt-results: end -->

@@ -141,6 +141,11 @@ every profile and the kernel's settings, and all the boot files.
 - The usual browser rules apply (localStorage per origin, no third-party
   cookies, the pinned Public Suffix List), with 5 MiB of storage per origin
   and in all, in a database of at most 6 MiB.
+- IndexedDB keeps each page's databases in that page's memory, as a private
+  window does, through WebCore's own database server in the page's process
+  (`programs/browser/web_indexeddb.cpp`): they last while the page's process
+  does, and other pages do not see them. Values holding a Blob or File are
+  refused.
 
 ## Updates
 
@@ -193,6 +198,10 @@ Each opens with what it changes.
   to 100 ms for a rendering update before each of its first three external or
   long blocking scripts, once it has parsed something since it last yielded,
   so what comes before them shows first.
+- **Event loop:** a page's loop runs WebKit's run loop once a pass, then
+  waits for events up to 8 ms, no longer than WebKit's next timer and not at
+  all while WebKit has work queued (`programs/browser/web_main.cpp`). Work
+  that another thread queues during a wait runs when the wait ends.
 - **Workers and frames:** dedicated and shared workers, shared ones in the
   page's process (`programs/browser/web_workers.cpp`). Frames of any origin
   run in their page's process (`programs/browser/web_navigation.cpp`). WebCore
@@ -203,11 +212,10 @@ Each opens with what it changes.
   Fullscreen APIs, and the cross-origin opener and embedder policies.
   Fullscreen fills the page's view between the bars. A form with invalid
   fields does not submit; the first takes the focus, with no message.
-- **Not available:** IPv6, WebSocket, file uploads, IndexedDB, service
-  workers, Web Audio, WebAssembly, `crypto.subtle` and WebGPU. A WebSocket
-  fails as if its server could not be reached
-  (`programs/browser/web_network.cpp`). Video plays only through Media Source
-  Extensions ([Video](#video)).
+- **Not available:** IPv6, WebSocket, file uploads, service workers, Web
+  Audio, WebAssembly, `crypto.subtle` and WebGPU. A WebSocket fails as if its
+  server could not be reached (`programs/browser/web_network.cpp`). Video
+  plays only through Media Source Extensions ([Video](#video)).
 - **Tests:** `make wpt` runs about 13,000 [web-platform-tests](wpt.md) in
   QEMU against a baseline in the repository.
 - **Identity** (`programs/browser/web_navigation.cpp`): sites see Safari on

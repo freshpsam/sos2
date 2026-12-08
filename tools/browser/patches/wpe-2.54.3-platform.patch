@@ -7,7 +7,10 @@ own files).
 - WTF: OS(SOS2), a Unix without signals, semaphores or thread priorities;
   thread suspension and register reads through the SDK (for the GC's
   conservative scan); monotonic waits; the clock, the core count, random
-  numbers, the memory footprint and the guard pages of reservations.
+  numbers, the memory footprint and the guard pages of reservations. The
+  generic RunLoop tells when it next has work (at once while dispatched
+  functions wait, else when its earliest timer is due): the browser's page
+  loop waits for SOS2's events itself and sleeps no longer than that.
 - bmalloc: zeroing through MADV_DONTNEED (SOS2's mmap never replaces a
   mapping), libpas's assertion macro and its pair helpers on 32-bit x86 as
   on ARM32 (GCC has no 128-bit integer there; libpas runs on 64-bit
@@ -420,6 +423,23 @@ own files).
  #elif OS(UNIX)
      ssize_t amountRead = 0;
      while (static_cast<size_t>(amountRead) < buffer.size()) {
+--- a/Source/WTF/wtf/RunLoop.h
++++ b/Source/WTF/wtf/RunLoop.h
+@@ -146,6 +146,14 @@ public:
+     WTF_EXPORT_PRIVATE static void setWakeUpCallback(WTF::Function<void()>&&);
+ #endif
+ 
++#if USE(GENERIC_EVENT_LOOP)
++    // When this loop next has work, for a loop that waits for events itself
++    // between cycles, asked on the loop's thread: at once (a time in the past)
++    // while dispatched functions wait, else when the earliest timer is due
++    // (infinity with none).
++    WTF_EXPORT_PRIVATE MonotonicTime nextWorkTime();
++#endif
++
+ #if USE(WINDOWS_EVENT_LOOP)
+     using WindowsMessageHandler = Function<bool(MSG&)>;
+     WTF_EXPORT_PRIVATE static void setWindowsMessageHandler(WindowsMessageHandler&&);
 --- a/Source/WTF/wtf/Threading.h
 +++ b/Source/WTF/wtf/Threading.h
 @@ -57,7 +57,7 @@
@@ -466,6 +486,28 @@ own files).
  }
  
  } // namespace WTF
+--- a/Source/WTF/wtf/generic/RunLoopGeneric.cpp
++++ b/Source/WTF/wtf/generic/RunLoopGeneric.cpp
+@@ -242,6 +242,19 @@ void RunLoop::setWakeUpCallback(WTF::Function<void()>&& function)
+     RunLoop::currentSingleton().m_wakeUpCallback = WTF::move(function);
+ }
+ 
++MonotonicTime RunLoop::nextWorkTime()
++{
++    if (!m_currentIteration.isEmpty())
++        return { };
++    {
++        Locker locker { m_nextIterationLock };
++        if (!m_nextIteration.isEmpty())
++            return { };
++    }
++    Locker locker { m_loopLock };
++    return m_schedules.isEmpty() ? MonotonicTime::infinity() : m_schedules.first()->scheduledTimePoint();
++}
++
+ // RunLoop operations are thread-safe. These operations can be called from outside of the RunLoop's thread.
+ // For example, WorkQueue::{dispatch, dispatchAfter} call the operations of the WorkQueue thread's RunLoop
+ // from the caller's thread.
 --- a/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
 +++ b/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
 @@ -120,12 +120,19 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END

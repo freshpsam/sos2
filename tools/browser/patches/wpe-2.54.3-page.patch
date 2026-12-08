@@ -7,21 +7,43 @@ The page in SOS2's browser (programs/browser).
   that what a page opens with shows while they run.
 - With the visual viewport off, the layout viewport still follows
   scrolling.
-- Workers start without IndexedDB, which SOS2 does not provide.
+- IndexedDB's backing stores may live on the main thread, where the page
+  runs WebCore's database server (programs/browser/web_indexeddb.cpp), and
+  with no directory the server keeps databases in SQLite's in-memory store,
+  as WebKit's private browsing does: the older HashMap store ignores
+  getAll()'s direction.
 
---- a/Source/WebCore/dom/Document.cpp
-+++ b/Source/WebCore/dom/Document.cpp
-@@ -5090,6 +5090,10 @@ void Document::setTrustedTypesEnforcement(JSC::TrustedTypesEnforcement enforceme
+--- a/Source/WebCore/Modules/indexeddb/server/IDBBackingStore.h
++++ b/Source/WebCore/Modules/indexeddb/server/IDBBackingStore.h
+@@ -63,7 +63,7 @@ class IDBBackingStore : public CanMakeThreadSafeCheckedPtr<IDBBackingStore> {
+     WTF_MAKE_TZONE_ALLOCATED(IDBBackingStore);
+     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(IDBBackingStore);
+ public:
+-    virtual ~IDBBackingStore() { RELEASE_ASSERT(!isMainThread()); }
++    virtual ~IDBBackingStore() = default;
  
- IDBClient::IDBConnectionProxy* Document::idbConnectionProxy()
+     virtual IDBError getOrEstablishDatabaseInfo(IDBDatabaseInfo&) = 0;
+     virtual uint64_t databaseVersion() = 0;
+@@ -120,7 +120,7 @@ public:
+     virtual void handleLowMemoryWarning() = 0;
+ 
+ protected:
+-    IDBBackingStore() { RELEASE_ASSERT(!isMainThread()); }
++    IDBBackingStore() = default;
+ };
+ 
+ } // namespace IDBServer
+--- a/Source/WebCore/Modules/indexeddb/server/IDBServer.cpp
++++ b/Source/WebCore/Modules/indexeddb/server/IDBServer.cpp
+@@ -124,7 +124,7 @@ std::unique_ptr<IDBBackingStore> IDBServer::createBackingStore(const IDBDatabase
  {
-+    // Creating a worker must not contact an unavailable IndexedDB provider
-+    // when the API is disabled in the document and inherited worker settings.
-+    if (!settings().indexedDBAPIEnabled())
-+        return nullptr;
-     if (RefPtr connectionProxy = m_idbConnectionProxy; connectionProxy && !connectionProxy->isValid())
-         m_idbConnectionProxy = nullptr;
-     if (!m_idbConnectionProxy) {
+     ASSERT(!isMainThread());
+     if (m_databaseDirectoryPath.isEmpty())
+-        return makeUnique<MemoryIDBBackingStore>(identifier);
++        return makeUnique<SQLiteMemoryIDBBackingStore>(identifier);
+ 
+     if (identifier.isTransient())
+         return makeUnique<MemoryIDBBackingStore>(identifier);
 --- a/Source/WebCore/html/HTMLFormControlElement.cpp
 +++ b/Source/WebCore/html/HTMLFormControlElement.cpp
 @@ -228,7 +228,7 @@ bool HTMLFormControlElement::isKeyboardFocusable(const FocusEventData& focusEven
@@ -256,14 +278,3 @@ The page in SOS2's browser (programs/browser).
      // Size of initial containing block, anchored at scroll position, in document coordinates (unchanged by scale factor).
      return LayoutRect(m_layoutViewportOrigin, baseLayoutViewportSize());
  }
---- a/Source/WebCore/workers/WorkerGlobalScope.cpp
-+++ b/Source/WebCore/workers/WorkerGlobalScope.cpp
-@@ -240,6 +240,8 @@ RefPtr<RTCDataChannelRemoteHandlerConnection> WorkerGlobalScope::createRTCDataCh
- 
- IDBClient::IDBConnectionProxy* WorkerGlobalScope::idbConnectionProxy()
- {
-+    if (!settingsValues().indexedDBAPIEnabled)
-+        return nullptr;
-     if (RefPtr connectionProxy = m_connectionProxy; connectionProxy && connectionProxy->isValid())
-         return m_connectionProxy.get();
- 

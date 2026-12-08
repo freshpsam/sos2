@@ -18,11 +18,13 @@ Open work; the other documents describe what exists.
    area by area, and run the tests skipped now: HTTPS (SOS2 trusting WPT's
    test authority in test runs), reftests (screenshots compared) and
    testdriver tests (input through QMP). Add WebSocket (live chat, scores
-   and feeds fail to connect), IndexedDB, service workers, Cache Storage,
-   downloads, media files outside Media Source Extensions, more codecs (VP9,
-   Opus), Web Audio and other web APIs. Draw WebGL on the tablet's GPU, as
-   the phones do on theirs. Add website-data controls and per-site process
-   isolation: every page shares the browser profile.
+   and feeds fail to connect), service workers, Cache Storage, downloads,
+   media files outside Media Source Extensions, more codecs (VP9, Opus), Web
+   Audio and other web APIs. Keep IndexedDB's databases on disk, one copy
+   for all of a site's pages, with Blob values: each page now keeps its own
+   in memory. Draw WebGL on the tablet's GPU, as the phones do on theirs. Add
+   website-data controls and per-site process isolation: every page shares
+   the browser profile.
 7. **Sound.** Headphones on the Redmi 2 (jack detection through the
    PM8916's MBHC and the jack's switch, GPIO 8); the Nexus 5's earpiece,
    headset jack and microphones; the tablet's headphone microphone and
