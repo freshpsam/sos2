@@ -471,7 +471,7 @@ digits and hyphens, also names its profile.
 | --- | --- |
 | `app.json` | `{"name": "Calculator"}`: the name under its icon, 1 to 12 printable ASCII characters. Optionally `"libraries": ["terminal"]`, SDK libraries to link: `terminal` (the [terminal](#sos2terminalh)), `gles` ([OpenGL ES](#sos2glesh)), `mbedtls`, `mbedx509`, `mbedcrypto`, or any other in the SDK's `lib`. |
 | `icon.txt` | Square pixel art, scaled to 48 × 48. `color <character> <RRGGBB>` lines name the colours, `.` is transparent, `# ` starts a comment, and the other lines are the rows. Their count must divide 48. |
-| `*.c` | The program. Every C file in the directory is compiled, with `-Wall -Wextra -Werror`, together with the desktop's drawing code. |
+| `*.c` | The program. Every C file in the app directory and its subdirectories is compiled, with `-Wall -Wextra -Werror`, together with the desktop's drawing code. |
 
 ## Building and installing
 
@@ -543,8 +543,9 @@ int main(void) {
 }
 ```
 
-`apps/calculator` is a complete small app in this shape, and `apps/rabbit`
-one on the terminal library.
+`apps/calculator` is a complete small app in this shape, `apps/rabbit`
+uses the terminal library, and [quake](../apps/quake/README.md)
+uses the OpenGL ES library.
 
 ## `<sos2.h>`
 

@@ -73,9 +73,11 @@ def icon_pixels(path):
 
 
 def inputs(directory):
-    """What a program is compiled from: its directory's C sources and the
-    desktop's drawing code."""
-    return [*sorted(directory.glob('*.c')), ROOT/'kernel/graphics.c']
+    """The program's C sources followed by the desktop's drawing code."""
+    sources = sorted(directory.rglob('*.c') if directory.parent == APPS else directory.glob('*.c'))
+    if not sources:
+        raise RuntimeError(f'{directory}: no C sources')
+    return [*sources, ROOT/'kernel/graphics.c']
 
 
 def program(directory, out, libraries):
@@ -83,8 +85,6 @@ def program(directory, out, libraries):
     for library in libraries:
         if not re.fullmatch(r'[a-z0-9_]+', library) or not (runtime.SYSROOT/'lib'/f'lib{library}.a').is_file():
             raise RuntimeError(f'{directory}: no SDK library {library!r}; run make engine')
-    if not any(directory.glob('*.c')):
-        raise RuntimeError(f'{directory}: no C sources')
     sources = inputs(directory)
     out.mkdir(parents=True, exist_ok=True)
     linked, stripped = out/'program.elf', out/'program'
