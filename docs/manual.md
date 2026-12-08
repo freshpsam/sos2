@@ -544,7 +544,7 @@ int main(void) {
 ```
 
 `apps/calculator` is a complete small app in this shape, `apps/rabbit`
-uses the terminal library, and [quake](../apps/quake/README.md)
+uses the terminal library, and [Quake](../apps/quake/README.md)
 uses the OpenGL ES library.
 
 ## `<sos2.h>`

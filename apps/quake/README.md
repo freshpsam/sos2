@@ -1,4 +1,4 @@
-# quake
+# Quake
 
 An offline SOS2 arena match on the built-in map. A match ends when
 you or one of the three bots reaches eight frags. Fighters respawn automatically.
@@ -19,7 +19,7 @@ damage on impact.
 
 Build it with the usual SOS2 app targets. Run `make fetch` first on a fresh
 checkout. For an x64 QEMU session run
-`make ARCH=x64 engine` and `make ARCH=x64 run`, then open quake from
+`make ARCH=x64 engine` and `make ARCH=x64 run`, then open Quake from
 the dock. The corresponding device targets package `quake.sos2app`
 under `build/apps-<arch>/`. The package contains the header, icon, and a
 stripped executable with the compressed level embedded. It needs no files in
