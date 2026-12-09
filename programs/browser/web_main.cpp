@@ -1,4 +1,5 @@
 #include "config.h"
+#include <WebCore/ColorChooser.h>
 #include <WebCore/Document.h>
 #include <WebCore/DocumentFullscreen.h>
 #include <WebCore/DocumentView.h>
@@ -52,6 +53,7 @@
 #include "web_compositor.h"
 #include "http_client.h"
 #include "web_bar.h"
+#include "web_picker.h"
 
 namespace SOS2 {
 void installPlatformStrategies();
@@ -226,7 +228,7 @@ public:
         std::thread([this] { run(); }).detach();
     }
 
-    // While the page shows.
+    // While the page shows, and nothing covers it.
     void setEnabled(bool enabled) {
         if (m_enabled.exchange(enabled, std::memory_order_relaxed) == enabled || !enabled) return;
         SOS2::presentationsMade.fetch_add(1, std::memory_order_release);
@@ -241,7 +243,10 @@ private:
             bool valid = false, playing = false;
             if (m_enabled.load(std::memory_order_relaxed)) {
                 std::lock_guard lock(SOS2::surfaceLock());
-                valid = m_compositor.presentation().valid;
+                // Disabled while it waited: whatever covers the view now
+                // (web_picker.h) took the lock after disabling it.
+                valid =
+                    m_enabled.load(std::memory_order_relaxed) && m_compositor.presentation().valid;
                 if (valid) playing = presentFrame();
             }
             if (!valid) {
@@ -343,6 +348,10 @@ public:
     void triggerRenderingUpdate() final { schedule.updatePending = true; }
 
     GraphicsLayerFactory *graphicsLayerFactory() const final { return &compositor.factory(); }
+
+    RefPtr<ColorChooser> createColorChooser(ColorChooserClient &client, const Color &color) final {
+        return SOS2::createColorPicker(client, color);
+    }
 
     void attachRootGraphicsLayer(LocalFrame &, GraphicsLayer *layer) final {
         bool wasActive = compositor.active();
@@ -471,6 +480,23 @@ void applySettings(Settings &settings) {
     settings.setCSSFontVariantEmojiEnabled(true);
     settings.setCSSTextTransformMathAutoEnabled(true);
     settings.setCoreMathMLEnabled(true);
+    // Scoped custom element registries (new CustomElementRegistry(), given to
+    // attachShadow() or createElement()): shipped in Safari, though WebKit
+    // turns them on for Apple's ports alone.
+    settings.setScopedCustomElementRegistryEnabled(true);
+    // The date, time and colour controls Safari on an iPhone has. A date or
+    // time control is a row of fields, as on a Mac: digits from the keyboard
+    // (web_input.cpp) fill the field in focus, and '/', '-', ':' or an arrow
+    // moves to the next. A colour is chosen on the browser's own panel
+    // (web_picker.h).
+    settings.setDateTimeInputsEditableComponentsEnabled(true);
+    settings.setInputTypeDateEnabled(true);
+    settings.setInputTypeTimeEnabled(true);
+    settings.setInputTypeDateTimeLocalEnabled(true);
+    settings.setInputTypeMonthEnabled(true);
+    settings.setInputTypeWeekEnabled(true);
+    settings.setInputTypeColorEnabled(true);
+    settings.setInputTypeColorEnhancementsEnabled(true);
     settings.setTextAreasAreResizable(true);
     settings.setNeedsSiteSpecificQuirks(true);
     settings.setDefaultFontSize(18);
@@ -548,6 +574,13 @@ int main() {
         SkImageInfo::Make(SOS2::barWidth, pageHeight, kBGRA_8888_SkColorType, kPremul_SkAlphaType),
         surfacePixels.data(), surfaceWidth * 4);
     if (!barCanvas) return 3;
+    // The colour panel (web_picker.h) covers the view while it is open, drawn
+    // over the pixels last presented: the page's own stay as they were, and
+    // its frames run without painting, their damage kept, until it closes.
+    auto panelCanvas = SkCanvas::MakeRasterDirect(
+        SkImageInfo::Make(pageWidth, pageHeight, kBGRA_8888_SkColorType, kPremul_SkAlphaType),
+        presentedPixels, surfaceWidth * 4);
+    if (!panelCanvas) return 3;
     // Every surface draws text as WebKit's own layer tiles do (contrast and
     // gamma from FontRenderOptions), so text keeps its weight across paths.
     auto surfaceProps = FontRenderOptions::singleton().createSurfaceProps();
@@ -566,11 +599,20 @@ int main() {
     } presenterStop;
 
     SOS2::Input input(page.get());
+    bool covered = false; // by the colour panel
     bool painted = false;
     bool wasVisible = false;
     // What the surface events say: whether the surface is on screen. A new
     // process finds one waiting.
     bool visible = false;
+    // Whether a frame has work: a rendering update, or damage or the
+    // compositor's own animations to show where nothing covers them.
+    auto frameWanted = [&] {
+        return schedule.updatePending ||
+               (!covered &&
+                (schedule.hasDamage() || (compositor.active() && compositor.needsComposite())) &&
+                (visible || !painted));
+    };
     uint64_t nextFrame = 0;
     uint32_t waitUs = 0;
     for (;;) {
@@ -595,10 +637,43 @@ int main() {
                 // Off the screen it keeps the rows it had.
                 if (!visible) continue;
             }
-            if (bar.route(event, page.get())) input.handle(event);
+            if (!bar.route(event, page.get())) continue;
+            // The open panel takes the view's pointer, keys and wheel. A press
+            // on it ends a gesture the page still had.
+            if (SOS2::ColorPanel::open() &&
+                (event.type == USER_EVENT_POINTER || event.type == USER_EVENT_KEY ||
+                 event.type == USER_EVENT_WHEEL)) {
+                if (event.type == USER_EVENT_POINTER && (event.flags & USER_EVENT_DOWN) &&
+                    event.code == 1) {
+                    auto cancel = event;
+                    cancel.flags = USER_EVENT_CANCEL;
+                    input.handle(cancel);
+                }
+                SOS2::ColorPanel::handle(event, pageWidth, pageHeight);
+            } else input.handle(event);
         }
         if (page->isVisible() != visible) page->setIsVisible(visible);
-        presenter.setEnabled(visible);
+        // The panel waits for the page's first frame, which carries the side
+        // bar. Opened, changed or closed, it is presented whole, or the view's
+        // own pixels are again.
+        bool panelOpen = hasPresented && SOS2::ColorPanel::open();
+        presenter.setEnabled(visible && !panelOpen);
+        if (panelOpen ? !covered || SOS2::ColorPanel::stale() : covered) {
+            std::lock_guard surfaceGuard(SOS2::surfaceLock());
+            covered = panelOpen;
+            if (panelOpen) SOS2::ColorPanel::draw(*panelCanvas, pageWidth, pageHeight);
+            else {
+                // What the page drew meanwhile is still in its damage, and a
+                // scroll its pixels made goes with them.
+                for (unsigned y = 0; y < pageHeight; ++y)
+                    std::memcpy(presentedPixels + y * surfaceWidth, pixels + y * surfaceWidth,
+                                pageWidth * 4);
+                schedule.presentScroll = {};
+                schedule.multipleScrolls = false;
+            }
+            user_surface_rect view{0, 0, pageWidth, pageHeight};
+            if (presentView(presentedPixels, {}, &view, 1)) return 4;
+        }
         // The shell and compositor retain the last presented page. Hidden-page
         // invalidations remain in schedule.damage; visibility alone only needs
         // a rendering update, not a full raster/upload of unchanged content.
@@ -614,10 +689,7 @@ int main() {
             schedule.refineAfter = 0;
         }
         if (compositor.active() && compositor.refinementDue(now)) schedule.updatePending = true;
-        bool compositeDue = compositor.active() && compositor.needsComposite();
-        if (now >= nextFrame &&
-            (schedule.updatePending ||
-             ((schedule.hasDamage() || compositeDue) && (visible || !painted)))) {
+        if (now >= nextFrame && frameWanted()) {
             // Schedule against frame start; work no longer adds a fixed sleep
             // to every frame. WebKit applies hidden-page animation/timer policy.
             nextFrame = now + 16667;
@@ -631,7 +703,8 @@ int main() {
                 if (compositor.active()) frame->view()->flushCompositingStateIncludingSubframes();
             }
             bool composited = compositor.active();
-            if ((composited ? compositor.needsComposite() || schedule.presentScroll.rect.width
+            if (!covered &&
+                (composited ? compositor.needsComposite() || schedule.presentScroll.rect.width
                             : schedule.hasDamage()) &&
                 (visible || !painted)) {
                 // The video presenter draws into the surface and presents too.
@@ -784,10 +857,7 @@ int main() {
         // running layout, rasterization or framebuffer copies on an idle page.
         now = microseconds();
         uint64_t delayUs = 8000;
-        // A composite is due for the compositor's own animations as well.
-        compositeDue = compositor.active() && compositor.needsComposite();
-        if (schedule.updatePending ||
-            ((schedule.hasDamage() || compositeDue) && (visible || !painted)))
+        if (frameWanted())
             delayUs = nextFrame > now ? std::min<uint64_t>(4000, nextFrame - now) : 1;
         // WebKit's queued work runs at once and its timers when due, not at
         // the end of a sleep: a request's reply and a zero timeout would each

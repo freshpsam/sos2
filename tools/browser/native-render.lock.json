@@ -19,6 +19,12 @@
       "sha256": "8f0012234b464ce50890c490f18194f913a7b1f4e6a03d6644179fa0f867d0cf"
     },
     {
+      "name": "brotli",
+      "url": "https://codeload.github.com/google/brotli/tar.gz/refs/tags/v1.2.1",
+      "archive": "brotli-1.2.1.tar.gz",
+      "sha256": "98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f"
+    },
+    {
       "name": "freetype",
       "url": "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz",
       "archive": "freetype-2.13.3.tar.xz",

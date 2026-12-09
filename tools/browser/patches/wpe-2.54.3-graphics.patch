@@ -16,7 +16,14 @@ Painting, compositing and text on SOS2.
   Coordinated Graphics; fixed elements' layers follow page scrolling.
 - Text: fallback fonts from Skia's directory manager that cover a whole
   cluster (emoji first where asked), supplementary characters shaped by
-  HarfBuzz, and emoji pages resolved character by character.
+  HarfBuzz, and emoji pages resolved character by character. As on GTK and
+  WPE, HarfBuzz also shapes the simple path's runs that kerning or
+  ligatures change: Skia has no Font::applyTransforms, so no text was
+  kerned and no ligature formed, icon fonts' included. Variable web fonts
+  take their optical size from the font size (font-optical-sizing: auto),
+  which WebKit's Skia code left to do. The port unpacks WOFF and WOFF2
+  fonts once (WOFFFileFormatSOS2.cpp): FreeType would unpack them for every
+  face, and Skia opens one for each variation instance.
 - WebGL: ANGLE's OpenGL ES backend on the phones' Adrenos (freedreno
   through SOS2's render node) when the kernel offers them, else on Mesa's
   software device (softpipe), both in the system's GL library. ANGLE takes
@@ -442,19 +449,68 @@ Painting, compositing and text on SOS2.
  #endif
 --- a/Source/WebCore/platform/graphics/FontCascade.cpp
 +++ b/Source/WebCore/platform/graphics/FontCascade.cpp
-@@ -871,6 +871,12 @@ FontCascade::CodePath FontCascade::characterRangeCodePath(std::span<const char16
+@@ -381,7 +381,7 @@ float FontCascade::width(CodePath codePathToUse, const TextRun& run, SingleThrea
+ 
+ NEVER_INLINE float FontCascade::widthForSimpleTextSlow(StringView text, TextDirection textDirection, GlyphGeometryCacheEntry* cacheEntry) const
+ {
+-#if PLATFORM(GTK) || PLATFORM(WPE)
++#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(SOS2)
+     TextRun run { text, 0, 0, ExpansionBehavior::defaultBehavior(), textDirection, false, false };
+     float result = width(CodePath::Simple, run);
+ #else
+@@ -674,7 +674,7 @@ bool FontCascade::shouldDisableFontSubpixelAntialiasingForTesting()
+ 
+ bool FontCascade::canHandleRunAsSimpleText(const TextRun& run, unsigned from, unsigned to) const
+ {
+-#if !PLATFORM(GTK) && !PLATFORM(WPE) && !USE(FREETYPE)
++#if !PLATFORM(GTK) && !PLATFORM(WPE) && !PLATFORM(SOS2) && !USE(FREETYPE)
+     // FIXME: Use the fast code path once it handles partial runs with kerning and ligatures. See http://webkit.org/b/100050
+     return !((enableKerning() || requiresShaping()) && (from || to != run.length()));
+ #else
+@@ -685,7 +685,7 @@ bool FontCascade::canHandleRunAsSimpleText(const TextRun& run, unsigned from, un
+ #endif
+ }
+ 
+-#if PLATFORM(GTK) || PLATFORM(WPE)
++#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(SOS2)
+ bool FontCascade::shouldUseComplexTextControllerForSimpleText() const
+ {
+     // For ports that doesn't implement Font::applyTransforms, we can only use WidthIterator when we know for sure
+@@ -871,6 +871,14 @@ FontCascade::CodePath FontCascade::characterRangeCodePath(std::span<const char16
              if (!U16_IS_TRAIL(next))
                  continue;
  
 +#if OS(SOS2)
-+            // The simple path inserts an extra glyph for the trailing surrogate,
-+            // but this port has no Font::applyTransforms to remove it. Let
-+            // HarfBuzz shape supplementary characters as complete code points.
++            // The simple path, which only text-rendering: optimizeSpeed text
++            // takes here (shouldUseComplexTextControllerForSimpleText), inserts
++            // an extra glyph for the trailing surrogate, and this port has no
++            // Font::applyTransforms to remove it. Let HarfBuzz shape
++            // supplementary characters as complete code points.
 +            return CodePath::Complex;
 +#endif
              char32_t supplementaryCharacter = U16_GET_SUPPLEMENTARY(c, next);
  
              if (supplementaryCharacter < 0x10A00)
+--- a/Source/WebCore/platform/graphics/FontCascade.h
++++ b/Source/WebCore/platform/graphics/FontCascade.h
+@@ -278,7 +278,7 @@ public:
+     void updateEnableKerning() { m_enableKerning = computeEnableKerning(); }
+     void updateRequiresShaping() { m_requiresShaping = computeRequiresShaping(); }
+ 
+-#if PLATFORM(GTK) || PLATFORM(WPE)
++#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(SOS2)
+     bool shouldUseComplexTextControllerForSimpleText() const;
+ #endif
+ 
+@@ -317,7 +317,7 @@ private:
+             return true;
+         case CodePath::Simple:
+         case CodePath::SimpleWithGlyphOverflow:
+-#if PLATFORM(GTK) || PLATFORM(WPE)
++#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(SOS2)
+             return shouldUseComplexTextControllerForSimpleText();
+ #else
+             return false;
 --- a/Source/WebCore/platform/graphics/FontCascadeFonts.cpp
 +++ b/Source/WebCore/platform/graphics/FontCascadeFonts.cpp
 @@ -556,7 +556,16 @@ GlyphData FontCascadeFonts::glyphDataForCharacter(char32_t c, const FontCascadeD
@@ -497,6 +553,17 @@ Painting, compositing and text on SOS2.
                      return t2;
                  if (x > x2)
                      t0 = t2;
+--- a/Source/WebCore/platform/graphics/WOFFFileFormat.cpp
++++ b/Source/WebCore/platform/graphics/WOFFFileFormat.cpp
+@@ -306,7 +306,7 @@ bool convertWOFFToSfntIfNecessary(RefPtr<SharedBuffer>& buffer)
+     return true;
+ }
+ 
+-#else
++#elif !PLATFORM(SOS2)
+ 
+ bool convertWOFFToSfntIfNecessary(RefPtr<SharedBuffer>&)
+ {
 --- a/Source/WebCore/platform/graphics/cpu/arm/filters/FEBlendNeonApplier.cpp
 +++ b/Source/WebCore/platform/graphics/cpu/arm/filters/FEBlendNeonApplier.cpp
 @@ -120,6 +120,7 @@ void FEBlendNeonApplier::applyPlatform(unsigned char* srcPixelArrayA, unsigned c
@@ -710,6 +777,40 @@ Painting, compositing and text on SOS2.
      m_skiaSystemFallbackFontCache.clear();
  #endif
  }
+--- a/Source/WebCore/platform/graphics/skia/FontCustomPlatformDataSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCustomPlatformDataSkia.cpp
+@@ -58,7 +58,17 @@ FontPlatformData FontCustomPlatformData::fontPlatformData(const FontDescription&
+             if (iterator == defaultValues.end())
+                 return;
+ 
+-            variationsToBeApplied.append({ SkSetFourByteTag(tag[0], tag[1], tag[2], tag[3]), iterator->value.clamp(value) });
++            // A later value for an axis replaces an earlier one, as in Skia,
++            // so that one instance is cached once: an explicit 'opsz' would
++            // otherwise make a copy of the font for every size.
++            SkFontArguments::VariationPosition::Coordinate coordinate { SkSetFourByteTag(tag[0], tag[1], tag[2], tag[3]), iterator->value.clamp(value) };
++            for (auto& applied : variationsToBeApplied) {
++                if (applied.axis == coordinate.axis) {
++                    applied.value = coordinate.value;
++                    return;
++                }
++            }
++            variationsToBeApplied.append(coordinate);
+         };
+ 
+         float weight = description.weight();
+@@ -81,7 +91,11 @@ FontPlatformData FontCustomPlatformData::fontPlatformData(const FontDescription&
+             applyVariation(FontVariationAxisTag::slnt, -slope);
+         }
+ 
+-        // FIXME: optical sizing.
++        // font-optical-sizing: auto sets the opsz axis to the font size in CSS
++        // pixels, as Chrome and Firefox do; font-variation-settings, applied
++        // after it, wins.
++        if (description.opticalSizing() == FontOpticalSizing::Auto)
++            applyVariation(FontVariationAxisTag::opsz, description.computedSize());
+ 
+         const auto& variations = description.variationSettings();
+         for (auto& variation : variations)
 --- a/Source/WebCore/platform/graphics/skia/PlatformDisplaySkia.cpp
 +++ b/Source/WebCore/platform/graphics/skia/PlatformDisplaySkia.cpp
 @@ -42,6 +42,10 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
@@ -811,3 +912,14 @@ Painting, compositing and text on SOS2.
              if (auto* viewportConstrainedObjects = m_renderView.frameView().viewportConstrainedObjects()) {
                  for (auto& renderer : *viewportConstrainedObjects) {
                      if (auto* layer = renderer.layer())
+--- a/Source/WebCore/rendering/svg/SVGTextMetricsBuilder.cpp
++++ b/Source/WebCore/rendering/svg/SVGTextMetricsBuilder.cpp
+@@ -104,7 +104,7 @@ void SVGTextMetricsBuilder::advanceIterator(ComplexTextController& complexTextCo
+ 
+ static inline bool NODELETE shouldUseComplexTextController(FontCascade::CodePath codePathToUse, const FontCascade& scaledFont)
+ {
+-#if PLATFORM(GTK) || PLATFORM(WPE)
++#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(SOS2)
+     if (codePathToUse != FontCascade::CodePath::Complex && scaledFont.shouldUseComplexTextControllerForSimpleText())
+         return true;
+ #else

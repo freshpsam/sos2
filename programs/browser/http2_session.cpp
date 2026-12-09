@@ -56,9 +56,11 @@ struct HTTP2Session::Impl {
             text(trim({reinterpret_cast<const char *>(data), size}));
         if (key == ":status") {
             auto parsed = std::from_chars(text.data(), text.data() + text.size(), value->status);
+            // Any three digits from 100, as over HTTP/1: Fetch exposes codes
+            // past 599 to scripts.
             if (value->headersReady || text.size() != 3 || parsed.ec != std::errc() ||
                 parsed.ptr != text.data() + text.size() || value->status < 100 ||
-                value->status > 599 || value->status == 101)
+                value->status == 101)
                 return reject(*value, "Invalid HTTP/2 status");
         } else if (value->headersReady) {
             // Trailers cannot replace framing, encoding or the response policy
@@ -252,7 +254,7 @@ std::shared_ptr<HTTP2Stream> HTTP2Session::submit(Request &request) {
                        {":scheme", "https"},
                        {":authority", authority(request)},
                        {":path", request.target},
-                       {"accept-encoding", "gzip, deflate"}};
+                       {"accept-encoding", acceptEncoding(request)}};
     for (auto &header : request.headers) headers.emplace_back(lower(header.first), header.second);
     if (!request.body.empty() || request.method == "POST" || request.method == "PUT" ||
         request.method == "PATCH")

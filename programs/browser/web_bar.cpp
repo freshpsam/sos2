@@ -7,15 +7,10 @@
 
 namespace SOS2 {
 
-// The desktop's colours (kernel/protection/page_host.c): the band, a button
-// and its mark, and both dimmed.
-static constexpr SkColor band = 0xff17232c, face = 0xff31515c, mark = 0xfff1f5f6,
-                         dimFace = 0xff22363f, dimMark = 0xffb9c9d0;
+// A dimmed button's colours, the desktop's too.
+static constexpr SkColor dimFace = 0xff22363f, dimMark = 0xffb9c9d0;
 
-// Marks drawn as the desktop's text is: 2 by 2 pixel squares, a line one
-// square thick.
-static constexpr int iconSize = 9, iconScale = 2;
-using Icon = const char *[iconSize];
+static constexpr int iconScale = 2;
 
 static constexpr Icon backIcon = {
     "....X....", "...X.....", "..X......", ".X.......", "XXXXXXXXX",
@@ -79,30 +74,35 @@ bool SideBar::route(user_event &event, WebCore::Page &page) {
 
 bool SideBar::stale() const { return !m_drawn || m_back != browserCanGoBack(); }
 
-static void drawButton(SkCanvas &canvas, int index, const Icon &icon, bool dim) {
+void drawButton(SkCanvas &canvas, const SkIRect &rect, const Icon &icon, SkColor face,
+                SkColor mark) {
     SkPaint paint;
-    int left = (barWidth - barButton) / 2, top = buttonTop(index);
-    paint.setColor(dim ? dimFace : face);
-    canvas.drawIRect(SkIRect::MakeXYWH(left, top, barButton, barButton), paint);
-    paint.setColor(dim ? dimMark : mark);
-    int inset = (barButton - iconSize * iconScale) / 2;
+    paint.setColor(face);
+    canvas.drawIRect(rect, paint);
+    paint.setColor(mark);
+    int left = rect.x() + (rect.width() - iconSize * iconScale) / 2;
+    int top = rect.y() + (rect.height() - iconSize * iconScale) / 2;
     for (int row = 0; row < iconSize; ++row)
         for (int column = 0; column < iconSize; ++column)
             if (icon[row][column] == 'X')
-                canvas.drawIRect(SkIRect::MakeXYWH(left + inset + column * iconScale,
-                                                   top + inset + row * iconScale, iconScale,
-                                                   iconScale),
+                canvas.drawIRect(SkIRect::MakeXYWH(left + column * iconScale, top + row * iconScale,
+                                                   iconScale, iconScale),
                                  paint);
+}
+
+static SkIRect buttonRect(int index) {
+    return SkIRect::MakeXYWH((barWidth - barButton) / 2, buttonTop(index), barButton, barButton);
 }
 
 void SideBar::draw(SkCanvas &canvas, int height) {
     m_drawn = true;
     m_back = browserCanGoBack();
     SkPaint paint;
-    paint.setColor(band);
+    paint.setColor(barBand);
     canvas.drawIRect(SkIRect::MakeWH(barWidth, height), paint);
-    drawButton(canvas, 0, backIcon, !m_back);
-    drawButton(canvas, 1, refreshIcon, false);
+    drawButton(canvas, buttonRect(0), backIcon, m_back ? barFace : dimFace,
+               m_back ? barMark : dimMark);
+    drawButton(canvas, buttonRect(1), refreshIcon, barFace, barMark);
 }
 
 }

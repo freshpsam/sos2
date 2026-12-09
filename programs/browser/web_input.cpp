@@ -3,6 +3,7 @@
 #include <WebCore/Document.h>
 #include <WebCore/DocumentView.h>
 #include <WebCore/DOMPasteAccess.h>
+#include <WebCore/DateComponents.h>
 #include <WebCore/Editor.h>
 #include <WebCore/EditorClient.h>
 #include <WebCore/EventHandler.h>
@@ -15,6 +16,7 @@
 #include <WebCore/KeyboardEvent.h>
 #include <WebCore/LocalFrame.h>
 #include <WebCore/LocalFrameInlines.h>
+#include <WebCore/NodeInlinesLight.h>
 #include <WebCore/LocalFrameView.h>
 #include <WebCore/Node.h>
 #include <WebCore/NodeDocument.h>
@@ -39,11 +41,17 @@ using namespace WebCore;
 using namespace WTF;
 
 // WebKit keeps input methods away from password fields (outside its GTK and
-// WPE ports), but here the keyboard is the only way to type into one.
+// WPE ports), but here the keyboard is the only way to type into one. It
+// types a date or time control's digits too, into the fields of its
+// user-agent shadow tree.
 static bool needsKeyboard(Element *element) {
     if (!element) return false;
+    if (element->isInUserAgentShadowTree())
+        if (auto *host = dynamicDowncast<HTMLInputElement>(element->shadowHost())) element = host;
     auto *input = dynamicDowncast<HTMLInputElement>(element);
-    if (!(input && input->isPasswordField()) && !element->shouldUseInputMethod()) return false;
+    bool typed =
+        input && (input->isPasswordField() || input->dateType() != DateComponentsType::Invalid);
+    if (!typed && !element->shouldUseInputMethod()) return false;
     if (auto *control = dynamicDowncast<HTMLFormControlElement>(element))
         return control->isMutable();
     return true;

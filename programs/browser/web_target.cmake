@@ -3,13 +3,17 @@ target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/http_parser.c
 target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/http2_session.cpp")
 target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_state.cpp" "${SOS2_ROOT}/programs/browser/web_storage.cpp" "${SOS2_ROOT}/programs/browser/web_indexeddb.cpp")
 target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_workers.cpp")
-target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_browser.cpp" "${SOS2_ROOT}/programs/browser/web_compositor.cpp" "${SOS2_ROOT}/programs/browser/web_bar.cpp")
+target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_browser.cpp" "${SOS2_ROOT}/programs/browser/web_compositor.cpp" "${SOS2_ROOT}/programs/browser/web_bar.cpp" "${SOS2_ROOT}/programs/browser/web_picker.cpp")
 if (USE_MIMALLOC)
     # Replaces the C library's malloc family with mimalloc (see web_malloc.c).
     target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_malloc.c")
 endif ()
 target_link_libraries(sos2-browser PRIVATE WebCore JavaScriptCore WTF PAL bmalloc)
 target_link_libraries(sos2-browser PRIVATE "${SOS2_MBEDTLS}" "${SOS2_MBEDX509}" "${SOS2_MBEDCRYPTO}" ZLIB::ZLIB)
+# Content-Encoding: br (http_client.cpp) uses the brotli decoder that
+# Freetype::Freetype brings to the link for WOFF2 fonts (OptionsSOS2.cmake).
+# Naming it here as well moved it in the link order, which cost the Nexus 5's
+# compressed image 15 KB.
 find_library(SOS2_NGHTTP2 nghttp2 REQUIRED)
 target_link_libraries(sos2-browser PRIVATE "${SOS2_NGHTTP2}")
 target_link_libraries(sos2-browser PRIVATE SQLite3::SQLite3)

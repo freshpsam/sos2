@@ -30,6 +30,7 @@
 #include <WebCore/BlobRegistry.h>
 #include <WebCore/CachedResource.h>
 #include <WebCore/Color.h>
+#include <WebCore/DataURLDecoder.h>
 #include <WebCore/LoaderStrategy.h>
 #include <WebCore/MediaStrategy.h>
 #include <WebCore/PasteboardItemInfo.h>
@@ -39,6 +40,7 @@
 #include <WebCore/PermissionState.h>
 #include <WebCore/PlatformStrategies.h>
 #include <WebCore/ResourceError.h>
+#include <WebCore/ResourceHandle.h>
 #include <WebCore/ResourceResponse.h>
 #include <WebCore/SecurityOrigin.h>
 #include <WebCore/SubresourceLoader.h>
@@ -142,11 +144,27 @@ public:
             });
     }
 
-    void loadResourceSynchronously(FrameLoader &, ResourceLoaderIdentifier, const ResourceRequest &,
-                                   ClientCredentialPolicy, const FetchOptions &,
-                                   const HTTPHeaderMap &, ResourceError &error, ResourceResponse &,
-                                   Vector<uint8_t> &) final {
-        error = unavailable();
+    // Read as serve() reads them: data: URLs and the browser's own pages
+    // here, blob: URLs from the page's blobs, the rest from the network
+    // (web_network.cpp), which leaves cookies to the request.
+    void loadResourceSynchronously(FrameLoader &, ResourceLoaderIdentifier,
+                                   const ResourceRequest &request, ClientCredentialPolicy,
+                                   const FetchOptions &, const HTTPHeaderMap &,
+                                   ResourceError &error, ResourceResponse &response,
+                                   Vector<uint8_t> &data) final {
+        auto &url = request.url();
+        if (url.protocolIsData()) {
+            auto result = DataURLDecoder::decode(url);
+            if (!result) {
+                error = {"SOS2"_s, 1, url, "Invalid data URL"_s};
+                return;
+            }
+            response = ResourceResponse::dataURLResponse(url, *result);
+            data = WTF::move(result->data);
+        } else if (isLocalURL(url)) error = readLocalResource(request, response, data);
+        else
+            ResourceHandle::loadResourceSynchronously(
+                nullptr, request, StoredCredentialsPolicy::Use, nullptr, error, response, data);
     }
 
     void pageLoadCompleted(Page &) final { }

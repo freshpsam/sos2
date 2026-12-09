@@ -8,6 +8,7 @@
 #include <mbedtls/platform_util.h>
 #include <psa/crypto.h>
 #include <psa/crypto_extra.h>
+#include <brotli/decode.h>
 #include <sos2.h>
 #include <zlib.h>
 #include <algorithm>
@@ -348,8 +349,12 @@ struct Client::Impl {
     std::vector<uint8_t> outgoing;
     std::vector<uint8_t> decoded;
     size_t decodedBytes = 0;
+    // The body's decoder for its coding: zlib's for gzip and deflate, or
+    // brotli's for br. encodedBytes counts what it has taken.
     z_stream inflater{};
-    bool encodingReady = false, inflateActive = false, inflateFinished = false, gzip = false;
+    BrotliDecoderState *brotli = nullptr;
+    size_t encodedBytes = 0;
+    bool encodingReady = false, inflateActive = false, streamEnded = false, gzip = false;
     // Bytes after the compressed data are discarded, and all that follow them.
     bool discarding = false;
     bool reused = false, retried = false, retrySafe = false;
@@ -368,7 +373,7 @@ struct Client::Impl {
         }
         std::string wire = request.method + " " + request.target +
                            " HTTP/1.1\r\nHost: " + authority(request) +
-                           "\r\nAccept-Encoding: gzip, deflate\r\n";
+                           "\r\nAccept-Encoding: " + acceptEncoding(request) + "\r\n";
         Headers forwarded;
         for (const auto &header : request.headers) {
             if (!validToken(header.first) || !validText(header.second)) {
@@ -460,6 +465,7 @@ struct Client::Impl {
     ~Impl() {
         close();
         if (inflateActive) inflateEnd(&inflater);
+        if (brotli) BrotliDecoderDestroyInstance(brotli);
     }
 
     void fail(const char *why, int error) {
@@ -521,26 +527,30 @@ struct Client::Impl {
             if (hasBody && !encoding.empty() && encoding != "identity") {
                 // x-gzip is gzip (RFC 9110 8.4.1.3).
                 gzip = encoding == "gzip" || encoding == "x-gzip";
-                if (!gzip && encoding != "deflate") {
+                if (!gzip && encoding != "deflate" && encoding != "br") {
                     fail("Unsupported HTTP content encoding", -3);
                     return false;
                 }
-                // deflate means zlib data (RFC 9110 8.4.1.2), but some servers
-                // send raw DEFLATE, which other browsers take too. The zlib
-                // header, two bytes, tells them apart.
-                if (!gzip && input.size() < 2 && !complete()) return true;
-                bool zlib = input.size() >= 2 && (input[0] & 0x0f) == 8 && input[0] >> 4 <= 7 &&
-                            (input[0] << 8 | input[1]) % 31 == 0;
-                if (inflateInit2(&inflater, gzip ? 31 : zlib ? 15 : -15) != Z_OK) {
+                if (encoding == "br")
+                    brotli = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+                else {
+                    // deflate means zlib data (RFC 9110 8.4.1.2), but some
+                    // servers send raw DEFLATE, which other browsers take too.
+                    // The zlib header, two bytes, tells them apart.
+                    if (!gzip && input.size() < 2 && !complete()) return true;
+                    bool zlib = input.size() >= 2 && (input[0] & 0x0f) == 8 && input[0] >> 4 <= 7 &&
+                                (input[0] << 8 | input[1]) % 31 == 0;
+                    inflateActive = inflateInit2(&inflater, gzip ? 31 : zlib ? 15 : -15) == Z_OK;
+                }
+                if (!inflateActive && !brotli) {
                     fail("Unable to initialize decompression", -3);
                     return false;
                 }
-                inflateActive = true;
             }
             encodingReady = true;
         }
-        if (!inflateActive) {
-            // As the inflate path below: while WebCore is behind, an HTTP/2
+        if (!inflateActive && !brotli) {
+            // As the decoding path below: while WebCore is behind, an HTTP/2
             // stream's bytes stay unconsumed, so its window, not this
             // buffer, holds the server back.
             if (h2Stream && !complete() && decoded.size() >= 256 * 1024) return false;
@@ -553,55 +563,56 @@ struct Client::Impl {
         }
         // A gzip representation may contain consecutive gzip members. A
         // later member can start in this buffer or arrive on a later poll.
-        if (inflateFinished && gzip && !discarding && !input.empty()) {
+        if (streamEnded && gzip && !discarding && !input.empty()) {
             if (input.size() < 2 && !complete()) return true;
             if (input.size() >= 2 && input[0] == 0x1f && input[1] == 0x8b) {
                 if (inflateReset(&inflater) != Z_OK) {
                     fail("Unable to initialize decompression", -3);
                     return false;
                 }
-                inflateFinished = false;
+                streamEnded = false;
             }
         }
         // Other bytes after the compressed data, such as a stray newline, are
         // discarded as other browsers do, with all that follows them.
-        if (inflateFinished && !input.empty()) {
+        if (streamEnded && !input.empty()) {
             discarding = true;
             if (h2Stream) connection->h2->consume(h2Stream, input.size());
             input.clear();
         }
         // Bound both output storage and CPU work per poll, including compressed
         // bombs. Keep encoded input until its output has been drained by WebCore.
-        inflater.next_in = input.data();
-        inflater.avail_in = input.size();
+        const uint8_t *next = input.data();
+        size_t available = input.size();
         // An HTTP/2 stream may hold its window, so decode a good piece of it.
         const size_t output = h2Stream ? 256 * 1024 : 65536, steps = h2Stream ? 16 : 4;
-        for (unsigned budget = 0; !inflateFinished && decoded.size() < output && budget < steps;
+        // Room for the pass's output at once, not in doublings: takeData()
+        // leaves nothing behind. Four times the input covers most text.
+        decoded.reserve(std::min(output, decoded.size() + 4 * input.size()));
+        for (unsigned budget = 0; !streamEnded && decoded.size() < output && budget < steps;
              ++budget) {
             std::array<uint8_t, 16384> buffer;
-            inflater.next_out = buffer.data();
-            inflater.avail_out = std::min(buffer.size(), output - decoded.size());
-            size_t capacity = inflater.avail_out;
-            auto before = inflater.avail_in;
-            int result = inflate(&inflater, complete() ? Z_FINISH : Z_NO_FLUSH);
-            size_t count = capacity - inflater.avail_out;
+            uint8_t *out = buffer.data();
+            size_t room = std::min(buffer.size(), output - decoded.size());
+            auto before = available;
+            auto result = step(next, available, out, room);
+            size_t count = out - buffer.data();
             if (count > maximumBody - decodedBytes) {
                 fail("Decoded HTTP body exceeds resource limit", -3);
                 return false;
             }
             decodedBytes += count;
-            decoded.insert(decoded.end(), buffer.data(), buffer.data() + count);
-            if (result == Z_STREAM_END) inflateFinished = true;
-            else if (result != Z_OK && result != Z_BUF_ERROR) {
+            decoded.insert(decoded.end(), buffer.data(), out);
+            if (result == Step::End) streamEnded = true;
+            else if (result == Step::Invalid) {
                 fail("Invalid compressed response", -3);
                 return false;
-            }
-            if (before == inflater.avail_in && !count) {
+            } else if (before == available && !count) {
                 if (complete()) {
                     // An empty encoded body (e.g. a redirect with Content-Length: 0)
                     // is an empty response, not a truncated stream.
-                    if (!inflater.total_in && input.empty()) {
-                        inflateFinished = true;
+                    if (!encodedBytes && input.empty()) {
+                        streamEnded = true;
                         break;
                     }
                     fail("Truncated compressed response", -3);
@@ -610,11 +621,36 @@ struct Client::Impl {
                 break;
             }
         }
-        size_t consumed = input.size() - inflater.avail_in;
+        size_t consumed = input.size() - available;
+        encodedBytes += consumed;
         if (h2Stream) connection->h2->consume(h2Stream, consumed);
         input.erase(input.begin(), input.begin() + consumed);
-        if (complete() && inflateFinished && input.empty()) finish();
+        if (complete() && streamEnded && input.empty()) finish();
         return false;
+    }
+
+    enum class Step { More, End, Invalid };
+
+    // One call of the body's decoder: it takes from next and writes to out,
+    // moving both on.
+    Step step(const uint8_t *&next, size_t &available, uint8_t *&out, size_t &room) {
+        if (brotli) {
+            auto result =
+                BrotliDecoderDecompressStream(brotli, &available, &next, &room, &out, nullptr);
+            if (result == BROTLI_DECODER_RESULT_SUCCESS) return Step::End;
+            return result == BROTLI_DECODER_RESULT_ERROR ? Step::Invalid : Step::More;
+        }
+        inflater.next_in = const_cast<uint8_t *>(next);
+        inflater.avail_in = available;
+        inflater.next_out = out;
+        inflater.avail_out = room;
+        int result = inflate(&inflater, complete() ? Z_FINISH : Z_NO_FLUSH);
+        next = inflater.next_in;
+        available = inflater.avail_in;
+        out = inflater.next_out;
+        room = inflater.avail_out;
+        if (result == Z_STREAM_END) return Step::End;
+        return result == Z_OK || result == Z_BUF_ERROR ? Step::More : Step::Invalid;
     }
 
     void poll() {

@@ -20,6 +20,12 @@ struct Request {
     std::vector<uint8_t> body;
 };
 
+// The codings a response may come in (Client decodes them). Brotli only over
+// TLS, as browsers offer it: some plain-HTTP proxies would mangle it.
+inline const char *acceptEncoding(const Request &request) {
+    return request.tls ? "gzip, deflate, br" : "gzip, deflate";
+}
+
 // The request's Host header and HTTP/2 :authority: the port only when it is
 // not the scheme's own, as the URL has it (RFC 9110 4.2.3).
 inline std::string authority(const Request &request) {

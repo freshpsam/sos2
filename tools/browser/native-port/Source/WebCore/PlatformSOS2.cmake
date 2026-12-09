@@ -65,6 +65,7 @@ list(APPEND WebCore_SOURCES
     platform/graphics/sos2/SourceBufferPrivateSOS2.cpp
     platform/graphics/sos2/YUVScalerSOS2.cpp
     platform/graphics/sos2/GraphicsContextGLSOS2.cpp
+    platform/graphics/sos2/WOFFFileFormatSOS2.cpp
     platform/sos2/PlatformScreenSOS2.cpp
     platform/graphics/PlatformDisplay.cpp
     platform/graphics/egl/GLContext.cpp
@@ -83,6 +84,10 @@ list(APPEND WebCore_SOURCES
     platform/network/sos2/NetworkTypesSOS2.cpp
     platform/network/sos2/NetworkUnavailableSOS2.cpp
 )
+# Web fonts in WOFF or WOFF2 are unpacked once, with FreeType's own interface
+# (platform/graphics/sos2/WOFFFileFormatSOS2.cpp). Only that file needs its
+# headers; Skia brings FreeType to the link.
+set_property(SOURCE platform/graphics/sos2/WOFFFileFormatSOS2.cpp APPEND PROPERTY INCLUDE_DIRECTORIES ${FREETYPE_INCLUDE_DIRS})
 list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
     platform/sos2/PlatformScreenSOS2.h
     platform/network/sos2/CertificateInfo.h

@@ -177,12 +177,21 @@ updates but install none.
 - HTTPS uses Mbed TLS 1.2/1.3, checking hostname, chain and date against the
   Mozilla roots (`/certs/roots.der`), with no fallback to HTTP. WebKit
   enforces CORS, CSP, mixed content and credentials.
-- HTTP/1.1 and HTTP/2 carry bodies up to 32 MiB decoded. HTTP/2 offers each
-  stream a 1 MiB window and the connection 3 MiB
-  (`programs/browser/http2_session.h`). Each page reads, decrypts and decodes
-  on a network thread of its own (`programs/browser/http_client.cpp`),
-  holding up to 4 MiB of a response for the main thread, so sockets are read
-  even during a long script.
+- HTTP/1.1 and HTTP/2 carry bodies up to 32 MiB decoded, compressed with
+  gzip, deflate or brotli (`br`). As in other browsers, brotli is asked for
+  only over HTTPS, an HTTP/1.1 line may end at a bare LF, and a status may be
+  any three digits from 100, past 599 too. HTTP/2 offers each stream a 1 MiB
+  window and the connection 3 MiB (`programs/browser/http2_session.h`). Each
+  page reads, decrypts and decodes on a network thread of its own
+  (`programs/browser/http_client.cpp`), holding up to 4 MiB of a response for
+  the main thread, so sockets are read even during a long script.
+- A response with no type, or an unknown one, takes the type its first 1445
+  bytes show (the MIME Sniffing standard's rules), for pages and their
+  subresources; XMLHttpRequest and `fetch()` do not sniff. A synchronous
+  XMLHttpRequest holds the page's main thread until it ends, with no timeout
+  of its own, as the standard has it: up to the two minutes any load may take.
+  Redirects end after 20, as fetch's do. Request bodies may hold Blobs and
+  Files made by scripts (`programs/browser/web_network.cpp`).
 
 ## Web platform
 
@@ -209,13 +218,22 @@ Each opens with what it changes.
 - **Features:** what WPE WebKit enables is on (`programs/browser/web_main.cpp`),
   and some WebCore leaves off: lazy loading, the Navigation, Permissions,
   User Activation, Compression Streams, Beacon, Media Capabilities and
-  Fullscreen APIs, and the cross-origin opener and embedder policies.
-  Fullscreen fills the page's view between the bars. A form with invalid
-  fields does not submit; the first takes the focus, with no message.
-- **Not available:** IPv6, WebSocket, file uploads, service workers, Web
-  Audio, WebAssembly, `crypto.subtle` and WebGPU. A WebSocket fails as if its
-  server could not be reached (`programs/browser/web_network.cpp`). Video
-  plays only through Media Source Extensions ([Video](#video)).
+  Fullscreen APIs, and the cross-origin opener and embedder policies. So are
+  scoped custom element registries, which Safari ships and WebKit enables on
+  Apple's systems alone. Fullscreen fills the page's view between the bars. A
+  form with invalid fields does not submit; the first takes the focus, with
+  no message.
+- **Date, time and colour controls:** a date, time, date-and-time, month or
+  week control is a row of fields, as on a Mac; the week control, which
+  WebKit lacks, follows Chrome's. Digits from the keyboard fill the field in
+  focus, and `/`, `-`, `:` or an arrow moves to the next. A colour control
+  opens the browser's own panel over the page's view, the control's
+  suggestions and 72 swatches (`programs/browser/web_picker.cpp`).
+- **Not available:** IPv6, WebSocket, choosing a file to upload, service
+  workers, Web Audio, WebAssembly, `crypto.subtle` and WebGPU. A WebSocket
+  fails as if its server could not be reached
+  (`programs/browser/web_network.cpp`). Video plays only through Media Source
+  Extensions ([Video](#video)).
 - **Tests:** `make wpt` runs about 13,000 [web-platform-tests](wpt.md) in
   QEMU against a baseline in the repository.
 - **Identity** (`programs/browser/web_navigation.cpp`): sites see Safari on
@@ -224,11 +242,17 @@ Each opens with what it changes.
   its stream protection stops unattested players after about a minute. A
   Chrome identity fails Google's robot check.
 - **Text:** FreeType, HarfBuzz and ICU, with DejaVu and Noto Color Emoji.
-  SOS2 is English only: ICU's data keeps English
+  HarfBuzz shapes text, so it is kerned and ligated as on WPE, icon fonts
+  that name their glyphs with ligatures included. A page's own fonts load
+  as TrueType, OpenType, WOFF or WOFF2. FreeType unpacks WOFF2 with brotli,
+  once per font, so a variable font's instances share one copy
+  (`tools/browser/native-port/Source/WebCore/platform/graphics/sos2/WOFFFileFormatSOS2.cpp`);
+  they follow weight, width, slant, optical size and
+  `font-variation-settings`. SOS2 is English only: ICU's data keeps English
   (`tools/build_native_runtime.py`), DejaVu keeps upright Latin, Greek and
   common symbols (WebKit slants them for italics), and the emoji font drops
-  flags (`tools/browser_fonts.py`). Other scripts draw nothing. Chinese,
-  Japanese and Korean legacy encodings still decode.
+  flags (`tools/browser_fonts.py`). Other scripts draw only in a page's own
+  fonts. Chinese, Japanese and Korean legacy encodings still decode.
 - **Size:** these cuts let the system, engine included, fit each device's
   boot partition; the Nexus 5's 22 MiB is the smallest. The engine is built at
   -O2 and position-dependent, and branch filters make its and the GL

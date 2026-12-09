@@ -110,11 +110,13 @@ nothing, so SOS2 is restarted):
 | --- | --- | --- |
 | `html/semantics/embedded-content/the-area-element/area-processing.html` | Flaky | 12 or 14 of its 14 subtests pass |
 | Some WebSocket tests | Flaky | TIMEOUT or OK, failing either way |
+| `trusted-types/should-sink-type-mismatch-violation-be-blocked-by-csp-001.html` | Flaky | Times out after 6 or 7 of its 15 subtests (it forces its violations with WebSockets) |
 | `html/semantics/embedded-content/media-elements/event_canplaythrough_noautoplay.html` | Flaky | Crashed in two full runs, this baseline's among them; otherwise 2 of 4 pass |
-| `html/semantics/document-metadata/the-style-element/no-browsing-context-import.html` | Flaky | Passes in the baseline and alone; timed out in one full run, and times out or passes by the tests run before it in the same SOS2 |
+| `html/semantics/document-metadata/the-style-element/no-browsing-context-import.html` | Flaky | Timed out in two full runs; passes in this baseline and alone, and times out or passes by the tests run before it in the same SOS2 |
 | Five `:has()` tests in `css/selectors/invalidation` | Flaky | Fail when the hook comes from the cache, pass when it is fetched |
 | `fetch/api/credentials/cookies.any.worker.html` and `.sharedworker.html` | Order | 2 of 7 pass when `fetch/api/cors/cors-expose-star.sub.any.js` ran before them in the same SOS2: its credentialed fetch stores the nameless cookie `X`, which their requests then carry |
 | The lazy-image tests in `html/semantics/embedded-content/the-img-element` | Flaky | Race their images' loads (lazy loading is on) |
+| `intersection-observer/svg-image.html` and `offset-iframe-cross-origin.html` | Order | 1 of 3 and 1 of 1 pass alone or with their folder, 3 of 3 and 0 of 1 in a full run |
 | `html/semantics/forms/the-select-element/options-length-too-large.html` | Stall | WebKit takes longer to place its 100,000 options than the watchdog waits |
 | `html/syntax/parsing/foster-parenting-moved-table.window.html` | Stall | |
 | `mathml/relations/html5-tree/a-rel-policy.html` and `href-navigation.html` | Stall | MathML `_blank` links |
@@ -122,53 +124,53 @@ nothing, so SOS2 is restarted):
 | `custom-elements/registries/adoption-before-upgrade.window.html` | Crash | A WebKit 2.54.3 bug |
 | `dom/xpath-evaluation-detached-nodes.html` | Crash | A WebKit 2.54.3 bug |
 | `html/syntax/parsing/adoption-agency-reparenting-shadow-cycle.html` and `custom-element-reparenting-shadow-cycle.html` | Crash | WebKit 2.54.3 bugs in the HTML parser's shadow-crossing cycles |
-| `FileAPI/file/send-file-form-*` (file uploads into a frame), WebSockets over TLS, lazily loaded audio and video | Timeout | They wait for what SOS2 lacks instead of failing |
+| WebSockets over TLS, lazily loaded audio and video | Timeout | They wait for what SOS2 lacks instead of failing |
 
 <!-- wpt-results: begin (tools/wpt.py run --update) -->
 
-2026-12-08, x64, WPT 742664426f10 (merge_pr_65919): 13042 tests, 12137 OK, 787 TIMEOUT, 113 ERROR, 5 CRASH; 352212 of 380669 subtests pass (92.5%).
+2026-12-09, x64, WPT 742664426f10 (merge_pr_65919): 13042 tests, 12161 OK, 772 TIMEOUT, 104 ERROR, 5 CRASH; 355815 of 381013 subtests pass (93.4%).
 
 | Area | Tests | Harness OK | Subtests passing |
 | --- | ---: | ---: | ---: |
-| dom | 700 | 692 | 63853 / 66443 (96.1%) |
-| domparsing | 98 | 97 | 807 / 3642 (22.2%) |
+| dom | 700 | 694 | 64513 / 66443 (97.1%) |
+| domparsing | 98 | 98 | 807 / 3764 (21.4%) |
 | shadow-dom | 187 | 185 | 8790 / 8885 (98.9%) |
-| custom-elements | 214 | 206 | 3495 / 4732 (73.9%) |
+| custom-elements | 214 | 211 | 3885 / 4865 (79.9%) |
 | selection | 134 | 133 | 34208 / 34330 (99.6%) |
-| html/dom | 254 | 240 | 64276 / 66298 (97.0%) |
-| html/semantics | 2252 | 2015 | 13010 / 16728 (77.8%) |
+| html/dom | 254 | 241 | 64307 / 66298 (97.0%) |
+| html/semantics | 2252 | 2019 | 13875 / 16728 (82.9%) |
 | html/syntax | 406 | 403 | 8645 / 9004 (96.0%) |
 | html/webappapis | 352 | 336 | 3198 / 3349 (95.5%) |
 | html/cross-origin-opener-policy | 5 | 0 | 0 / 10 (0.0%) |
 | html/cross-origin-embedder-policy | 7 | 2 | 2 / 12 (16.7%) |
 | url | 79 | 79 | 12344 / 12549 (98.4%) |
 | encoding | 120 | 113 | 23116 / 23967 (96.4%) |
-| fetch/api | 404 | 400 | 5170 / 5753 (89.9%) |
-| xhr | 439 | 432 | 1858 / 2300 (80.8%) |
+| fetch/api | 404 | 400 | 5200 / 5753 (90.4%) |
+| xhr | 439 | 433 | 2157 / 2324 (92.8%) |
 | streams | 234 | 229 | 4278 / 4379 (97.7%) |
-| FileAPI | 106 | 97 | 1388 / 1604 (86.5%) |
+| FileAPI | 106 | 104 | 1544 / 1604 (96.3%) |
 | compression | 57 | 57 | 699 / 957 (73.0%) |
 | webstorage | 53 | 43 | 1271 / 1290 (98.5%) |
 | eventsource | 107 | 107 | 148 / 154 (96.1%) |
 | websockets | 555 | 292 | 767 / 1503 (51.0%) |
 | IndexedDB | 629 | 617 | 4426 / 4524 (97.8%) |
-| beacon | 8 | 7 | 43 / 46 (93.5%) |
+| beacon | 8 | 8 | 46 / 46 (100.0%) |
 | clear-site-data | 3 | 2 | 4 / 10 (40.0%) |
 | css/cssom | 275 | 275 | 4277 / 4470 (95.7%) |
-| css/selectors | 400 | 391 | 5818 / 5996 (97.0%) |
-| css/css-values | 297 | 296 | 6821 / 10481 (65.1%) |
-| css/css-variables | 65 | 65 | 510 / 594 (85.9%) |
-| css/css-cascade | 107 | 107 | 1633 / 1672 (97.7%) |
+| css/selectors | 400 | 391 | 5821 / 5996 (97.1%) |
+| css/css-values | 297 | 296 | 6826 / 10481 (65.1%) |
+| css/css-variables | 65 | 65 | 511 / 594 (86.0%) |
+| css/css-cascade | 107 | 107 | 1639 / 1677 (97.7%) |
 | css/css-color | 72 | 72 | 11802 / 12775 (92.4%) |
-| css/css-fonts | 179 | 176 | 7144 / 8693 (82.2%) |
+| css/css-fonts | 179 | 178 | 8260 / 8728 (94.6%) |
 | css/css-flexbox | 391 | 391 | 4683 / 4933 (94.9%) |
 | css/css-grid | 777 | 777 | 14998 / 16047 (93.5%) |
 | css/css-transforms | 109 | 109 | 5352 / 5531 (96.8%) |
 | css/css-animations | 135 | 134 | 1388 / 1451 (95.7%) |
-| css/css-transitions | 127 | 127 | 3334 / 3442 (96.9%) |
+| css/css-transitions | 127 | 127 | 3337 / 3442 (96.9%) |
 | css/css-scrollbars | 25 | 25 | 55 / 83 (66.3%) |
-| web-animations | 141 | 141 | 4030 / 4207 (95.8%) |
-| svg | 819 | 766 | 14243 / 15860 (89.8%) |
+| web-animations | 141 | 141 | 4061 / 4232 (96.0%) |
+| svg | 819 | 766 | 14246 / 15860 (89.8%) |
 | mathml | 214 | 212 | 3599 / 4261 (84.5%) |
 | workers | 314 | 301 | 1443 / 1539 (93.8%) |
 | webmessaging | 164 | 148 | 245 / 309 (79.3%) |
@@ -177,7 +179,7 @@ nothing, so SOS2 is restarted):
 | resize-observer | 37 | 36 | 119 / 134 (88.8%) |
 | uievents | 17 | 17 | 271 / 278 (97.5%) |
 | navigation-api | 504 | 353 | 148 / 574 (25.8%) |
-| trusted-types | 228 | 204 | 3485 / 3643 (95.7%) |
+| trusted-types | 228 | 204 | 3486 / 3643 (95.7%) |
 | permissions | 9 | 9 | 167 / 172 (97.1%) |
 | media-capabilities | 11 | 9 | 237 / 287 (82.6%) |
 | visual-viewport | 17 | 16 | 13 / 32 (40.6%) |
@@ -193,18 +195,18 @@ The web features with the most tests run ([web-features](https://github.com/web-
 | grid | 574 | 9059 / 9267 (97.8%) |
 | websockets | 555 | 767 / 1503 (51.0%) |
 | navigation | 498 | 147 / 555 (26.5%) |
-| xhr | 439 | 1858 / 2300 (80.8%) |
+| xhr | 439 | 2157 / 2324 (92.8%) |
 | flexbox | 391 | 4683 / 4933 (94.9%) |
-| fetch | 386 | 4912 / 5438 (90.3%) |
+| fetch | 386 | 4936 / 5438 (90.8%) |
 | smil-svg-animations | 304 | 83 / 388 (21.4%) |
 | script | 299 | 1936 / 1978 (97.9%) |
-| trusted-types | 228 | 3485 / 3643 (95.7%) |
+| trusted-types | 228 | 3486 / 3643 (95.7%) |
 | mathml | 218 | 3619 / 4281 (84.5%) |
 | streams | 169 | 3176 / 3199 (99.3%) |
 | selectors | 156 | 2062 / 2141 (96.3%) |
 | dedicated-workers | 148 | 478 / 484 (98.8%) |
 | document-write | 147 | 261 / 284 (91.9%) |
-| web-animations | 141 | 4030 / 4207 (95.8%) |
+| web-animations | 141 | 4061 / 4232 (96.0%) |
 | js-modules | 138 | 375 / 440 (85.2%) |
 | text-encoding | 120 | 23116 / 23967 (96.4%) |
 | animations-css | 119 | 1202 / 1261 (95.3%) |
@@ -212,20 +214,20 @@ The web features with the most tests run ([web-features](https://github.com/web-
 | masonry | 114 | 2229 / 2962 (75.3%) |
 | selection-api | 114 | 33922 / 34002 (99.8%) |
 | server-sent-events | 107 | 148 / 154 (96.1%) |
-| transitions | 107 | 2607 / 2673 (97.5%) |
-| file | 106 | 1388 / 1604 (86.5%) |
+| transitions | 107 | 2610 / 2673 (97.6%) |
+| file | 106 | 1544 / 1604 (96.3%) |
 | postmessage | 105 | 169 / 172 (98.3%) |
 | text-tracks | 101 | 163 / 222 (73.4%) |
 | events | 99 | 673 / 713 (94.4%) |
-| autonomous-custom-elements | 88 | 3100 / 3358 (92.3%) |
-| form | 78 | 681 / 714 (95.4%) |
+| autonomous-custom-elements | 88 | 3102 / 3358 (92.4%) |
+| form | 78 | 682 / 714 (95.5%) |
 | transforms2d | 77 | 4672 / 4782 (97.7%) |
 | url | 77 | 12328 / 12533 (98.4%) |
 | template-for | 73 | 20 / 581 (3.4%) |
 | loading-lazy | 72 | 65 / 87 (74.7%) |
-| iframe-sandbox | 69 | 54 / 99 (54.5%) |
+| iframe-sandbox | 69 | 56 / 99 (56.6%) |
 | canvas | 68 | 118 / 140 (84.3%) |
-| custom-properties | 65 | 510 / 594 (85.9%) |
+| custom-properties | 65 | 511 / 594 (86.0%) |
 | blocking-render | 60 | 98 / 113 (86.7%) |
 | move-before | 60 | 3 / 174 (1.7%) |
 | shared-workers | 60 | 205 / 220 (93.2%) |

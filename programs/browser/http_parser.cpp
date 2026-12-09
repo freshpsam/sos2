@@ -68,11 +68,21 @@ void Parser::append(const uint8_t *data, size_t length) {
 }
 
 void Parser::headers() {
-    auto end = pending.find("\r\n");
-    std::string_view status(pending.data(), end);
-    if (end == std::string::npos || status.size() < 12 ||
+    // The block's lines, each ended by a LF, a CR before it dropped: a
+    // recipient may end lines at a bare LF (RFC 9112 2.2), as browsers do.
+    // The last is the empty line that ends the block.
+    std::vector<std::string_view> lines;
+    for (size_t at = 0, end; at < pending.size(); at = end + 1) {
+        end = pending.find('\n', at);
+        auto line = std::string_view(pending).substr(at, end - at);
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        lines.push_back(line);
+    }
+    lines.pop_back();
+    std::string_view status = lines.front();
+    if (status.size() < 12 ||
         (status.substr(0, 9) != "HTTP/1.1 " && status.substr(0, 9) != "HTTP/1.0 ") ||
-        (status.size() > 12 && status[12] != ' ') || status[9] < '1' || status[9] > '5' ||
+        (status.size() > 12 && status[12] != ' ') || status[9] < '1' || status[9] > '9' ||
         status[10] < '0' || status[10] > '9' || status[11] < '0' || status[11] > '9') {
         fail("Invalid HTTP status line");
         return;
@@ -90,14 +100,8 @@ void Parser::headers() {
     uint64_t length = 0;
     // Whether the last line was a field, which an obs-fold line continues.
     bool continuable = false;
-    for (size_t at = end + 2; at + 2 < pending.size();) {
-        end = pending.find("\r\n", at);
-        if (end == std::string::npos) {
-            fail("Invalid HTTP header");
-            return;
-        }
-        auto line = std::string_view(pending).substr(at, end - at);
-        at = end + 2;
+    for (size_t index = 1; index < lines.size(); ++index) {
+        auto line = lines[index];
         for (unsigned char c : line)
             if ((c < 32 && c != '\t') || c == 127) {
                 fail("Invalid HTTP header");
@@ -228,7 +232,7 @@ void Parser::feed(const uint8_t *data, size_t length) {
             // Interim and final header blocks share one budget. After the final
             // headers, each chunk-size line (and the last one with its
             // trailers) gets its own, so small chunks can't exhaust it.
-            if (pending.size() >= 4 && pending.ends_with("\r\n\r\n")) {
+            if (c == '\n' && (pending.ends_with("\n\n") || pending.ends_with("\n\r\n"))) {
                 headers();
                 pending.clear();
                 if (finalHeaders) metadata = 0;
@@ -236,23 +240,20 @@ void Parser::feed(const uint8_t *data, size_t length) {
             continue;
         }
         if (state == ChunkEnd) {
-            if (pending.size() == 1 && c != '\r') {
+            // A chunk's data ends with a CRLF, or a bare LF.
+            if (c == '\r' && pending.size() == 1) continue;
+            if (c != '\n') {
                 fail("Invalid chunk delimiter");
                 return;
             }
-            if (pending.size() == 2) {
-                if (c != '\n') {
-                    fail("Invalid chunk delimiter");
-                    return;
-                }
-                pending.clear();
-                state = ChunkSize;
-                metadata = 0;
-            }
+            pending.clear();
+            state = ChunkSize;
+            metadata = 0;
             continue;
         }
-        if (!pending.ends_with("\r\n")) continue;
-        std::string_view line(pending.data(), pending.size() - 2);
+        if (c != '\n') continue;
+        std::string_view line(pending.data(), pending.size() - 1);
+        if (line.ends_with('\r')) line.remove_suffix(1);
         if (state == Trailers) {
             if (line.empty()) state = Done;
             else {

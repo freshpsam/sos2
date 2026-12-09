@@ -83,9 +83,10 @@ def configure():
     # (programs/browser/web_input.cpp), which the mobile user agents promise.
     # WebGL draws with ANGLE on Mesa: freedreno on the phones' Adrenos,
     # softpipe elsewhere (platform/graphics/sos2/GraphicsContextGLSOS2.cpp in
-    # the port).
+    # the port). Variable fonts: CSS's axes and @font-face's ranges; FreeType
+    # reads WOFF2 itself, hence no libwoff2 (OptionsSOS2.cmake).
     options.update(USE_SKIA='ON',USE_SKIA_OPENTYPE_SVG='OFF',ENABLE_VIDEO='ON',ENABLE_MEDIA_SOURCE='ON',ENABLE_WEB_AUDIO='OFF',
-        ENABLE_TOUCH_EVENTS='ON',
+        ENABLE_TOUCH_EVENTS='ON',ENABLE_VARIATION_FONTS='ON',
         ENABLE_WEB_RTC='OFF',ENABLE_MEDIA_STREAM='OFF',ENABLE_SPEECH_SYNTHESIS='OFF',ENABLE_SPELLCHECK='OFF',
         ENABLE_XSLT='OFF',ENABLE_GAMEPAD='OFF',ENABLE_WEBGL='ON',ENABLE_WEBGPU='OFF',ENABLE_GPU_PROCESS='OFF',
         ENABLE_ASYNC_SCROLLING='OFF',ENABLE_OFFSCREEN_CANVAS='OFF',ENABLE_OFFSCREEN_CANVAS_IN_WORKERS='OFF',

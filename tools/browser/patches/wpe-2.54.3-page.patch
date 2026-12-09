@@ -1,8 +1,8 @@
 The page in SOS2's browser (programs/browser).
 
 - The empty clients it builds on let it override what it implements:
-  painting, scrolling, compositing, keyboard access, loading, frames and
-  policy decisions.
+  painting, scrolling, compositing, keyboard access, loading, frames,
+  policy decisions and the colour chooser.
 - The HTML parser yields for a frame before scripts that may run long, so
   that what a page opens with shows while they run.
 - With the visual viewport off, the layout viewport still follows
@@ -12,6 +12,9 @@ The page in SOS2's browser (programs/browser).
   with no directory the server keeps databases in SQLite's in-memory store,
   as WebKit's private browsing does: the older HashMap store ignores
   getAll()'s direction.
+- A week control is a row of fields too, the week and its year, as in
+  Chrome: WebKit lays out none, so its control took no input. The week
+  field's part is internal, as WebKit takes no new -webkit- parts.
 
 --- a/Source/WebCore/Modules/indexeddb/server/IDBBackingStore.h
 +++ b/Source/WebCore/Modules/indexeddb/server/IDBBackingStore.h
@@ -44,6 +47,44 @@ The page in SOS2's browser (programs/browser).
  
      if (identifier.isTransient())
          return makeUnique<MemoryIDBBackingStore>(identifier);
+--- a/Source/WebCore/css/CSSPseudoSelectors.json
++++ b/Source/WebCore/css/CSSPseudoSelectors.json
+@@ -361,6 +361,9 @@
+             "status": "non-standard",
+             "user-agent-part": true
+         },
++        "-internal-datetime-edit-week-field": {
++            "user-agent-part": true
++        },
+         "-webkit-datetime-edit-year-field": {
+             "status": "non-standard",
+             "user-agent-part": true
+--- a/Source/WebCore/css/html.css
++++ b/Source/WebCore/css/html.css
+@@ -534,6 +534,7 @@ input::-webkit-datetime-edit-fields-wrapper {
+ 
+ input::-webkit-datetime-edit-year-field,
+ input::-webkit-datetime-edit-month-field,
++input::-internal-datetime-edit-week-field,
+ input::-webkit-datetime-edit-day-field,
+ input::-webkit-datetime-edit-hour-field,
+ input::-webkit-datetime-edit-minute-field,
+@@ -548,6 +549,7 @@ input::-webkit-datetime-edit-meridiem-field {
+ 
+ input::-webkit-datetime-edit-year-field:focus,
+ input::-webkit-datetime-edit-month-field:focus,
++input::-internal-datetime-edit-week-field:focus,
+ input::-webkit-datetime-edit-day-field:focus,
+ input::-webkit-datetime-edit-hour-field:focus,
+ input::-webkit-datetime-edit-minute-field:focus,
+@@ -567,6 +569,7 @@ input::-webkit-datetime-edit-meridiem-field:focus {
+ 
+ input[disabled]::-webkit-datetime-edit-year-field,
+ input[disabled]::-webkit-datetime-edit-month-field,
++input[disabled]::-internal-datetime-edit-week-field,
+ input[disabled]::-webkit-datetime-edit-day-field,
+ input[disabled]::-webkit-datetime-edit-hour-field,
+ input[disabled]::-webkit-datetime-edit-minute-field,
 --- a/Source/WebCore/html/HTMLFormControlElement.cpp
 +++ b/Source/WebCore/html/HTMLFormControlElement.cpp
 @@ -228,7 +228,7 @@ bool HTMLFormControlElement::isKeyboardFocusable(const FocusEventData& focusEven
@@ -55,6 +96,46 @@ The page in SOS2's browser (programs/browser).
      return HTMLElement::isMouseFocusable();
  #else
      // FIXME: We can remove needsFormControlToBeMouseFocusable if there are no more quirks
+--- a/Source/WebCore/html/WeekInputType.cpp
++++ b/Source/WebCore/html/WeekInputType.cpp
+@@ -32,12 +32,14 @@
+ #include "WeekInputType.h"
+ 
+ #include "DateComponents.h"
++#include "DateTimeFieldsState.h"
+ #include "Decimal.h"
+ #include "ElementInlines.h"
+ #include "HTMLInputElement.h"
+ #include "HTMLNames.h"
+ #include "InputTypeNames.h"
+ #include "StepRange.h"
++#include <wtf/text/MakeString.h>
+ 
+ namespace WebCore {
+ 
+@@ -97,13 +99,19 @@ bool WeekInputType::isValidFormat(OptionSet<DateTimeFormatValidationResults> res
+     return results.containsAll({ DateTimeFormatValidationResults::HasYear, DateTimeFormatValidationResults::HasWeek });
+ }
+ 
+-String WeekInputType::formatDateTimeFieldsState(const DateTimeFieldsState&) const
++String WeekInputType::formatDateTimeFieldsState(const DateTimeFieldsState& state) const
+ {
+-    return emptyString();
++    if (!state.year || !state.week)
++        return emptyString();
++
++    return makeString(pad('0', 4, *state.year), "-W"_s, pad('0', 2, *state.week));
+ }
+ 
+-void WeekInputType::setupLayoutParameters(DateTimeEditElement::LayoutParameters&, const DateComponents&) const
++void WeekInputType::setupLayoutParameters(DateTimeEditElement::LayoutParameters& layoutParameters, const DateComponents&) const
+ {
++    // A week and its year, as Chrome shows them.
++    layoutParameters.dateTimeFormat = "'Week 'ww', 'yyyy"_s;
++    layoutParameters.fallbackDateTimeFormat = "yyyy-'W'ww"_s;
+ }
+ 
+ } // namespace WebCore
 --- a/Source/WebCore/html/parser/HTMLParserScheduler.cpp
 +++ b/Source/WebCore/html/parser/HTMLParserScheduler.cpp
 @@ -37,6 +37,9 @@
@@ -145,6 +226,89 @@ The page in SOS2's browser (programs/browser).
  };
  
  } // namespace WebCore
+--- a/Source/WebCore/html/shadow/DateTimeEditElement.cpp
++++ b/Source/WebCore/html/shadow/DateTimeEditElement.cpp
+@@ -168,6 +168,11 @@ void DateTimeEditBuilder::visitField(DateTimeFormat::FieldType fieldType, int co
+         return;
+     }
+ 
++    case DateTimeFormat::FieldTypeWeekOfYear: {
++        m_editElement->addField(DateTimeWeekFieldElement::create(document.get(), m_editElement));
++        return;
++    }
++
+     case DateTimeFormat::FieldTypeYear: {
+         m_editElement->addField(DateTimeYearFieldElement::create(document.get(), m_editElement));
+         return;
+--- a/Source/WebCore/html/shadow/DateTimeFieldElements.cpp
++++ b/Source/WebCore/html/shadow/DateTimeFieldElements.cpp
+@@ -334,6 +334,42 @@ void DateTimeSymbolicMonthFieldElement::setValueAsDate(const DateComponents& dat
+     setValueAsInteger(date.month());
+ }
+ 
++WTF_MAKE_TZONE_ALLOCATED_IMPL(DateTimeWeekFieldElement);
++
++// The ISO week of the placeholder date, today's.
++static int placeholderWeek(const GregorianDateTime& date)
++{
++    auto week = DateComponents::fromMillisecondsSinceEpochForWeek(dateToDaysFrom1970(date.year(), date.month(), date.monthDay()) * msPerDay);
++    return week ? week->week() : 1;
++}
++
++DateTimeWeekFieldElement::DateTimeWeekFieldElement(Document& document, DateTimeFieldElementFieldOwner& fieldOwner)
++    : DateTimeNumericFieldElement(document, fieldOwner, Range(1, 53), placeholderWeek(fieldOwner.placeholderDate()))
++{
++}
++
++Ref<DateTimeWeekFieldElement> DateTimeWeekFieldElement::create(Document& document, DateTimeFieldElementFieldOwner& fieldOwner)
++{
++    auto element = adoptRef(*new DateTimeWeekFieldElement(document, fieldOwner));
++    ScriptDisallowedScope::EventAllowedScope eventAllowedScope { element };
++    element->setUserAgentPart(UserAgentParts::internalDatetimeEditWeekField());
++    element->setAttributeWithoutSynchronization(HTMLNames::roleAttr, AtomString { "spinbutton"_s });
++    return element;
++}
++
++void DateTimeWeekFieldElement::populateDateTimeFieldsState(DateTimeFieldsState& state, DateTimePlaceholderIfNoValue placeholderIfNoValue)
++{
++    if (hasValue())
++        state.week = valueAsInteger();
++    else if (placeholderIfNoValue == DateTimePlaceholderIfNoValue::Yes)
++        state.week = placeholderValueAsInteger();
++}
++
++void DateTimeWeekFieldElement::setValueAsDate(const DateComponents& date)
++{
++    setValueAsInteger(date.week());
++}
++
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(DateTimeYearFieldElement);
+ 
+ DateTimeYearFieldElement::DateTimeYearFieldElement(Document& document, DateTimeFieldElementFieldOwner& fieldOwner)
+--- a/Source/WebCore/html/shadow/DateTimeFieldElements.h
++++ b/Source/WebCore/html/shadow/DateTimeFieldElements.h
+@@ -155,6 +155,21 @@ private:
+     void populateDateTimeFieldsState(DateTimeFieldsState&, DateTimePlaceholderIfNoValue) final;
+ };
+ 
++class DateTimeWeekFieldElement final : public DateTimeNumericFieldElement {
++    WTF_MAKE_TZONE_ALLOCATED(DateTimeWeekFieldElement);
++    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(DateTimeWeekFieldElement);
++
++public:
++    static Ref<DateTimeWeekFieldElement> create(Document&, DateTimeFieldElementFieldOwner&);
++
++private:
++    DateTimeWeekFieldElement(Document&, DateTimeFieldElementFieldOwner&);
++
++    // DateTimeFieldElement functions:
++    void setValueAsDate(const DateComponents&) final;
++    void populateDateTimeFieldsState(DateTimeFieldsState&, DateTimePlaceholderIfNoValue) final;
++};
++
+ class DateTimeYearFieldElement final : public DateTimeNumericFieldElement {
+     WTF_MAKE_TZONE_ALLOCATED(DateTimeYearFieldElement);
+     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(DateTimeYearFieldElement);
 --- a/Source/WebCore/loader/EmptyClients.h
 +++ b/Source/WebCore/loader/EmptyClients.h
 @@ -103,7 +103,7 @@ class EmptyChromeClient : public ChromeClient {
@@ -170,6 +334,15 @@ The page in SOS2's browser (programs/browser).
  
      IntPoint screenToRootView(const IntPoint& p) const final { return p; }
      IntPoint rootViewToScreen(const IntPoint& p) const final { return p; }
+@@ -139,7 +139,7 @@ class EmptyChromeClient : public ChromeClient {
+ 
+     void exceededDatabaseQuota(LocalFrame&, const String&, DatabaseDetails) final { }
+ 
+-    RefPtr<ColorChooser> createColorChooser(ColorChooserClient&, const Color&) final;
++    RefPtr<ColorChooser> createColorChooser(ColorChooserClient&, const Color&) override;
+ 
+     RefPtr<DataListSuggestionPicker> createDataListSuggestionPicker(DataListSuggestionsClient&) final;
+     bool canShowDataListSuggestionLabels() const final { return false; }
 @@ -164,10 +164,10 @@ class EmptyChromeClient : public ChromeClient {
      void scrollContainingScrollViewsToRevealRect(const IntRect&) const final { }
      void scrollMainFrameToRevealRect(const IntRect&) const final { }

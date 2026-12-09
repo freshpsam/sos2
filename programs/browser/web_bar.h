@@ -7,9 +7,11 @@
 // columns to its right, the page's view. The kernel knows none of it; it
 // shows the surface's rows above the touch keyboard, which keeps both
 // buttons in view.
+#include <skia/core/SkColor.h>
 #include <user_abi.h>
 
 class SkCanvas;
+struct SkIRect;
 
 namespace WebCore {
 class Page;
@@ -19,6 +21,18 @@ namespace SOS2 {
 // The top bar's measures: a 36-pixel control, 6 pixels from the band's edges
 // and from the next control.
 constexpr int barWidth = 48, barButton = 36, barGap = 6;
+
+// The desktop's colours (kernel/protection/page_host.c): the band, a button
+// and its mark.
+constexpr SkColor barBand = 0xff17232c, barFace = 0xff31515c, barMark = 0xfff1f5f6;
+
+// A button's mark, 'X' where a square goes: drawn as the desktop's text is,
+// in 2 by 2 pixel squares, a line one square thick.
+constexpr int iconSize = 9;
+using Icon = const char *[iconSize];
+
+// Draws a button: its face, and its mark in the middle.
+void drawButton(SkCanvas &, const SkIRect &, const Icon &, SkColor face, SkColor mark);
 
 // The view's width: the surface's without the bar.
 unsigned viewWidth();

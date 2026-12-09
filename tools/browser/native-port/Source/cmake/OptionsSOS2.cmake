@@ -24,6 +24,15 @@ set_property(TARGET ICU::uc PROPERTY INTERFACE_LINK_LIBRARIES ICU::data)
 set_property(TARGET ICU::i18n PROPERTY INTERFACE_LINK_LIBRARIES ICU::uc)
 find_package(HarfBuzz 2.7.4 REQUIRED COMPONENTS ICU)
 find_package(Freetype REQUIRED)
+# WebCore unpacks WOFF and WOFF2 web fonts with FreeType's own readers
+# (WOFFFileFormatSOS2.cpp), so libwoff2 (USE_WOFF2) stays out. FreeType is
+# built to need brotli (tools/build_native_render.py), and its static library
+# leaves brotli's decoder to the final link, where the browser's br responses
+# use it too (http_client.cpp).
+SET_AND_EXPOSE_TO_BUILD(HAVE_WOFF_SUPPORT ON)
+find_library(SOS2_BROTLIDEC brotlidec REQUIRED)
+find_library(SOS2_BROTLICOMMON brotlicommon REQUIRED)
+set_property(TARGET Freetype::Freetype APPEND PROPERTY INTERFACE_LINK_LIBRARIES "${SOS2_BROTLIDEC}" "${SOS2_BROTLICOMMON}")
 find_package(JPEG REQUIRED)
 find_package(PNG REQUIRED)
 find_package(WebP REQUIRED COMPONENTS demux mux)
