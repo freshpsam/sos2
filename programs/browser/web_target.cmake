@@ -1,8 +1,11 @@
 add_executable(sos2-browser "${SOS2_ROOT}/programs/browser/web_main.cpp" "${SOS2_ROOT}/programs/browser/web_platform.cpp" "${SOS2_ROOT}/programs/browser/web_content.cpp" "${SOS2_ROOT}/programs/browser/web_input.cpp")
 target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/http_parser.cpp" "${SOS2_ROOT}/programs/browser/http_client.cpp" "${SOS2_ROOT}/programs/browser/web_network.cpp" "${SOS2_ROOT}/programs/browser/web_navigation.cpp")
 target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/http2_session.cpp")
+target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_websocket.cpp")
+target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_downloads.cpp" "${SOS2_ROOT}/programs/browser/web_notifications.cpp")
 target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_state.cpp" "${SOS2_ROOT}/programs/browser/web_storage.cpp" "${SOS2_ROOT}/programs/browser/web_indexeddb.cpp")
-target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_workers.cpp")
+target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_cachestorage.cpp" "${SOS2_ROOT}/programs/browser/web_filesystem.cpp")
+target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_workers.cpp" "${SOS2_ROOT}/programs/browser/web_serviceworkers.cpp")
 target_sources(sos2-browser PRIVATE "${SOS2_ROOT}/programs/browser/web_browser.cpp" "${SOS2_ROOT}/programs/browser/web_compositor.cpp" "${SOS2_ROOT}/programs/browser/web_bar.cpp" "${SOS2_ROOT}/programs/browser/web_picker.cpp")
 if (USE_MIMALLOC)
     # Replaces the C library's malloc family with mimalloc (see web_malloc.c).
@@ -17,9 +20,9 @@ target_link_libraries(sos2-browser PRIVATE "${SOS2_MBEDTLS}" "${SOS2_MBEDX509}" 
 find_library(SOS2_NGHTTP2 nghttp2 REQUIRED)
 target_link_libraries(sos2-browser PRIVATE "${SOS2_NGHTTP2}")
 target_link_libraries(sos2-browser PRIVATE SQLite3::SQLite3)
-# The media engine's decoders (WebCore/platform/graphics/sos2), from FFmpeg
-# (tools/build_native_render.py).
-foreach (library avcodec swscale swresample avutil)
+# The media engine's demuxers and decoders (WebCore/platform/graphics/sos2,
+# platform/audio/sos2), from FFmpeg (tools/build_native_render.py).
+foreach (library avformat avcodec swscale swresample avutil)
     find_library(SOS2_FFMPEG_${library} ${library} REQUIRED)
     target_link_libraries(sos2-browser PRIVATE "${SOS2_FFMPEG_${library}}")
 endforeach ()

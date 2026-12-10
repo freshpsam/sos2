@@ -7,6 +7,7 @@
 #include "ANGLEUtilities.h"
 #include "GLContext.h"
 #include "PixelBuffer.h"
+#include "VideoFrameSOS2.h"
 #include <wtf/StdLibExtras.h>
 #include <wtf/TZoneMallocInlines.h>
 
@@ -235,6 +236,24 @@ RefPtr<PixelBuffer> GraphicsContextGLSOS2::readCompositedResults()
     GL_FramebufferTexture2D(binding.framebufferTarget(), GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_compositorTexture, 0);
     return readPixelsForPaintResults();
 }
+
+#if ENABLE(MEDIA_STREAM) || ENABLE(WEB_CODECS)
+// A canvas made into a VideoFrame: the pixels as painting reads them, rows
+// turned top down.
+RefPtr<VideoFrame> GraphicsContextGLSOS2::surfaceBufferToVideoFrame(SurfaceBuffer buffer)
+{
+    RefPtr pixels = buffer == SurfaceBuffer::DrawingBuffer ? readRenderingResultsForPainting() : readCompositedResults();
+    if (!pixels || pixels->size().isEmpty())
+        return nullptr;
+    auto bytes = pixels->bytes();
+    size_t rowBytes = static_cast<size_t>(pixels->size().width()) * 4;
+    for (size_t top = 0, bottom = pixels->size().height() - 1; top < bottom; ++top, --bottom)
+        std::swap_ranges(bytes.begin() + top * rowBytes, bytes.begin() + (top + 1) * rowBytes, bytes.begin() + bottom * rowBytes);
+    auto attributes = contextAttributes();
+    auto alphaType = !attributes.alpha ? kOpaque_SkAlphaType : attributes.premultipliedAlpha ? kPremul_SkAlphaType : kUnpremul_SkAlphaType;
+    return VideoFrameSOS2::create(pixels.releaseNonNull(), alphaType);
+}
+#endif
 
 bool GraphicsContextGLSOS2::makeCurrentImpl()
 {

@@ -62,18 +62,20 @@ def run(command,label):
 def configure():
     prepare()
     # The 64-bit systems compile JavaScriptCore's baseline and DFG tiers;
-    # sos2.jsc= picks them at run time (programs/browser/web_main.cpp). FTL's
-    # B3 backend needs WebAssembly in this WebKit. ARM32 runs the LLInt alone:
-    # WebKit 2.54 has no ARMv7 JIT. x86 has neither JIT nor an LLInt backend
-    # (offlineasm's are x86-64's and ARM's): its interpreter is the LLInt
-    # compiled from C++, the C loop.
+    # sos2.jsc= picks them at run time (programs/browser/web_main.cpp).
+    # WebAssembly runs there in its in-place interpreter: its BBQ and OMG
+    # compilers need FTL's B3 backend, which stays out. ARM32 runs the LLInt
+    # alone: WebKit 2.54 has no ARMv7 JIT, and no WebAssembly for ARMv7 or the
+    # C loop. x86 has neither JIT nor an LLInt backend (offlineasm's are
+    # x86-64's and ARM's): its interpreter is the LLInt compiled from C++, the
+    # C loop.
     # -O2 rather than Release's -O3: smaller code, so that the system fits
     # each device's boot partition (the Nexus 5's 22 MiB, docs/nexus5.md).
     jit='ON' if arch.ARM64 or arch.X64 else 'OFF'
     options={
         'PORT':'SOS2','CMAKE_BUILD_TYPE':'Release','CMAKE_C_FLAGS_RELEASE':'-O2 -DNDEBUG',
         'CMAKE_CXX_FLAGS_RELEASE':'-O2 -DNDEBUG','ENABLE_JIT':jit,'ENABLE_DFG_JIT':jit,
-        'ENABLE_FTL_JIT':'OFF','ENABLE_C_LOOP':'ON' if arch.X86 else 'OFF','ENABLE_WEBASSEMBLY':'OFF',
+        'ENABLE_FTL_JIT':'OFF','ENABLE_C_LOOP':'ON' if arch.X86 else 'OFF','ENABLE_WEBASSEMBLY':jit,
         'ENABLE_SAMPLING_PROFILER':'OFF',
         'USE_SYSTEM_MALLOC':'OFF','USE_MIMALLOC':'ON','USE_ISO_MALLOC':'OFF','USE_CAPSTONE':'OFF',
         'ENABLE_STATIC_JSC':'ON','ENABLE_REMOTE_INSPECTOR':'OFF','ENABLE_TEST_SUPPORT':'OFF',
@@ -84,13 +86,22 @@ def configure():
     # WebGL draws with ANGLE on Mesa: freedreno on the phones' Adrenos,
     # softpipe elsewhere (platform/graphics/sos2/GraphicsContextGLSOS2.cpp in
     # the port). Variable fonts: CSS's axes and @font-face's ranges; FreeType
-    # reads WOFF2 itself, hence no libwoff2 (OptionsSOS2.cmake).
-    options.update(USE_SKIA='ON',USE_SKIA_OPENTYPE_SVG='OFF',ENABLE_VIDEO='ON',ENABLE_MEDIA_SOURCE='ON',ENABLE_WEB_AUDIO='OFF',
+    # reads WOFF2 itself, hence no libwoff2 (OptionsSOS2.cmake). Web Audio
+    # plays through SYS_AUDIO and decodes with FFmpeg (platform/audio/sos2);
+    # Web Crypto computes with Mbed TLS (crypto/sos2); WebCodecs decodes with
+    # FFmpeg (platform/graphics/sos2); gamepads come from the kernel's USB
+    # HID (SYS_GAMEPAD_READ, platform/gamepad/sos2), without rumble. Media
+    # Session, notifications, OffscreenCanvas, color-scheme, autocapitalize
+    # and the tap highlight colour are WPE's, with the browser's own
+    # notification banner.
+    options.update(USE_SKIA='ON',USE_SKIA_OPENTYPE_SVG='OFF',ENABLE_VIDEO='ON',ENABLE_MEDIA_SOURCE='ON',ENABLE_WEB_AUDIO='ON',
         ENABLE_TOUCH_EVENTS='ON',ENABLE_VARIATION_FONTS='ON',
         ENABLE_WEB_RTC='OFF',ENABLE_MEDIA_STREAM='OFF',ENABLE_SPEECH_SYNTHESIS='OFF',ENABLE_SPELLCHECK='OFF',
-        ENABLE_XSLT='OFF',ENABLE_GAMEPAD='OFF',ENABLE_WEBGL='ON',ENABLE_WEBGPU='OFF',ENABLE_GPU_PROCESS='OFF',
-        ENABLE_ASYNC_SCROLLING='OFF',ENABLE_OFFSCREEN_CANVAS='OFF',ENABLE_OFFSCREEN_CANVAS_IN_WORKERS='OFF',
-        ENABLE_WEB_CODECS='OFF',ENABLE_NOTIFICATIONS='OFF',ENABLE_PERIODIC_MEMORY_MONITOR='OFF',ENABLE_RESOURCE_USAGE='OFF',
+        ENABLE_XSLT='OFF',ENABLE_GAMEPAD='ON',ENABLE_WEBGL='ON',ENABLE_WEBGPU='OFF',ENABLE_GPU_PROCESS='OFF',
+        ENABLE_ASYNC_SCROLLING='OFF',ENABLE_OFFSCREEN_CANVAS='ON',ENABLE_OFFSCREEN_CANVAS_IN_WORKERS='ON',
+        ENABLE_WEB_CODECS='ON',ENABLE_NOTIFICATIONS='ON',ENABLE_MEDIA_SESSION='ON',
+        ENABLE_DARK_MODE_CSS='ON',ENABLE_AUTOCAPITALIZE='ON',ENABLE_CSS_TAP_HIGHLIGHT_COLOR='ON',
+        ENABLE_PERIODIC_MEMORY_MONITOR='OFF',ENABLE_RESOURCE_USAGE='OFF',
         USE_LIBHYPHEN='OFF',USE_AVIF='OFF',USE_JPEGXL='OFF',USE_LCMS='OFF',USE_WOFF2='OFF')
     for variable,executable,option in (('BISON','bison','BISON_EXECUTABLE'),
             ('GPERF','gperf','GPERF_EXECUTABLE'),('RUBY','ruby','Ruby_EXECUTABLE')):
@@ -141,6 +152,11 @@ def pack_web():
     if at!=len(der) or not der:raise RuntimeError('Unexpected root certificate encoding')
     roots_der=BASE/'roots.der';roots_der.write_bytes(der)
     files['/certs/roots.der']=roots_der
+    # Web Audio's HRTF impulse responses, 88 KiB compressed, which the Nexus
+    # 5's boot partition has no room for: on ARM32 an HRTF panner is silent
+    # (platform/audio/sos2/AudioFileReaderSOS2.cpp).
+    if arch.ARCH!='arm32':
+        files['/audio/Composite.wav']=SOURCE/'Source/WebCore/platform/audio/resources/Composite.wav'
     # DejaVu's upright faces cut to English text (tools/browser_fonts.py):
     # WebKit slants them for italics (FontCacheSkia.cpp's synthetic oblique).
     for family in ('DejaVuSans','DejaVuSerif','DejaVuSansMono'):

@@ -193,6 +193,26 @@ int sos2_browser_state(const struct user_browser_state *state) {
     return call(SYS_BROWSER_STATE, sos2_ptr(state), 0);
 }
 
+int sos2_browser_open(const struct user_browser_command *command) {
+    return call(SYS_BROWSER_OPEN, sos2_ptr(command), 0);
+}
+
+int sos2_browser_notice(const char *text, size_t length) {
+    return call(SYS_BROWSER_NOTICE, sos2_ptr(text), length);
+}
+
+int sos2_clipboard_write(const char *text, size_t length) {
+    return call(SYS_CLIPBOARD_WRITE, sos2_ptr(text), length);
+}
+
+int sos2_clipboard_read(char *buffer, size_t size) {
+    return call(SYS_CLIPBOARD_READ, sos2_ptr(buffer), size);
+}
+
+int sos2_gamepad_read(struct user_gamepad *pads, unsigned count) {
+    return call(SYS_GAMEPAD_READ, sos2_ptr(pads), count);
+}
+
 /* The kernel keeps no exit status. */
 void _exit(int status) {
     (void)status;

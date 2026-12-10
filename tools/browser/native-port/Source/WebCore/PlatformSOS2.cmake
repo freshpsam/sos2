@@ -2,6 +2,39 @@ include(platform/ImageDecoders.cmake)
 include(platform/Skia.cmake)
 include(platform/Adwaita.cmake)
 include(platform/TextureMapper.cmake)
+include(platform/audio/sos2/WebAudioSOS2.cmake)
+include(crypto/sos2/CryptoSOS2.cmake)
+
+# The Gamepad API's pads, which the kernel reads from USB (SYS_GAMEPAD_READ);
+# the browser installs the provider at start.
+if (ENABLE_GAMEPAD)
+    list(APPEND WebCore_SOURCES platform/gamepad/sos2/GamepadProviderSOS2.cpp)
+    list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS platform/gamepad/sos2/GamepadProviderSOS2.h)
+endif ()
+
+# CompressionStream's brotli (Modules/compression in the page patch), whose
+# encoder, 0.2 MiB compressed, ARM32 leaves out for the phones' boot
+# partitions.
+if (NOT WTF_CPU_ARM)
+    list(APPEND WebCore_LIBRARIES ${SOS2_BROTLIENC} ${SOS2_BROTLICOMMON})
+endif ()
+
+# ARM32 builds the code pages run least, or least of, for size: the
+# JavaScript bindings (a quarter of WebCore's code), SVG, editing, the
+# inspector's backend, the Modules (Web Audio, WebCodecs, IndexedDB and the
+# other APIs' glue), workers and the like, so that the Nexus 5's system fits
+# its 22 MiB boot partition. Unified sources come bundled by top directory
+# (UnifiedSource-svg-3.cpp); a bundle that does not exist takes no harm.
+if (WTF_CPU_ARM)
+    foreach (group JSBindings svg inspector editing accessibility xml mathml crypto fileapi history
+                   worklets Modules workers)
+        foreach (index RANGE 1 100)
+            set_source_files_properties(
+                ${WebCore_DERIVED_SOURCES_DIR}/unified-sources/UnifiedSource-${group}-${index}.cpp
+                PROPERTIES COMPILE_OPTIONS -Os)
+        endforeach ()
+    endforeach ()
+endif ()
 
 # Coordinated layers without a scrolling thread: WebCore scrolls them on the
 # page thread, so the coordinated scrolling tree (ASYNC_SCROLLING) is left out.
@@ -57,12 +90,17 @@ list(APPEND WebCore_SOURCES
     platform/text/Hyphenation.cpp
     platform/text/LocaleICU.cpp
     platform/unix/LoggingUnix.cpp
+    platform/graphics/adwaita/SwitchAdwaita.cpp
+    platform/graphics/sos2/AudioStreamSOS2.cpp
     platform/graphics/sos2/ISOBMFFParserSOS2.cpp
+    platform/graphics/sos2/MediaFileSOS2.cpp
     platform/graphics/sos2/MediaPlayerPrivateSOS2.cpp
     platform/graphics/sos2/MediaRendererSOS2.cpp
     platform/graphics/sos2/MediaSampleSOS2.cpp
     platform/graphics/sos2/MediaSourcePrivateSOS2.cpp
     platform/graphics/sos2/SourceBufferPrivateSOS2.cpp
+    platform/graphics/sos2/VideoFrameSOS2.cpp
+    platform/graphics/sos2/WebCodecsSOS2.cpp
     platform/graphics/sos2/YUVScalerSOS2.cpp
     platform/graphics/sos2/GraphicsContextGLSOS2.cpp
     platform/graphics/sos2/WOFFFileFormatSOS2.cpp
@@ -74,7 +112,6 @@ list(APPEND WebCore_SOURCES
     platform/graphics/egl/GLFence.cpp
     platform/sos2/SystemFontDatabaseSOS2.cpp
     platform/sos2/MIMETypeRegistrySOS2.cpp
-    platform/sos2/CryptoSOS2.cpp
     platform/sos2/SharedMemorySOS2.cpp
     platform/sos2/PlatformSupportSOS2.cpp
     platform/sos2/PasteboardSOS2.cpp
@@ -89,6 +126,10 @@ list(APPEND WebCore_SOURCES
 # headers; Skia brings FreeType to the link.
 set_property(SOURCE platform/graphics/sos2/WOFFFileFormatSOS2.cpp APPEND PROPERTY INCLUDE_DIRECTORIES ${FREETYPE_INCLUDE_DIRS})
 list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
+    # A select element's menu (the browser's chrome client).
+    html/FallbackPopupMenu.h
+    # WebCodecs' decoders, which the browser installs at start.
+    platform/graphics/sos2/WebCodecsSOS2.h
     platform/sos2/PlatformScreenSOS2.h
     platform/network/sos2/CertificateInfo.h
     platform/network/sos2/AuthenticationChallenge.h

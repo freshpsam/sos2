@@ -29,15 +29,21 @@
 
 #include <WebCore/BlobRegistry.h>
 #include <WebCore/CachedResource.h>
+#include <WebCore/CachedResourceHandle.h>
+#include <WebCore/CrossOriginAccessControl.h>
+#include <WebCore/Document.h>
+#include <WebCore/DocumentLoader.h>
+#include <WebCore/FrameDestructionObserverInlines.h>
+#include <WebCore/LocalFrame.h>
+#include <WebCore/LocalFrameInlines.h>
 #include <WebCore/Color.h>
 #include <WebCore/DataURLDecoder.h>
 #include <WebCore/LoaderStrategy.h>
+#include <WebCore/AudioDestination.h>
 #include <WebCore/MediaStrategy.h>
 #include <WebCore/PasteboardItemInfo.h>
 #include <WebCore/PasteboardStrategy.h>
 #include <WebCore/PermissionController.h>
-#include <WebCore/PermissionDescriptor.h>
-#include <WebCore/PermissionState.h>
 #include <WebCore/PlatformStrategies.h>
 #include <WebCore/ResourceError.h>
 #include <WebCore/ResourceHandle.h>
@@ -54,6 +60,9 @@
 #include <wtf/RunLoop.h>
 #include "web_browser.h"
 #include "web_content.h"
+#include "web_network.h"
+#include "web_notifications.h"
+#include "web_serviceworkers.h"
 #include <wtf/URL.h>
 #include <wtf/text/WTFString.h>
 #include <sos2.h>
@@ -91,19 +100,25 @@ class LocalLoaderStrategy final : public LoaderStrategy {
         }
         if (suspended || loader->defersLoading()) return;
         pending.erase(at);
-        if (loader->request().url().protocolIsData() || !isLocalURL(loader->request().url())) {
+        // A service worker of the page's may answer it instead
+        // (web_serviceworkers.cpp), which loads it here if it does not.
+        if (!fetchThroughServiceWorker(*loader, [this, loader] { load(*loader); })) load(*loader);
+    }
+
+    void load(SubresourceLoader &loader) {
+        if (loader.request().url().protocolIsData() || !isLocalURL(loader.request().url())) {
             // Use WebKit's data-URL parser and loader, including its MIME checks.
-            loader->start();
+            loader.start();
             return;
         }
         ResourceResponse response;
         Vector<uint8_t> bytes;
-        auto error = readLocalResource(loader->request(), response, bytes);
+        auto error = readLocalResource(loader.request(), response, bytes);
         if (!error.isNull()) {
-            loader->didFail(error);
+            loader.didFail(error);
             return;
         }
-        loader->deliverResponseAndData(WTF::move(response), SharedBuffer::create(WTF::move(bytes)));
+        loader.deliverResponseAndData(WTF::move(response), SharedBuffer::create(WTF::move(bytes)));
     }
 
     void schedule(RefPtr<SubresourceLoader> loader) {
@@ -124,24 +139,68 @@ public:
             completion(nullptr);
             return;
         }
+        // A CORS request that names an origin names the one its checks are
+        // made for, as WebKit's network process names it (NetworkLoadChecker):
+        // WebCore's header has its referrer's, "null" in an about:blank frame.
+        if (options.mode == FetchOptions::Mode::Cors && !request.httpOrigin().isEmpty())
+            if (RefPtr origin = resource.origin()) request.setHTTPOrigin(origin->toString());
+        auto start =
+            [this, frame = Ref{frame}, resource = CachedResourceHandle<CachedResource>{resource},
+             options](ResourceRequest &&request,
+                      CompletionHandler<void(RefPtr<SubresourceLoader> &&)> &&completion) mutable {
+                SubresourceLoader::create(
+                    frame, *resource, WTF::move(request), options,
+                    [this, keepAlive = options.keepAlive, completion = WTF::move(completion)](
+                        RefPtr<SubresourceLoader> &&loader) mutable {
+                        RefPtr retained = loader;
+                        if (retained) pending.push_back(retained);
+                        // Its request still goes out if it is cancelled first
+                        // (web_network.cpp).
+                        if (retained && keepAlive) trackKeepalive(*retained);
+                        completion(WTF::move(loader));
+                        if (retained) schedule(WTF::move(retained));
+                    });
+            };
         // A beacon or ping in CORS mode (a type or report a form could not
-        // send) to another origin needs a preflight first, which WebKit's
-        // network process sends and this loader does not: it is not sent.
+        // send) to another origin goes after a preflight unless it is a simple
+        // request, as WebKit's network process sends it for its ping loads
+        // (web_network.cpp); with no origin to send it for, it is not sent.
         if (CachedResource::shouldUsePingLoad(resource.type()) &&
-            options.mode == FetchOptions::Mode::Cors &&
-            (!resource.origin() ||
-             !SecurityOrigin::create(url)->isSameOriginAs(*resource.origin()))) {
-            completion(nullptr);
-            return;
+            options.mode == FetchOptions::Mode::Cors) {
+            RefPtr origin = resource.origin();
+            RefPtr document = frame.document();
+            if (!origin || !document) {
+                completion(nullptr);
+                return;
+            }
+            // The headers the page set, not those WebCore adds (Origin,
+            // Referer), as WebKit's network process asks for them.
+            auto &headers = resource.originalRequest()
+                                ? resource.originalRequest()->httpHeaderFields()
+                                : request.httpHeaderFields();
+            if (!SecurityOrigin::create(url)->isSameOriginAs(*origin) &&
+                !isSimpleCrossOriginAccessRequest(request.httpMethod(), headers)) {
+                auto policy = options.credentials == FetchOptions::Credentials::Include
+                                  ? StoredCredentialsPolicy::Use
+                                  : StoredCredentialsPolicy::DoNotUse;
+                preflight(request, headers, *origin, document->topOrigin(), policy,
+                          [start = WTF::move(start), request, options, origin,
+                           documentLoader = SingleThreadWeakPtr{document->loader()},
+                           completion = WTF::move(completion)](bool allowed) mutable {
+                              // A keepalive request whose page went meanwhile
+                              // (an iframe removed after its beacon) goes out
+                              // all the same, as it would have once started.
+                              RefPtr loader = documentLoader.get();
+                              bool gone = !loader || !loader->frame() || loader->isStopping();
+                              if (allowed && gone && options.keepAlive)
+                                  sendKeptAlive(request, options, *origin);
+                              if (allowed && !gone) start(WTF::move(request), WTF::move(completion));
+                              else completion(nullptr);
+                          });
+                return;
+            }
         }
-        SubresourceLoader::create(
-            frame, resource, WTF::move(request), options,
-            [this, completion = WTF::move(completion)](RefPtr<SubresourceLoader> &&loader) mutable {
-                RefPtr retained = loader;
-                if (retained) pending.push_back(retained);
-                completion(WTF::move(loader));
-                if (retained) schedule(WTF::move(retained));
-            });
+        start(WTF::move(request), WTF::move(completion));
     }
 
     // Read as serve() reads them: data: URLs and the browser's own pages
@@ -172,16 +231,26 @@ public:
     void browsingContextRemoved(LocalFrame &) final { }
 
     void remove(ResourceLoader *loader) final {
-        std::erase_if(pending, [loader](auto &item) { return item.get() == loader; });
+        auto at = std::find_if(pending.begin(), pending.end(),
+                               [loader](auto &item) { return item.get() == loader; });
+        if (at != pending.end()) {
+            // A keepalive request cancelled before it started (a beacon
+            // sent as its frame goes) goes out all the same (web_network.cpp).
+            sendIfKeptAlive(*loader);
+            pending.erase(at);
+        }
+        if (loader) cancelServiceWorkerFetch(*loader);
     }
 
     void setDefersLoading(ResourceLoader &loader, bool defers) final {
-        if (!defers)
-            for (auto &item : pending)
-                if (item.get() == &loader) {
-                    schedule(item);
-                    break;
-                }
+        if (defers) return;
+        // What its service worker answered meanwhile goes on.
+        resumeServiceWorkerFetch(loader);
+        for (auto &item : pending)
+            if (item.get() == &loader) {
+                schedule(item);
+                break;
+            }
     }
 
     void crossOriginRedirectReceived(ResourceLoader *, const URL &) final { }
@@ -371,8 +440,8 @@ public:
     unsigned long long blobSize(const URL &u) final { return registry.blobSize(u); }
 
     void writeBlobsToTemporaryFilesForIndexedDB(
-        const Vector<String> &, CompletionHandler<void(Vector<String> &&)> &&completion) final {
-        completion({});
+        const Vector<String> &urls, CompletionHandler<void(Vector<String> &&)> &&completion) final {
+        registry.writeBlobsToTemporaryFilesForIndexedDB(urls, WTF::move(completion));
     }
 
     BlobRegistryImpl *blobRegistryImpl() final { return &registry; }
@@ -380,31 +449,12 @@ public:
 
 class LocalMediaStrategy final : public MediaStrategy {
 public:
-};
-
-// navigator.permissions answers "prompt", as WPE WebKit does when its
-// application does not answer: SOS2 asks for no permission, so none is
-// granted or denied ahead of the request.
-class LocalPermissionController final : public PermissionController {
-    void query(ClientOrigin &&, PermissionDescriptor, const WeakPtr<Page> &, PermissionQuerySource,
-               CompletionHandler<void(std::optional<PermissionState>)> &&completion) final {
-        completion(PermissionState::Prompt);
+    // Web Audio plays through the engine's SYS_AUDIO destination
+    // (WebCore/platform/audio/sos2).
+    Ref<AudioDestination>
+    createAudioDestination(const AudioDestinationCreationOptions &options) final {
+        return AudioDestination::create(options);
     }
-
-    void addObserver(PermissionObserver &) final { }
-
-    void removeObserver(PermissionObserver &) final { }
-
-    void storageAccessPermissionChanged(const RegistrableDomain &,
-                                        const RegistrableDomain &) final { }
-
-    void permissionChanged(PermissionName, const SecurityOriginData &) final { }
-
-    void addChangeListener(PermissionName, const RegistrableDomain &,
-                           const RegistrableDomain &) final { }
-
-    void removeChangeListener(PermissionName, const RegistrableDomain &,
-                              const RegistrableDomain &) final { }
 };
 
 class LocalPlatformStrategies final : public PlatformStrategies {
@@ -424,7 +474,7 @@ void installPlatformStrategies() {
     static std::once_flag onceFlag;
     std::call_once(onceFlag, [] {
         setPlatformStrategies(new LocalPlatformStrategies);
-        PermissionController::setSharedController(adoptRef(*new LocalPermissionController));
+        PermissionController::setSharedController(permissionController());
     });
 }
 

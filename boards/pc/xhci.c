@@ -659,11 +659,12 @@ static bool enumerate(struct controller *c, unsigned port) {
             attached = usb_hid_attach(&xhci_usb_host, id, f->number, protocol, &f->in,
                                       f->report_length);
             unsigned kinds = attached ? usb_hid_kinds(&xhci_usb_host, id, f->in.dci) : 0;
-            pc_log("hid on device %u: %s, report descriptor of %u bytes: %s%s%s", id,
+            pc_log("hid on device %u: %s, report descriptor of %u bytes: %s%s%s%s", id,
                    protocol == 1 ? "a boot keyboard" : "reports as its descriptor says",
                    (unsigned)f->report_length, attached ? "in use" : "not used",
                    kinds & USB_HID_POINTER ? ", a pointer" : "",
-                   kinds & USB_HID_VOLUME ? ", volume keys" : "");
+                   kinds & USB_HID_VOLUME ? ", volume keys" : "",
+                   kinds & USB_HID_GAMEPAD ? ", a gamepad" : "");
         } else attached = usb_storage_attach(id, f->number, &f->in, &f->out);
         pc_log("usb: port %u interface %u: %s, protocol %u: %s", port, f->number,
                f->class == USB_CLASS_HID ? "HID" : "storage", f->protocol,

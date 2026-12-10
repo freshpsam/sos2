@@ -1,13 +1,21 @@
 #include "config.h"
-#include "http_client.h"
+#include "web_network.h"
 #include "web_content.h"
 #include "web_storage.h"
+#include "web_websocket.h"
+#include <WebCore/BackForwardCache.h>
+#include <WebCore/BlobData.h>
+#include <WebCore/CacheValidation.h>
+#include <WebCore/ClientOrigin.h>
+#include <WebCore/CrossOriginAccessControl.h>
 #include <WebCore/FormData.h>
 #include <WebCore/DNS.h>
+#include <WebCore/DocumentLoader.h>
 #include <WebCore/HTTPHeaderNames.h>
 #include <WebCore/HTTPParsers.h>
 #include <WebCore/HTTPStatusCodes.h>
 #include <WebCore/MIMESniffer.h>
+#include <WebCore/MemoryCache.h>
 #include <WebCore/NetworkLoadMetrics.h>
 #include <WebCore/NetworkingContext.h>
 #include <WebCore/PageConfiguration.h>
@@ -16,21 +24,27 @@
 #include "platform/network/ResourceHandleInternal.h"
 #include "platform/WebCorePersistentCoders.h"
 #include <WebCore/ResourceHandleClient.h>
+#include <WebCore/ResourceLoader.h>
 #include <WebCore/ResourceError.h>
 #include <WebCore/ResourceResponse.h>
 #include <WebCore/SharedBuffer.h>
 #include <WebCore/SocketProvider.h>
+#include <WebCore/SubresourceLoader.h>
 #include <WebCore/ThreadableWebSocketChannel.h>
 #include <WebCore/Timer.h>
 #include <WebCore/WebSocketChannelClient.h>
 #include <WebCore/WebTransportSession.h>
 #include <wtf/ASCIICType.h>
 #include <wtf/CompletionHandler.h>
+#include <wtf/FileHandle.h>
+#include <wtf/FileSystem.h>
 #include <wtf/RunLoop.h>
+#include <wtf/text/Base64.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/ParsingUtilities.h>
 #include <wtf/persistence/PersistentEncoder.h>
 #include <wtf/persistence/PersistentDecoder.h>
+#include <list>
 #include <memory>
 #include <unordered_map>
 #include <algorithm>
@@ -49,19 +63,21 @@ bool allowed(const URL &url) {
     // A fully qualified name, with one trailing dot, is the same host.
     auto host = url.host();
     if (host.endsWith('.')) host = host.left(host.length() - 1);
-    return url.isValid() && url.protocolIsInHTTPFamily() && url.user().isEmpty() &&
-           url.password().isEmpty() && !host.endsWithIgnoringASCIICase(".sos2.local"_s) &&
-           url.string().length() <= 8192 && portAllowed(url) && !isIPAddressDisallowed(url);
+    return url.isValid() && url.protocolIsInHTTPFamily() &&
+           !host.endsWithIgnoringASCIICase(".sos2.local"_s) && url.string().length() <= 8192 &&
+           portAllowed(url) && !isIPAddressDisallowed(url);
 }
 
-std::string text(const String &value) {
-    auto utf8 = value.utf8();
-    return {utf8.data(), utf8.length()};
+// Header values are bytes (Fetch's byte sequences, JavaScript's ByteString):
+// each character of a value is one byte, and each byte one character.
+std::string headerBytes(const String &value) {
+    auto latin1 = value.latin1();
+    return {latin1.data(), latin1.length()};
 }
 
-// Header bytes as text: UTF-8, else Latin-1, never null (fromUTF8 gives null
-// for bytes that are not UTF-8, which would read as a missing header).
-String headerText(const std::string &value) { return String::fromUTF8WithLatin1Fallback(value); }
+String headerText(const std::string &value) {
+    return String(std::span(reinterpret_cast<const Latin1Character *>(value.data()), value.size()));
+}
 
 // Location with its bytes past ASCII escaped, as other browsers resolve it:
 // UTF-8 comes out the same, and other bytes stay those bytes.
@@ -80,29 +96,65 @@ String locationText(const std::string &location) {
     return String::fromUTF8(escaped);
 }
 
-// Fetch's limit, which WebCore keeps for the loads it drives
-// (SubresourceLoader); a synchronous load follows them here.
-constexpr unsigned maximumRedirects = 20;
 // The most a load takes.
 constexpr Seconds loadTimeout = 120_s;
 
+// A file of a body, as much of it as its part covers: a file control's file,
+// or a slice of one (Blob.slice). Whether it could be read whole.
+bool appendFile(std::vector<uint8_t> &body, const FormDataElement::EncodedFileData &part) {
+    auto file = FileSystem::openFile(part.filename, FileSystem::FileOpenMode::Read);
+    auto size = file ? file.size() : std::nullopt;
+    if (!size || part.fileStart < 0 || uint64_t(part.fileStart) > *size ||
+        !file.seek(part.fileStart, FileSystem::FileSeekOrigin::Beginning))
+        return false;
+    uint64_t length = *size - part.fileStart;
+    if (part.fileLength != BlobDataItem::toEndOfFile)
+        length = std::min<uint64_t>(length, part.fileLength);
+    auto at = body.size();
+    body.resize(at + length);
+    for (auto rest = std::span(body).subspan(at); !rest.empty();) {
+        auto read = file.read(rest);
+        if (!read || !*read) return false;
+        rest = rest.subspan(*read);
+    }
+    return true;
+}
+
 // The request as the transport sends it, or why it cannot be sent. Blob parts
-// of a body are read from the page's blobs; files it cannot read.
+// of a body are read from the page's blobs, files from the file system.
 Expected<SOS2::HTTP::Request, String> nativeRequest(const ResourceRequest &request,
                                                     bool crossSiteRedirect) {
     if (!allowed(request.url())) return makeUnexpected("Unsupported network URL"_s);
     SOS2::HTTP::Request native;
     auto &url = request.url();
     native.tls = url.protocolIs("https"_s);
-    native.host = text(url.host().toString());
+    native.host = SOS2::utf8(url.host().toString());
     native.port = url.port().value_or(native.tls ? 443 : 80);
-    native.method = text(request.httpMethod());
-    native.target = text(url.path().toString());
+    native.method = SOS2::utf8(request.httpMethod());
+    native.target = SOS2::utf8(url.path().toString());
     if (native.target.empty()) native.target = "/";
-    if (url.hasQuery()) native.target += "?" + text(url.query().toString());
+    if (url.hasQuery()) native.target += "?" + SOS2::utf8(url.query().toString());
+    // EventSource's Last-Event-ID is text, which its standard sends as UTF-8.
     for (auto &header : request.httpHeaderFields())
         if (!equalIgnoringASCIICase(header.key, "Cookie"_s))
-            native.headers.emplace_back(text(header.key), text(header.value));
+            native.headers.emplace_back(SOS2::utf8(header.key),
+                                        header.keyAsHTTPHeaderName == HTTPHeaderName::LastEventID
+                                            ? SOS2::utf8(header.value)
+                                            : headerBytes(header.value));
+    // The languages a browser's network layer adds, as WebKit's does with its
+    // application's: SOS2's English, as Safari asks for it.
+    if (!request.httpHeaderFields().contains(HTTPHeaderName::AcceptLanguage))
+        native.headers.emplace_back("Accept-Language", "en-US,en;q=0.9");
+    // A user name and password in the address, where XMLHttpRequest's open()
+    // puts its own, go as Basic authentication from the first request
+    // (Fetch's authentication entry from the URL), when the request carries
+    // credentials.
+    if (url.hasCredentials() && request.allowCookies() &&
+        !request.httpHeaderFields().contains(HTTPHeaderName::Authorization)) {
+        auto pair = makeString(url.user(), ':', url.password()).utf8();
+        native.headers.emplace_back("Authorization",
+                                    "Basic " + SOS2::utf8(base64EncodeToString(asBytes(pair.span()))));
+    }
     auto cookies = SOS2::requestCookies(request, crossSiteRedirect);
     if (!cookies.empty()) native.headers.emplace_back("Cookie", std::move(cookies));
     if (RefPtr body = request.httpBody()) {
@@ -113,9 +165,11 @@ Expected<SOS2::HTTP::Request, String> nativeRequest(const ResourceRequest &reque
         native.body.reserve(length);
         auto resolved = body->resolveBlobReferences();
         for (auto &element : resolved->elements()) {
-            auto *bytes = std::get_if<Vector<uint8_t>>(&element.data);
-            if (!bytes) return makeUnexpected("File uploads are unavailable"_s);
-            native.body.insert(native.body.end(), bytes->begin(), bytes->end());
+            if (auto *bytes = std::get_if<Vector<uint8_t>>(&element.data))
+                native.body.insert(native.body.end(), bytes->begin(), bytes->end());
+            else if (auto *file = std::get_if<FormDataElement::EncodedFileData>(&element.data);
+                     !file || !appendFile(native.body, *file))
+                return makeUnexpected("Cannot read an uploaded file"_s);
         }
     }
     return native;
@@ -150,9 +204,11 @@ Expected<ResourceRequest, String> redirectRequest(const ResourceRequest &request
                                                   const ResourceResponse &response,
                                                   const std::string &location,
                                                   bool &crossSiteRedirect) {
+    // An empty Location names no address, as WebCore reads it
+    // (ResourceRequest::redirectedRequest): following it fails.
+    if (location.empty()) return makeUnexpected("Redirect without an address"_s);
     URL target(request.url(), locationText(location));
-    if (!allowed(target) || (request.url().protocolIs("https"_s) && !target.protocolIs("https"_s)))
-        return makeUnexpected("Unsafe redirect target"_s);
+    if (!allowed(target)) return makeUnexpected("Unsafe redirect target"_s);
     crossSiteRedirect = crossSiteRedirect || SOS2::differentCookieSites(request.url(), target);
     ResourceRequest next = request;
     next.setURL(URL(target));
@@ -164,8 +220,11 @@ Expected<ResourceRequest, String> redirectRequest(const ResourceRequest &request
     return next;
 }
 
+// A redirect status with a Location header, an empty one included.
 bool isRedirect(const SOS2::HTTP::Response &result) {
-    return isHttpRedirectStatus(result.status) && !result.header("location").empty();
+    return isHttpRedirectStatus(result.status) &&
+           std::ranges::any_of(result.headers,
+                               [](auto &header) { return header.first == "location"; });
 }
 
 // A response that names no type, or an unknown one, takes the type its first
@@ -263,29 +322,338 @@ String sniffedType(std::span<const uint8_t> bytes, bool scriptable) {
     return binary ? "application/octet-stream"_s : "text/plain"_s;
 }
 
-struct CacheEntry {
-    std::string key, url;
-    ResourceResponse response;
-    Vector<uint8_t> body;
-    MonotonicTime stored;
-    WallTime wall;
-    Seconds age, lifetime;
+// Keepalive fetches (fetch's keepalive flag), whose requests outlive their
+// page or worker: WebKit's network process keeps such a load that is
+// cancelled before its response comes (NetworkResourceLoader::abort), its
+// page or worker gone or a script's abort, and so do these.
+// The redirects that the request of such a load follows once cancelled,
+// without WebCore: in fetch's "follow" mode, those WebCore's loader would
+// follow (SubresourceLoader's checkRedirectionCrossOriginAccessControl), as
+// WebKit's network process checks them for such loads. In no-cors mode any;
+// in same-origin mode those within its origin; in CORS mode a cross-origin
+// request's redirect passes the CORS check, and its origin turns opaque on
+// the way to yet another origin.
+struct OrphanRedirects {
+    bool follow = false;
+    FetchOptions::Mode mode = FetchOptions::Mode::NoCors;
+    RefPtr<SecurityOrigin> origin; // the request's, null if unknown
+    StoredCredentialsPolicy credentials = StoredCredentialsPolicy::DoNotUse;
+    bool secure = false; // a secure context's request
 };
 
-// A conservative private HTTP cache, bounded to eight 256 KiB decoded bodies.
-// Explicit freshness only: no stale reuse, credentialled responses or Vary.
-// WebCore retains responsibility for CSP/CORS and response-policy decisions.
-std::vector<CacheEntry> cache;
-constexpr size_t cacheBodyLimit = 256 * 1024;
+// How a keepalive load's request follows redirects once cancelled. Without
+// an origin to check them for, only a no-cors request follows them.
+OrphanRedirects orphanRedirects(const ResourceLoaderOptions &options,
+                                RefPtr<SecurityOrigin> &&origin) {
+    OrphanRedirects redirects{options.redirect == FetchOptions::Redirect::Follow, options.mode,
+                              WTF::move(origin)};
+    if (options.mode != FetchOptions::Mode::NoCors && !redirects.origin) redirects.follow = false;
+    redirects.secure = redirects.origin && redirects.origin->isPotentiallyTrustworthy();
+    if (options.credentials == FetchOptions::Credentials::Include)
+        redirects.credentials = StoredCredentialsPolicy::Use;
+    return redirects;
+}
 
-void expireCache() {
-    auto mono = MonotonicTime::now();
-    auto wall = WallTime::now();
+// Whether the next request may follow the response (OrphanRedirects), with
+// an opaque origin from now on where it turns so. A secure context's goes to
+// no address that is not (mixed content). Unless its credentials mode is
+// include, cookies go no further once it leaves its origin, as fetch's
+// response tainting decides. WebCore's loader does both for a live load.
+bool mayFollow(OrphanRedirects &redirects, const ResourceRequest &request,
+               const ResourceResponse &response, ResourceRequest &next) {
+    if (redirects.secure && !SecurityOrigin::create(next.url())->isPotentiallyTrustworthy())
+        return false;
+    RefPtr origin = redirects.origin;
+    auto sameOrigin = [&](const URL &url) {
+        return origin && origin->isSameOriginAs(SecurityOrigin::create(url));
+    };
+    if (redirects.credentials != StoredCredentialsPolicy::Use && !sameOrigin(next.url()))
+        next.setAllowCookies(false);
+    if (redirects.mode == FetchOptions::Mode::NoCors) return true;
+    bool crossOrigin = !sameOrigin(request.url());
+    if (redirects.mode != FetchOptions::Mode::Cors) return !crossOrigin && sameOrigin(next.url());
+    if ((crossOrigin || !sameOrigin(next.url())) &&
+        !validateCrossOriginRedirectionURL(next.url()).isNull())
+        return false;
+    if (!crossOrigin) return true;
+    if (!passesAccessControlCheck(response, redirects.credentials, *origin, nullptr))
+        return false;
+    if (!protocolHostAndPortAreEqual(request.url(), next.url())) {
+        redirects.origin = SecurityOrigin::createOpaque();
+        next.setHTTPOrigin(redirects.origin->toString());
+    }
+    return true;
+}
+
+struct KeepaliveLoad {
+    WeakPtr<ResourceLoader> loader;
+    OrphanRedirects redirects;
+};
+
+Vector<KeepaliveLoad> keepaliveLoaders;
+
+// The keepalive load a handle carries.
+const KeepaliveLoad *keptAlive(ResourceHandle &handle) {
+    for (auto &load : keepaliveLoaders) {
+        RefPtr loader = load.loader.get();
+        if (loader && loader->handle() == &handle) return &load;
+    }
+    return nullptr;
+}
+
+void clearSiteData(const ResourceRequest &, const ResourceResponse &);
+
+// The transports of the cancelled keepalive loads: they send their requests,
+// store what their responses set, as any load's, and follow the redirects
+// they may (OrphanRedirects); the bodies are dropped. They do not count
+// among the six active loads: the page that comes next loads beside them.
+class Orphans {
+public:
+    // started: when the transport started, which loadTimeout counts from;
+    // followed: the redirects that led to its request.
+    void add(std::unique_ptr<SOS2::HTTP::Fetch> &&transport, MonotonicTime started,
+             const ResourceRequest &request, bool crossSiteRedirect,
+             const OrphanRedirects &redirects, unsigned followed) {
+        transports.push_back({WTF::move(transport), started, request, crossSiteRedirect,
+                              redirects, followed});
+        if (!timer.isActive()) timer.startRepeating(50_ms);
+    }
+
+private:
+    struct Orphan {
+        std::unique_ptr<SOS2::HTTP::Fetch> transport;
+        MonotonicTime started;
+        ResourceRequest request;
+        bool crossSiteRedirect;
+        OrphanRedirects redirects;
+        unsigned followed;
+        bool answered = false; // its response's headers were taken
+    };
+
+    // A response, once its headers are in: its cookies stored and its
+    // Clear-Site-Data applied, and a redirect followed if it may be, its
+    // transport then the next request's: true.
+    static bool answer(Orphan &orphan) {
+        orphan.answered = true;
+        auto &result = orphan.transport->response();
+        auto response = makeResponse(orphan.request, result, orphan.crossSiteRedirect);
+        if (!isRedirect(result)) {
+            clearSiteData(orphan.request, response);
+            return false;
+        }
+        if (!orphan.redirects.follow || orphan.followed >= SOS2::maximumRedirects) return false;
+        auto next = redirectRequest(orphan.request, response, result.header("location"),
+                                    orphan.crossSiteRedirect);
+        if (!next || !mayFollow(orphan.redirects, orphan.request, response, *next)) return false;
+        auto native = nativeRequest(*next, orphan.crossSiteRedirect);
+        if (!native) return false;
+        orphan.transport = std::make_unique<SOS2::HTTP::Fetch>(WTF::move(*native));
+        orphan.request = WTF::move(*next);
+        orphan.answered = false;
+        ++orphan.followed;
+        return true;
+    }
+
+    void poll() {
+        std::erase_if(transports, [](auto &orphan) {
+            orphan.transport->poll();
+            if (!orphan.answered && orphan.transport->headersReady() && answer(orphan))
+                return false;
+            auto &transport = *orphan.transport;
+            transport.takeData();
+            return transport.done() || !transport.error().empty() ||
+                   MonotonicTime::now() - orphan.started > loadTimeout;
+        });
+        if (transports.empty()) timer.stop();
+    }
+
+    std::vector<Orphan> transports;
+    Timer timer{[this] { poll(); }};
+};
+
+Orphans &orphans() {
+    static NeverDestroyed<Orphans> orphans;
+    return orphans;
+}
+
+// Sends the request of a keepalive load cancelled before it sent it: one
+// not yet begun, or the next request of the redirects it followed.
+void sendOrphaned(const ResourceRequest &request, bool crossSiteRedirect,
+                  const OrphanRedirects &redirects, unsigned followed = 0) {
+    auto native = nativeRequest(request, crossSiteRedirect);
+    if (!native) return;
+    orphans().add(std::make_unique<SOS2::HTTP::Fetch>(WTF::move(*native)), MonotonicTime::now(),
+                  request, crossSiteRedirect, redirects, followed);
+}
+
+// The page process's HTTP cache (RFC 9111), kept in memory: up to 4 MiB of
+// response bodies, the least recently used dropped first. It decides as
+// WebKit's network process does (NetworkCache): what it keeps, when an entry
+// answers as it is, when it is revalidated with its validators first, and
+// which cache modes (fetch's, as ResourceRequestCachePolicy) pass it by. A
+// redirect is kept as its response and followed again from it. WebCore
+// still applies CSP, CORS and the like to what the cache answers.
+struct CacheEntry {
+    std::string key;
+    ResourceResponse response;
+    RefPtr<SharedBuffer> body;
+    // The request's values of the headers the response varies on (Vary).
+    std::vector<std::pair<std::string, std::string>> varying;
+    // When the response came, or was last revalidated, by both clocks. Ages
+    // go by the wall clock, which jumps when SOS2 sets it from the network:
+    // an entry is dropped then.
+    WallTime wall = WallTime::now();
+    MonotonicTime monotonic = MonotonicTime::now();
+};
+
+std::list<CacheEntry> cache; // the least recently used first; a hit moves no other
+size_t cacheBytes = 0;
+constexpr size_t cacheEntryLimit = 1024 * 1024, cacheLimit = 4 * 1024 * 1024, cacheEntries = 256;
+
+size_t bodySize(const CacheEntry &entry) { return entry.body ? entry.body->size() : 0; }
+
+template <typename Match> void forgetCached(const Match &match) {
     std::erase_if(cache, [&](auto &entry) {
-        auto resident = mono - entry.stored;
-        return entry.age + resident >= entry.lifetime ||
-               std::abs(((wall - entry.wall) - resident).value()) > 2;
+        if (!match(entry)) return false;
+        cacheBytes -= bodySize(entry);
+        return true;
     });
+}
+
+// What a response is kept under: its address but for the fragment, and the
+// site of the page that asked (WebKit's partitions).
+std::string keyFor(const ResourceRequest &request) {
+    URL url = request.url();
+    url.removeFragmentIdentifier();
+    return SOS2::utf8(url.string()) + '\n' + SOS2::utf8(request.firstPartyForCookies().string());
+}
+
+// A method that may change what is at an address makes what is kept of it
+// stale, in every partition (RFC 9111 4.4).
+void forgetAddress(const URL &address) {
+    URL url = address;
+    url.removeFragmentIdentifier();
+    auto prefix = SOS2::utf8(url.string()) + '\n';
+    forgetCached([&](auto &entry) { return entry.key.starts_with(prefix); });
+}
+
+// Clear-Site-Data (https://w3c.github.io/webappsec-clear-site-data/), which
+// WebKit's network process applies before a response goes on: what the
+// response's origin keeps in the partition of the page that asked. "cache"
+// takes, as WebKit's does, all the partition of a top-level origin, else what
+// the origin's responses left in it. WebCore clears its prefetches.
+void clearSiteData(const ResourceRequest &request, const ResourceResponse &response) {
+    auto values = parseClearSiteDataHeader(response); // none unless trustworthy
+    if (!values.containsAny(
+            {ClearSiteDataValue::Cache, ClearSiteDataValue::Cookies, ClearSiteDataValue::Storage}))
+        return;
+    auto client = SecurityOriginData::fromURL(response.url());
+    auto &firstParty = request.firstPartyForCookies();
+    ClientOrigin origin{firstParty.isEmpty() ? client : SecurityOriginData::fromURL(firstParty),
+                        client};
+    if (values.contains(ClearSiteDataValue::Cache)) {
+        bool everything = origin.topOrigin == origin.clientOrigin;
+        forgetCached([&](auto &entry) {
+            URL partition{String::fromUTF8(entry.key.substr(entry.key.find('\n') + 1))};
+            return SecurityOriginData::fromURL(partition) == origin.topOrigin &&
+                   (everything || SecurityOriginData::fromURL(entry.response.url()) == client);
+        });
+        MemoryCache::singleton().removeResourcesWithOrigin(origin);
+        if (everything)
+            BackForwardCache::singleton().clearEntriesForOrigins({client.securityOrigin()});
+    }
+    if (values.contains(ClearSiteDataValue::Cookies)) SOS2::clearCookies(response.url());
+    if (values.contains(ClearSiteDataValue::Storage)) SOS2::clearStorage(origin);
+}
+
+// The request's values of the headers a response varies on, or none when it
+// varies on everything (Vary: *), which no later request matches.
+std::optional<std::vector<std::pair<std::string, std::string>>>
+varyingHeaders(const ResourceResponse &response, const SOS2::HTTP::Headers &headers) {
+    std::vector<std::pair<std::string, std::string>> values;
+    auto vary = headerBytes(response.httpHeaderField(HTTPHeaderName::Vary));
+    for (std::string_view rest = vary; !rest.empty();) {
+        auto comma = rest.find(',');
+        auto name = rest.substr(0, comma);
+        rest = comma == rest.npos ? std::string_view() : rest.substr(comma + 1);
+        auto first = name.find_first_not_of(" \t");
+        if (first == name.npos) continue;
+        auto lower =
+            SOS2::HTTP::lower(name.substr(first, name.find_last_not_of(" \t") + 1 - first));
+        if (lower == "*") return std::nullopt;
+        values.emplace_back(lower, SOS2::HTTP::combinedHeader(headers, lower));
+    }
+    return values;
+}
+
+bool isRedirect(const ResourceResponse &response) {
+    return isHttpRedirectStatus(response.httpStatusCode()) &&
+           response.httpHeaderFields().contains(HTTPHeaderName::Location);
+}
+
+// The entry kept for a request, its use now the most recent.
+CacheEntry *findCached(const std::string &key, const SOS2::HTTP::Headers &headers) {
+    auto wall = WallTime::now();
+    auto monotonic = MonotonicTime::now();
+    forgetCached([&](auto &entry) {
+        return std::abs(((wall - entry.wall) - (monotonic - entry.monotonic)).value()) > 2;
+    });
+    auto at = std::find_if(cache.begin(), cache.end(), [&](auto &entry) {
+        return entry.key == key &&
+               std::all_of(entry.varying.begin(), entry.varying.end(), [&](auto &header) {
+                   return SOS2::HTTP::combinedHeader(headers, header.first) == header.second;
+               });
+    });
+    if (at == cache.end()) return nullptr;
+    cache.splice(cache.end(), cache, at);
+    return &cache.back();
+}
+
+void storeCached(CacheEntry &&entry) {
+    forgetCached([&](auto &kept) { return kept.key == entry.key; });
+    cacheBytes += bodySize(entry);
+    cache.push_back(WTF::move(entry));
+    while (cacheBytes > cacheLimit || cache.size() > cacheEntries) {
+        cacheBytes -= bodySize(cache.front());
+        cache.pop_front();
+    }
+}
+
+// Whether a response is kept, as WebKit decides (makeStoreDecision): a
+// page's document always, to go back to, and others that can be used again
+// or revalidated. Not media, which streams.
+bool storable(const ResourceRequest &request, const ResourceResponse &response) {
+    int status = response.httpStatusCode();
+    if (response.cacheControlContainsNoStore() || status == httpStatus304NotModified) return false;
+    if (!isStatusCodeCacheableByDefault(status) && !response.expires() &&
+        !response.cacheControlMaxAge() && !response.cacheControlContainsPublic())
+        return false;
+    if (isRedirect(response) && request.url().hasFragmentIdentifier()) return false;
+    auto requester = request.requester();
+    if (requester == ResourceRequestRequester::Media ||
+        startsWithLettersIgnoringASCIICase(response.mimeType(), "video/"_s) ||
+        startsWithLettersIgnoringASCIICase(response.mimeType(), "audio/"_s))
+        return false;
+    if (requester == ResourceRequestRequester::Main) return true;
+    return response.hasCacheValidatorFields() ||
+           (!response.cacheControlContainsNoCache() &&
+            computeFreshnessLifetimeForHTTPFamily(response, WallTime::now()) > 0_s);
+}
+
+// Whether an entry answers a request as it is, or must be revalidated first
+// (WebKit's responseNeedsRevalidation, without stale-while-revalidate).
+bool fresh(const CacheEntry &entry, const ResourceRequest &request) {
+    auto directives = parseCacheControlDirectives(request.httpHeaderFields());
+    if (directives.noCache || directives.noStore || entry.response.cacheControlContainsNoCache())
+        return false;
+    if (directives.maxAge && directives.maxAge.value() == 0_s) return false;
+    auto age = computeCurrentAge(entry.response, entry.wall);
+    auto lifetime = computeFreshnessLifetimeForHTTPFamily(entry.response, entry.wall);
+    if (age <= lifetime) {
+        if (directives.maxAge && age > directives.maxAge.value()) return false;
+        if (directives.minFresh && age + directives.minFresh.value() > lifetime) return false;
+    }
+    return age - lifetime <= (directives.maxStale ? directives.maxStale.value() : 0_s);
 }
 
 class NetworkLoad : public std::enable_shared_from_this<NetworkLoad> {
@@ -301,11 +669,23 @@ public:
     std::optional<MonotonicTime> started;
     std::unique_ptr<SOS2::HTTP::Fetch> transport;
     bool receivedResponse = false;
+    // The cache's key for this request, none when it passes the cache by,
+    // and the headers sent, which a response may vary on.
     std::string cacheKey;
-    std::optional<CacheEntry> cached, saving;
+    SOS2::HTTP::Headers sentHeaders;
+    // What the cache answers with, the entry being revalidated, and the
+    // response being kept with its body so far.
+    std::optional<CacheEntry> cached, revalidating, saving;
+    Vector<uint8_t> savedBody;
     // A response waiting for the bytes that tell its type, and those bytes.
     std::optional<ResourceResponse> sniffing;
     std::vector<uint8_t> held;
+    // Why an approved redirect cannot be followed (follow).
+    String refusedRedirect;
+    // The redirects followed, and one waiting for WebCore's approval: its
+    // response and the request that would follow it.
+    unsigned redirects = 0;
+    std::optional<std::pair<ResourceResponse, ResourceRequest>> pendingRedirect;
 
     NetworkLoad(ResourceHandle &handle, bool deferred)
         : handle(&handle), request(handle.firstRequest()), timer([this] { tick(); }),
@@ -325,9 +705,12 @@ public:
         timer.stop();
         releaseTransport();
         cached.reset();
+        revalidating.reset();
         saving.reset();
+        savedBody.clear();
         sniffing.reset();
         held.clear();
+        pendingRedirect.reset();
     }
 
     void fail(const String &message, int code = 1) {
@@ -336,60 +719,87 @@ public:
             handle->client()->didFail(handle, {"SOS2Network"_s, code, request.url(), message});
     }
 
+    // A keepalive load cancelled before its response came: its request goes
+    // out all the same, started now if it was not yet, and so does the next
+    // request of a redirect that waits for WebCore's approval, which no page
+    // will give, if the orphans would follow it (OrphanRedirects).
+    void orphan(const OrphanRedirects &orphanRules) {
+        if (cancelled || cached || receivedResponse || sniffing || !refusedRedirect.isNull())
+            return;
+        if (transport) {
+            orphans().add(std::exchange(transport, nullptr), started.value_or(MonotonicTime::now()),
+                          request, crossSiteRedirect, orphanRules, redirects);
+            --activeLoads;
+        } else if (!waiting) sendOrphaned(request, crossSiteRedirect, orphanRules, redirects);
+        else if (pendingRedirect && orphanRules.follow && redirects <= SOS2::maximumRedirects) {
+            auto rules = orphanRules;
+            auto [response, next] = *std::exchange(pendingRedirect, std::nullopt);
+            if (mayFollow(rules, request, response, next))
+                sendOrphaned(next, crossSiteRedirect, rules, redirects);
+        }
+    }
+
     bool begin() {
         auto native = nativeRequest(request, crossSiteRedirect);
         if (!native) {
             fail(native.error());
             return false;
         }
-        expireCache();
         cacheKey.clear();
-        bool cacheable = native->method == "GET" && !request.httpBody();
-        for (auto &header : native->headers) {
-            auto name = SOS2::HTTP::lower(header.first);
-            if (name == "cookie" || name == "authorization" || name == "range" ||
-                name == "cache-control" || name == "pragma" || name.starts_with("if-"))
-                cacheable = false;
-        }
+        revalidating.reset();
         auto policy = request.cachePolicy();
-        if (policy != ResourceRequestCachePolicy::UseProtocolCachePolicy &&
-            policy != ResourceRequestCachePolicy::ReturnCacheDataElseLoad &&
-            policy != ResourceRequestCachePolicy::ReturnCacheDataDontLoad)
-            cacheable = false;
-        if (native->method != "GET" && native->method != "HEAD") cache.clear();
-        else if (!cacheable) {
-            auto url = text(request.url().string());
-            std::erase_if(cache, [&](auto &entry) { return entry.url == url; });
-        }
-        if (cacheable) {
-            cacheKey = text(request.url().string()) + '\n' +
-                       text(request.firstPartyForCookies().string()) + '\n';
-            auto headers = native->headers;
-            for (auto &header : headers) header.first = SOS2::HTTP::lower(header.first);
-            std::sort(headers.begin(), headers.end());
-            for (auto &header : headers) cacheKey += header.first + ": " + header.second + '\n';
-            for (auto at = cache.begin(); at != cache.end(); ++at)
-                if (at->key == cacheKey) {
-                    cached = *at;
-                    auto recent = std::move(*at);
-                    cache.erase(at);
-                    cache.push_back(std::move(recent));
-                    cached->response.setSource(ResourceResponse::Source::MemoryCache);
-                    auto age = cached->age + (MonotonicTime::now() - cached->stored);
-                    cached->response.setHTTPHeaderField(
-                        HTTPHeaderName::Age, String::number(static_cast<unsigned>(age.value())));
-                    receivedResponse = false;
+        if (native->method != "GET" && native->method != "HEAD") forgetAddress(request.url());
+        else if (native->method == "GET" && !request.httpBody() &&
+                 policy != ResourceRequestCachePolicy::DoNotUseAnyCache &&
+                 !request.isConditional() && !request.hasHTTPHeaderField(HTTPHeaderName::Range)) {
+            cacheKey = keyFor(request);
+            auto *entry = policy == ResourceRequestCachePolicy::ReloadIgnoringCacheData
+                              ? nullptr
+                              : findCached(cacheKey, native->headers);
+            // A redirect kept for an address is not one for that address
+            // with a fragment (NetworkCache).
+            if (entry && isRedirect(entry->response) && request.url().hasFragmentIdentifier())
+                entry = nullptr;
+            if (entry) {
+                // History navigations and fetch's force-cache and
+                // only-if-cached take an entry however old it is.
+                if (policy == ResourceRequestCachePolicy::ReturnCacheDataElseLoad ||
+                    policy == ResourceRequestCachePolicy::ReturnCacheDataDontLoad ||
+                    fresh(*entry, request)) {
+                    answer(*entry, ResourceResponse::Source::MemoryCache);
                     return true;
                 }
+                // A stale redirect is fetched again, as WebKit does.
+                if (!isRedirect(entry->response) && entry->response.hasCacheValidatorFields()) {
+                    auto tag = entry->response.httpHeaderField(HTTPHeaderName::ETag);
+                    auto modified = entry->response.httpHeaderField(HTTPHeaderName::LastModified);
+                    if (!tag.isEmpty())
+                        native->headers.emplace_back("If-None-Match", headerBytes(tag));
+                    if (!modified.isEmpty())
+                        native->headers.emplace_back("If-Modified-Since", headerBytes(modified));
+                    revalidating = *entry;
+                }
+            }
+            sentHeaders = native->headers;
         }
         if (policy == ResourceRequestCachePolicy::ReturnCacheDataDontLoad) {
-            fail("No fresh cached response available"_s);
+            fail("No cached response"_s);
             return false;
         }
         receivedResponse = false;
         transport = std::make_unique<SOS2::HTTP::Fetch>(WTF::move(*native));
         ++activeLoads;
         return true;
+    }
+
+    // The cache's answer, the response with its age (RFC 9111 5.1).
+    void answer(const CacheEntry &entry, ResourceResponse::Source source) {
+        cached = entry;
+        cached->response.setSource(source);
+        auto age = std::max(computeCurrentAge(entry.response, entry.wall).value(), 0.0);
+        cached->response.setHTTPHeaderField(HTTPHeaderName::Age,
+                                            String::number(static_cast<uint64_t>(age)));
+        receivedResponse = false;
     }
 
     // The body follows from the next tick once WebCore takes the response,
@@ -406,6 +816,51 @@ public:
         });
     }
 
+    // A redirect, from the network or the cache. WebCore applies fetch's
+    // redirect mode, CORS, CSP, mixed content and referrer policy before it
+    // approves the new request: none is followed here, and HTTPS may lead to
+    // HTTP, as in other browsers. A target this load will not follow (one
+    // allowed() refuses) still goes to WebCore, as a redirect to this same
+    // URL: its manual mode makes it an opaque redirect and its error mode an
+    // error, as fetch's redirect modes do, and a load that would follow it
+    // fails once approved.
+    void follow(ResourceResponse &&response, std::string location) {
+        auto next = redirectRequest(request, response, location, crossSiteRedirect);
+        String refusal;
+        if (!next) {
+            refusal = next.error();
+            next = request;
+        } else if (!protocolHostAndPortAreEqual(request.url(), next->url()))
+            handle->markAsHavingCrossOriginRedirect();
+        handle->incrementRedirectCount();
+        ++redirects;
+        waiting = true;
+        releaseTransport();
+        if (refusal.isNull()) pendingRedirect = {response, *next};
+        handle->client()->willSendRequestAsync(
+            handle, WTF::move(*next), WTF::move(response),
+            [self = shared_from_this(),
+             refusal = WTF::move(refusal)](ResourceRequest &&approved) mutable {
+                self->pendingRedirect.reset();
+                if (self->cancelled) return;
+                if (approved.isNull()) {
+                    self->stop();
+                    return;
+                }
+                if (!refusal.isNull()) self->refusedRedirect = WTF::move(refusal);
+                else self->request = WTF::move(approved);
+                self->waiting = false;
+            });
+    }
+
+    void finish() {
+        cancelled = true;
+        timer.stop();
+        NetworkLoadMetrics metrics;
+        metrics.complete = true;
+        handle->client()->didFinishLoading(handle, metrics);
+    }
+
     void tick() {
         auto self = shared_from_this();
         Ref protectedHandle{*handle};
@@ -419,26 +874,33 @@ public:
             return;
         }
         if (deferred || waiting) return;
+        if (!refusedRedirect.isNull()) {
+            fail(refusedRedirect);
+            return;
+        }
         if (!transport && !cached) {
             if (activeLoads >= 6) return;
             if (!begin()) return;
             if (!started) started = MonotonicTime::now();
         }
         if (cached) {
+            if (isRedirect(cached->response)) {
+                auto response = std::exchange(cached, std::nullopt)->response;
+                auto location = headerBytes(response.httpHeaderField(HTTPHeaderName::Location));
+                handle->checkTAO(response);
+                follow(WTF::move(response), WTF::move(location));
+                return;
+            }
             if (!receivedResponse) {
                 handle->checkTAO(cached->response);
                 respond(ResourceResponse(cached->response));
                 return;
             }
-            auto data = SharedBuffer::create(WTF::move(cached->body));
-            cached.reset();
-            if (data->size()) handle->client()->didReceiveBuffer(handle, data.get(), data->size());
+            auto body = std::exchange(cached, std::nullopt)->body;
+            if (body && body->size())
+                handle->client()->didReceiveBuffer(handle, *body, body->size());
             if (cancelled || !handle->client()) return;
-            cancelled = true;
-            timer.stop();
-            NetworkLoadMetrics metrics;
-            metrics.complete = true;
-            handle->client()->didFinishLoading(handle, metrics);
+            finish();
             return;
         }
         transport->poll();
@@ -469,8 +931,10 @@ public:
             }
             if (!chunk.empty()) {
                 if (saving) {
-                    if (chunk.size() > cacheBodyLimit - saving->body.size()) saving.reset();
-                    else saving->body.append(std::span<const uint8_t>(chunk.data(), chunk.size()));
+                    if (chunk.size() > cacheEntryLimit - savedBody.size()) {
+                        saving.reset();
+                        savedBody.clear();
+                    } else savedBody.append(std::span<const uint8_t>(chunk.data(), chunk.size()));
                 }
                 Vector<uint8_t> bytes;
                 bytes.append(std::span<const uint8_t>(chunk.data(), chunk.size()));
@@ -479,74 +943,49 @@ public:
                 if (cancelled || !handle->client()) return;
             }
             if (transport->done()) {
+                // Only whole, decoded bodies are kept, aged from now.
                 if (saving) {
-                    // Include download time in response age. Only completed,
-                    // successfully decoded bodies can enter the cache.
-                    auto now = MonotonicTime::now();
-                    saving->age += now - saving->stored;
-                    saving->stored = now;
+                    saving->body = SharedBuffer::create(WTF::move(savedBody));
                     saving->wall = WallTime::now();
-                    if (saving->age < saving->lifetime) {
-                        std::erase_if(cache, [&](auto &entry) { return entry.key == saving->key; });
-                        if (cache.size() == 8) cache.erase(cache.begin());
-                        cache.push_back(WTF::move(*saving));
-                    }
-                    saving.reset();
+                    saving->monotonic = MonotonicTime::now();
+                    storeCached(*std::exchange(saving, std::nullopt));
                 }
                 releaseTransport();
-                cancelled = true;
-                timer.stop();
-                NetworkLoadMetrics metrics;
-                metrics.complete = true;
-                handle->client()->didFinishLoading(handle, metrics);
+                finish();
             }
             return;
         }
         if (!transport->headersReady()) return;
         auto &result = transport->response();
         auto response = makeResponse(request, result, crossSiteRedirect);
-        if (!cacheKey.empty() && result.status == 200 && response.date() &&
-            response.cacheControlMaxAge() &&
-            (response.httpHeaderField(HTTPHeaderName::Age).isEmpty() || response.age()) &&
-            !response.cacheControlContainsNoCache() && !response.cacheControlContainsNoStore() &&
-            response.httpHeaderField(HTTPHeaderName::Vary).isEmpty() &&
-            response.httpHeaderField(HTTPHeaderName::SetCookie).isEmpty()) {
-            auto now = MonotonicTime::now();
-            auto wall = WallTime::now();
-            auto age =
-                std::max(wall - *response.date(), response.age().value_or(0_s) + (now - created));
-            auto lifetime = std::min(*response.cacheControlMaxAge(), 60_s);
-            if (age < lifetime)
-                saving = CacheEntry{
-                    cacheKey, text(request.url().string()), response, {}, now, wall, age, lifetime};
+        if (revalidating && result.status == httpStatus304NotModified) {
+            // What was kept is still good, with the headers the 304 updates
+            // (RFC 9111 4.3.4).
+            auto entry = *std::exchange(revalidating, std::nullopt);
+            updateResponseHeadersAfterRevalidation(entry.response, response);
+            entry.wall = WallTime::now();
+            entry.monotonic = MonotonicTime::now();
+            releaseTransport();
+            answer(entry, ResourceResponse::Source::MemoryCacheAfterValidation);
+            storeCached(WTF::move(entry));
+            return;
+        }
+        revalidating.reset();
+        if (!cacheKey.empty()) {
+            // A new response replaces what was kept, kept itself or not.
+            forgetCached([&](auto &entry) { return entry.key == cacheKey; });
+            if (storable(request, response)) {
+                if (auto varying = varyingHeaders(response, sentHeaders))
+                    saving = CacheEntry{cacheKey, response, nullptr, WTF::move(*varying)};
+            }
         }
         handle->checkTAO(response);
         if (isRedirect(result)) {
-            auto next =
-                redirectRequest(request, response, result.header("location"), crossSiteRedirect);
-            if (!next) {
-                fail(next.error());
-                return;
-            }
-            if (!protocolHostAndPortAreEqual(request.url(), next->url()))
-                handle->markAsHavingCrossOriginRedirect();
-            handle->incrementRedirectCount();
-            waiting = true;
-            releaseTransport();
-            // WebCore applies fetch redirect mode, CORS, CSP and referrer policy
-            // before it approves a new request. Never follow a redirect internally.
-            handle->client()->willSendRequestAsync(handle, WTF::move(*next), WTF::move(response),
-                                                   [self](ResourceRequest &&approved) {
-                                                       if (self->cancelled) return;
-                                                       if (approved.isNull()) {
-                                                           self->stop();
-                                                           return;
-                                                       }
-                                                       self->request = WTF::move(approved);
-                                                       self->waiting = false;
-                                                   });
+            if (saving) storeCached(*std::exchange(saving, std::nullopt));
+            follow(WTF::move(response), result.header("location"));
             return;
         }
+        clearSiteData(request, response);
         if (handle->shouldContentSniff() && needsSniffing(response)) sniffing = WTF::move(response);
         else respond(WTF::move(response));
     }
@@ -573,8 +1012,10 @@ void ResourceHandle::cancel() {
     d->m_failureTimer.stop();
     auto at = loads.find(this);
     if (at != loads.end()) {
-        at->second->stop();
+        auto load = at->second;
         loads.erase(at);
+        if (auto *keep = keptAlive(*this)) load->orphan(keep->redirects);
+        load->stop();
     }
     d->m_client = nullptr;
 }
@@ -591,7 +1032,7 @@ void ResourceHandle::platformSetDefersLoading(bool value) {
 // FrameLoader asks for is not kept. Redirects are followed here; WebCore then
 // checks where they led as it checks the response (DocumentThreadableLoader).
 // It does not sniff, and leaves the cache alone but for what a method other
-// than GET or HEAD clears. data: URLs and the browser's own pages never come
+// than GET or HEAD makes stale. data: URLs and the browser's own pages never come
 // here (web_platform.cpp).
 void ResourceHandle::platformLoadResourceSynchronously(
     NetworkingContext *, const ResourceRequest &firstRequest, StoredCredentialsPolicy,
@@ -608,7 +1049,7 @@ void ResourceHandle::platformLoadResourceSynchronously(
     for (unsigned redirects = 0;; ++redirects) {
         auto native = nativeRequest(request, crossSiteRedirect);
         if (!native) return failWith(native.error());
-        if (native->method != "GET" && native->method != "HEAD") cache.clear();
+        if (native->method != "GET" && native->method != "HEAD") forgetAddress(request.url());
         SOS2::HTTP::Fetch transport(WTF::move(*native));
         // Waits until ready says so, else fails the load: on the transport's
         // error, or when the time is up.
@@ -634,6 +1075,7 @@ void ResourceHandle::platformLoadResourceSynchronously(
         auto &result = transport.response();
         response = makeResponse(request, result, crossSiteRedirect);
         if (!isRedirect(result)) {
+            clearSiteData(request, response);
             // Every byte, without an error: done() is true for a failed load too.
             wait([&] {
                 auto chunk = transport.takeData();
@@ -642,7 +1084,7 @@ void ResourceHandle::platformLoadResourceSynchronously(
             });
             return;
         }
-        if (redirects == maximumRedirects) return failWith("Too many redirects"_s);
+        if (redirects == SOS2::maximumRedirects) return failWith("Too many redirects"_s);
         auto next =
             redirectRequest(request, response, result.header("location"), crossSiteRedirect);
         if (!next) return failWith(next.error());
@@ -672,87 +1114,117 @@ void ResourceHandle::receivedChallengeRejection(const AuthenticationChallenge &)
 namespace SOS2 {
 using namespace WebCore;
 
+void trackKeepalive(SubresourceLoader &loader) {
+    keepaliveLoaders.removeAllMatching([](auto &load) { return !load.loader; });
+    keepaliveLoaders.append(
+        {WeakPtr<ResourceLoader>{loader}, orphanRedirects(loader.options(), loader.origin())});
+}
+
+bool addressAllowed(const URL &url) { return allowed(url); }
+
+void sendKeptAlive(const ResourceRequest &request, const ResourceLoaderOptions &options,
+                   SecurityOrigin &origin) {
+    sendOrphaned(request, false, orphanRedirects(options, &origin));
+}
+
+void sendIfKeptAlive(ResourceLoader &loader) {
+    for (auto &load : keepaliveLoaders)
+        if (load.loader.get() == &loader) {
+            sendOrphaned(loader.request(), false, load.redirects);
+            return;
+        }
+}
+
+bool takeNetworkLoad(ResourceHandle &handle, std::unique_ptr<HTTP::Fetch> &transport,
+                     std::vector<uint8_t> &held) {
+    auto at = loads.find(&handle);
+    if (at == loads.end()) return false;
+    auto load = at->second;
+    loads.erase(at);
+    if (load->cached) {
+        if (auto &body = load->cached->body) held.assign(body->span().begin(), body->span().end());
+    } else {
+        held = std::exchange(load->held, {});
+        // The download's from now on.
+        if ((transport = std::exchange(load->transport, nullptr))) --activeLoads;
+    }
+    load->stop();
+    return true;
+}
+
 namespace {
-// SOS2 has no WebSocket transport. WebCore stops the page when its socket
-// provider gives no channel (WebSocket::connect's RELEASE_ASSERT), as
-// pageConfigurationWithEmptyClients's does, so every page that opened one
-// (Twitch, TikTok and ESPN among them) died. Here each connection fails as one
-// to a server that can't be reached: the error event, then close with code
-// 1006, after the provider's delay, as a real channel reports them. Workers'
-// sockets reach this channel on the main thread too
-// (WorkerThreadableWebSocketChannel).
-class UnreachableWebSocketChannel final : public RefCounted<UnreachableWebSocketChannel>,
-                                          public ThreadableWebSocketChannel {
-    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(UnreachableWebSocketChannel);
+// A beacon's or ping's CORS preflight: an OPTIONS request the network sends
+// as any other load, its answer checked as WebKit's network process checks a
+// ping load's (NetworkCORSPreflightChecker): not redirected, an ok status,
+// and headers that allow the request's origin, method and the headers asked
+// for.
+class Preflight final : public ResourceHandleClient {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(Preflight);
 
 public:
-    static Ref<UnreachableWebSocketChannel> create(WebSocketChannelClient &client, Seconds delay) {
-        return adoptRef(*new UnreachableWebSocketChannel(client, delay));
+    Preflight(const ResourceRequest &request, const HTTPHeaderMap &headers, SecurityOrigin &origin,
+              SecurityOrigin &topOrigin, StoredCredentialsPolicy policy,
+              CompletionHandler<void(bool)> &&completion)
+        : request(request), referrer(request.httpReferrer()), origin(origin),
+          topOrigin(topOrigin), policy(policy), completion(WTF::move(completion)) {
+        this->request.setHTTPHeaderFields(headers);
     }
 
-    void ref() const final { RefCounted::ref(); }
-
-    void deref() const final { RefCounted::deref(); }
-
-    ConnectStatus connect(const URL &, const String &) final {
-        RunLoop::mainSingleton().dispatchAfter(delay, [channel = Ref{*this}] {
-            // Each unless the socket has disconnected by then.
-            if (RefPtr client = channel->client.get())
-                client->didReceiveMessageError("WebSocket is unavailable"_s);
-            if (RefPtr client = channel->client.get())
-                client->didClose(0, WebSocketChannelClient::ClosingHandshakeIncomplete,
-                                 CloseEventCodeAbnormalClosure, {});
-        });
-        return ConnectStatus::OK;
+    void start() {
+        handle = ResourceHandle::create(
+            nullptr, createAccessControlPreflightRequest(request, origin, referrer, true), this,
+            false, false, ContentEncodingSniffingPolicy::Default, origin.copyRef(), false);
+        if (!handle) finish(false);
     }
-
-    String subprotocol() final { return {}; }
-
-    String extensions() final { return {}; }
-
-    void send(CString &&) final { }
-
-    void send(const JSC::ArrayBuffer &, unsigned, unsigned) final { }
-
-    void send(Blob &) final { }
-
-    // The pending report closes the socket either way.
-    void close(int, const String &) final { }
-
-    void fail(String &&) final { }
-
-    void disconnect() final { client = nullptr; }
-
-    void suspend() final { }
-
-    void resume() final { }
-
-    WebSocketChannelIdentifier progressIdentifier() const final { return identifier; }
-
-    bool hasCreatedHandshake() const final { return false; }
-
-    bool isConnected() const final { return false; }
-
-    ResourceRequest clientHandshakeRequest(const CookieGetter &) const final { return {}; }
-
-    const ResourceResponse &serverHandshakeResponse() const final { return response; }
 
 private:
-    UnreachableWebSocketChannel(WebSocketChannelClient &client, Seconds delay)
-        : client(client), delay(delay) { }
+    void willSendRequestAsync(ResourceHandle *, ResourceRequest &&, ResourceResponse &&,
+                              CompletionHandler<void(ResourceRequest &&)> &&next) final {
+        next({});
+        finish(false);
+    }
 
-    ThreadSafeWeakPtr<WebSocketChannelClient> client;
-    Seconds delay;
-    WebSocketChannelIdentifier identifier = WebSocketChannelIdentifier::generate();
-    ResourceResponse response;
+    void didReceiveResponseAsync(ResourceHandle *, ResourceResponse &&response,
+                                 CompletionHandler<void()> &&next) final {
+        bool allowed = !!validatePreflightResponse(PAL::SessionID::defaultSessionID(), request,
+                                                   response, policy, topOrigin, origin, nullptr);
+        next();
+        finish(allowed);
+    }
+
+    void didFail(ResourceHandle *, const ResourceError &) final { finish(false); }
+
+    // Once, and the client goes on the event loop's next turn: the handle may
+    // be calling it.
+    void finish(bool allowed) {
+        if (!completion) return;
+        if (handle) handle->cancel();
+        std::exchange(completion, nullptr)(allowed);
+        RunLoop::mainSingleton().dispatch([this] { delete this; });
+    }
+
+    ResourceRequest request; // with the headers asked for
+    String referrer;
+    Ref<SecurityOrigin> origin, topOrigin;
+    StoredCredentialsPolicy policy;
+    CompletionHandler<void(bool)> completion;
+    RefPtr<ResourceHandle> handle;
 };
+}
 
+void preflight(const ResourceRequest &request, const HTTPHeaderMap &headers,
+               SecurityOrigin &origin, SecurityOrigin &topOrigin, StoredCredentialsPolicy policy,
+               CompletionHandler<void(bool)> &&completion) {
+    (new Preflight(request, headers, origin, topOrigin, policy, WTF::move(completion)))->start();
+}
+
+namespace {
 class NativeSocketProvider final : public SocketProvider {
 public:
-    RefPtr<ThreadableWebSocketChannel> createWebSocketChannel(Document &,
+    RefPtr<ThreadableWebSocketChannel> createWebSocketChannel(Document &document,
                                                               WebSocketChannelClient &client,
                                                               IsInitiatedByDedicatedWorker) final {
-        return UnreachableWebSocketChannel::create(client, nextDelay());
+        return SOS2::createWebSocketChannel(document, client);
     }
 
     std::pair<RefPtr<WebTransportSession>, Ref<WebTransportSessionPromise>>
@@ -760,21 +1232,6 @@ public:
                                   const URL &, const WebTransportOptions &) final {
         return {nullptr, WebTransportSessionPromise::createAndReject()};
     }
-
-private:
-    // A real server's failure takes a round trip, and a page that opens its
-    // socket again from onclose would otherwise retry at every turn of its
-    // loop: a failure within a minute of the last waits twice as long as the
-    // one before, from 0.25 s up to 30 s; the first fails at once.
-    Seconds nextDelay() {
-        auto now = MonotonicTime::now();
-        delay = now - last > 60_s ? 0_s : std::min(std::max(delay * 2, 250_ms), 30_s);
-        last = now;
-        return delay;
-    }
-
-    MonotonicTime last;
-    Seconds delay;
 };
 }
 

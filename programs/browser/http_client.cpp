@@ -42,13 +42,17 @@ int entropy(void *, unsigned char *out, size_t size) {
 struct TLS {
     mbedtls_ctr_drbg_context random;
     mbedtls_x509_crt roots;
-    mbedtls_ssl_config config;
+    // Requests offer HTTP/2 and HTTP/1.1. Streams offer HTTP/1.1 alone: they
+    // start with an upgrade, as a WebSocket's handshake (RFC 6455 4.1), which
+    // an HTTP/2 connection would not take.
+    mbedtls_ssl_config config, streamConfig;
     bool ready = false;
 
     TLS() {
         mbedtls_ctr_drbg_init(&random);
         mbedtls_x509_crt_init(&roots);
         mbedtls_ssl_config_init(&config);
+        mbedtls_ssl_config_init(&streamConfig);
         const unsigned char personal[] = "SOS2 native HTTPS";
         if (mbedtls_ctr_drbg_seed(&random, entropy, nullptr, personal, sizeof(personal))) return;
         // DER certificates back to back, each a SEQUENCE with a two-byte
@@ -67,19 +71,23 @@ struct TLS {
                 return;
             at += length;
         }
-        if (mbedtls_ssl_config_defaults(&config, MBEDTLS_SSL_IS_CLIENT,
-                                        MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT))
-            return;
-        mbedtls_ssl_conf_authmode(&config, MBEDTLS_SSL_VERIFY_REQUIRED);
-        mbedtls_ssl_conf_ca_chain(&config, &roots, nullptr);
-        mbedtls_ssl_conf_rng(&config, mbedtls_ctr_drbg_random, &random);
-        mbedtls_ssl_conf_min_tls_version(&config, MBEDTLS_SSL_VERSION_TLS1_2);
-        mbedtls_ssl_conf_session_tickets(&config, MBEDTLS_SSL_SESSION_TICKETS_ENABLED);
-        mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(
-            &config, MBEDTLS_SSL_TLS1_3_SIGNAL_NEW_SESSION_TICKETS_ENABLED);
         static const char *protocols[] = {"h2", "http/1.1", nullptr};
-        if (mbedtls_ssl_conf_alpn_protocols(&config, protocols)) return;
-        ready = true;
+        static const char *http1[] = {"http/1.1", nullptr};
+        ready = configure(config, protocols) && configure(streamConfig, http1);
+    }
+
+    bool configure(mbedtls_ssl_config &c, const char **protocols) {
+        if (mbedtls_ssl_config_defaults(&c, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                        MBEDTLS_SSL_PRESET_DEFAULT))
+            return false;
+        mbedtls_ssl_conf_authmode(&c, MBEDTLS_SSL_VERIFY_REQUIRED);
+        mbedtls_ssl_conf_ca_chain(&c, &roots, nullptr);
+        mbedtls_ssl_conf_rng(&c, mbedtls_ctr_drbg_random, &random);
+        mbedtls_ssl_conf_min_tls_version(&c, MBEDTLS_SSL_VERSION_TLS1_2);
+        mbedtls_ssl_conf_session_tickets(&c, MBEDTLS_SSL_SESSION_TICKETS_ENABLED);
+        mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(
+            &c, MBEDTLS_SSL_TLS1_3_SIGNAL_NEW_SESSION_TICKETS_ENABLED);
+        return !mbedtls_ssl_conf_alpn_protocols(&c, protocols);
     }
 };
 
@@ -108,6 +116,12 @@ bool validText(std::string_view text, bool spaces = true) {
     return true;
 }
 
+// A header value may hold any byte but NUL, CR and LF (Fetch's header value),
+// tabs, control characters and bytes past ASCII included.
+bool validValue(std::string_view text) {
+    return text.find_first_of(std::string_view("\0\r\n", 3)) == std::string_view::npos;
+}
+
 bool validToken(std::string_view text) {
     if (text.empty()) return false;
     for (unsigned char c : text)
@@ -115,6 +129,13 @@ bool validToken(std::string_view text) {
               std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos))
             return false;
     return true;
+}
+
+// A host name or IPv4 address, and a port, a connection may be opened to.
+bool validAddress(const SOS2::HTTP::Request &request) {
+    return !request.host.empty() && request.host.size() <= 253 && validText(request.host, false) &&
+           request.host.find_first_of("/:@[]\\") == std::string::npos && request.port &&
+           request.port <= 65535;
 }
 }
 
@@ -187,6 +208,22 @@ struct Connection {
                   : !status.readable && (!tls || !mbedtls_ssl_get_bytes_avail(&ssl));
     }
 
+    // Sets TLS up on a new connection: verified against the root store, with
+    // the host's name for SNI, and a fresh cached session offered. Returns why
+    // it cannot be, or null.
+    const char *startTLS(const mbedtls_ssl_config &);
+    // Opens the socket, then follows it until it is connected. True once it
+    // is; failure says why it cannot be.
+    bool connect(const char *&failure);
+    // Runs the TLS handshake, then checks the server's certificates. True once
+    // done; failure says why it failed.
+    bool handshake(const char *&failure);
+    // Writes or reads up to size bytes, through TLS or not: the bytes moved,
+    // MBEDTLS_ERR_SSL_WANT_READ or _WANT_WRITE while the socket waits, or an
+    // error (a read's 0 or close_notify is the peer's end). A session ticket
+    // that comes meanwhile is kept.
+    int write(const uint8_t *data, size_t size);
+    int read(uint8_t *data, size_t size);
     void pollHTTP2();
 };
 
@@ -223,6 +260,22 @@ static void saveSession(const Connection &c) {
     std::erase_if(sessions, [&](auto &old) { return old->host == c.host && old->port == c.port; });
     if (sessions.size() == 4) sessions.erase(sessions.begin());
     sessions.push_back(std::move(entry));
+}
+
+int Connection::write(const uint8_t *data, size_t size) {
+    for (;;) {
+        int result = tls ? mbedtls_ssl_write(&ssl, data, size) : sendBytes(&handle, data, size);
+        if (result != MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) return result;
+        saveSession(*this);
+    }
+}
+
+int Connection::read(uint8_t *data, size_t size) {
+    for (;;) {
+        int result = tls ? mbedtls_ssl_read(&ssl, data, size) : receiveBytes(&handle, data, size);
+        if (result != MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) return result;
+        saveSession(*this);
+    }
 }
 
 static void resumeSession(Connection &c) {
@@ -295,6 +348,84 @@ static std::shared_ptr<Connection> takeConnection(const Request &request) {
     return nullptr;
 }
 
+const char *Connection::startTLS(const mbedtls_ssl_config &config) {
+    // An unset RTC cannot silently turn certificate date checking off.
+    if (time(nullptr) < 1735689600 || !::tls().ready)
+        return "HTTPS needs a valid clock and trusted root store";
+    // SNI and the certificate check take a fully qualified name without its
+    // trailing dot (RFC 6066 section 3).
+    auto name = host;
+    if (name.ends_with('.')) name.pop_back();
+    if (psa_crypto_init() != PSA_SUCCESS || mbedtls_ssl_setup(&ssl, &config) ||
+        mbedtls_ssl_set_hostname(&ssl, name.c_str()))
+        return "Unable to initialize verified TLS";
+    mbedtls_ssl_set_bio(&ssl, &handle, sendBytes, receiveBytes, nullptr);
+    resumeSession(*this);
+    return nullptr;
+}
+
+// The kernel divides a bounded socket table between pages: when this page is
+// over its share or the table is full, our idle keep-alive sockets are
+// released and the socket opens on a later call, within the caller's time
+// limit, rather than failing.
+bool Connection::connect(const char *&failure) {
+    if (handle < 0) {
+        handle = sos2_net_open(host.c_str(), port);
+        if (handle == -EAGAIN || handle == -ENOMEM || handle == -EMFILE) {
+            idleConnections.clear();
+            return false;
+        }
+        if (handle < 0) {
+            failure = "Network connection unavailable";
+            return false;
+        }
+    }
+    user_net_status status{};
+    if (sos2_net_status(handle, &status) || status.state == USER_NET_FAILED) {
+        failure = "Connection or DNS lookup failed";
+        return false;
+    }
+    return status.state == USER_NET_CONNECTED;
+}
+
+bool Connection::handshake(const char *&failure) {
+    // Several TLS states only advance internal bookkeeping. Making each wait
+    // for a rendered frame can exceed a server's handshake timeout while a
+    // complex page is laying out. Still bound work per visit.
+    for (unsigned budget = 0; budget < 4 && !mbedtls_ssl_is_handshake_over(&ssl); ++budget) {
+        int result = mbedtls_ssl_handshake_step(&ssl);
+        if (result == MBEDTLS_ERR_SSL_WANT_READ || result == MBEDTLS_ERR_SSL_WANT_WRITE)
+            return false;
+        if (result == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+            saveSession(*this);
+            continue;
+        }
+        if (result) {
+            failure = "TLS handshake or certificate verification failed";
+            return false;
+        }
+    }
+    if (!mbedtls_ssl_is_handshake_over(&ssl)) return false;
+    if (mbedtls_ssl_get_verify_result(&ssl)) {
+        failure = "TLS certificate verification failed";
+        return false;
+    }
+    if (auto *certificate = mbedtls_ssl_get_peer_cert(&ssl)) {
+        certificates.clear();
+        for (; certificate; certificate = certificate->next)
+            certificates.push_back({certificate->valid_from, certificate->valid_to});
+    }
+    if (certificates.empty() || !std::all_of(certificates.begin(), certificates.end(),
+                                             [](auto &dates) { return dates.valid(); })) {
+        failure = "TLS certificate validity unavailable or expired";
+        return false;
+    }
+    if (mbedtls_ssl_get_version_number(&ssl) == MBEDTLS_SSL_VERSION_TLS1_2) saveSession(*this);
+    verifiedAt = milliseconds();
+    verifiedWall = time(nullptr);
+    return true;
+}
+
 void Connection::pollHTTP2() {
     // Keep TLS retries on the identical output buffer, and service reads even
     // when writes are blocked: peer WINDOW_UPDATE frames unblock uploads.
@@ -305,11 +436,7 @@ void Connection::pollHTTP2() {
         }
         if (h2Output.empty()) break;
         size_t size = std::min<size_t>(4096, h2Output.size() - h2Sent);
-        int result = mbedtls_ssl_write(&ssl, h2Output.data() + h2Sent, size);
-        if (result == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
-            saveSession(*this);
-            continue;
-        }
+        int result = write(h2Output.data() + h2Sent, size);
         if (result == MBEDTLS_ERR_SSL_WANT_READ || result == MBEDTLS_ERR_SSL_WANT_WRITE) break;
         if (result <= 0) {
             h2->fail("HTTP/2 TLS send failed");
@@ -320,11 +447,7 @@ void Connection::pollHTTP2() {
     }
     for (unsigned budget = 0; budget < 8; ++budget) {
         std::array<uint8_t, 16384> bytes; // a whole TLS record
-        int result = mbedtls_ssl_read(&ssl, bytes.data(), bytes.size());
-        if (result == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
-            saveSession(*this);
-            continue;
-        }
+        int result = read(bytes.data(), bytes.size());
         if (result == MBEDTLS_ERR_SSL_WANT_READ || result == MBEDTLS_ERR_SSL_WANT_WRITE) return;
         if (result <= 0) {
             h2->fail("HTTP/2 TLS connection ended");
@@ -362,9 +485,7 @@ struct Client::Impl {
 
     explicit Impl(Request value) : request(std::move(value)), parser(request.method == "HEAD") {
         retrySafe = (request.method == "GET" || request.method == "HEAD") && request.body.empty();
-        if (request.host.empty() || request.host.size() > 253 || !validText(request.host, false) ||
-            request.host.find_first_of("/:@[]\\") != std::string::npos || !request.port ||
-            request.port > 65535 || request.target.empty() || request.target[0] != '/' ||
+        if (!validAddress(request) || request.target.empty() || request.target[0] != '/' ||
             request.target.size() > 8192 || !validText(request.target, false) ||
             !validToken(request.method) || request.method == "CONNECT" ||
             request.method == "TRACE" || request.body.size() > maximumBody) {
@@ -376,7 +497,7 @@ struct Client::Impl {
                            "\r\nAccept-Encoding: " + acceptEncoding(request) + "\r\n";
         Headers forwarded;
         for (const auto &header : request.headers) {
-            if (!validToken(header.first) || !validText(header.second)) {
+            if (!validToken(header.first) || !validValue(header.second)) {
                 fail("Invalid HTTP request header", -3);
                 return;
             }
@@ -421,45 +542,11 @@ struct Client::Impl {
         state = Receiving;
     }
 
+    // Its socket opens from poll(), within the request's progress timeout.
     void connect() {
         connection = std::make_shared<Connection>(request);
-        if (request.tls) {
-            // An unset RTC cannot silently turn certificate date checking off.
-            if (time(nullptr) < 1735689600 || !tls().ready) {
-                fail("HTTPS needs a valid clock and trusted root store", -2);
-                return;
-            }
-            // SNI and the certificate check take a fully qualified name
-            // without its trailing dot (RFC 6066 section 3).
-            auto name = request.host;
-            if (name.ends_with('.')) name.pop_back();
-            if (psa_crypto_init() != PSA_SUCCESS ||
-                mbedtls_ssl_setup(&connection->ssl, &tls().config) ||
-                mbedtls_ssl_set_hostname(&connection->ssl, name.c_str())) {
-                fail("Unable to initialize verified TLS", -2);
-                return;
-            }
-            mbedtls_ssl_set_bio(&connection->ssl, &connection->handle, sendBytes, receiveBytes,
-                                nullptr);
-            resumeSession(*connection);
-        }
-        openSocket();
-    }
-
-    // Returns false after failing the request. The kernel divides a bounded
-    // socket table between pages: when this page is over its share or the table
-    // is full, release our idle keep-alive sockets and retry from poll(),
-    // within the request's progress timeout, instead of failing the load.
-    bool openSocket() {
-        connection->handle = sos2_net_open(request.host.c_str(), request.port);
-        if (connection->handle >= 0) return true;
-        int error = connection->handle;
-        if (error == -EAGAIN || error == -ENOMEM || error == -EMFILE) {
-            idleConnections.clear();
-            return true;
-        }
-        fail("Network connection unavailable", -1);
-        return false;
+        if (request.tls)
+            if (auto *failure = connection->startTLS(tls().config)) fail(failure, -2);
     }
 
     ~Impl() {
@@ -684,55 +771,20 @@ struct Client::Impl {
                 return;
         }
         if (state == Connecting) {
-            if (connection->handle < 0 && (!openSocket() || connection->handle < 0)) return;
-            user_net_status status{};
-            if (sos2_net_status(connection->handle, &status) || status.state == USER_NET_FAILED) {
-                fail("Connection or DNS lookup failed", -1);
+            const char *failure = nullptr;
+            if (!connection->connect(failure)) {
+                if (failure) fail(failure, -1);
                 return;
             }
-            if (status.state != USER_NET_CONNECTED) return;
             progress = now;
             state = request.tls ? Handshake : Sending;
         }
         if (state == Handshake) {
-            // Several TLS states only advance internal bookkeeping. Making each
-            // wait for a rendered frame can exceed a server's handshake timeout
-            // while a complex page is laying out. Still bound work per visit.
-            for (unsigned budget = 0;
-                 budget < 4 && !mbedtls_ssl_is_handshake_over(&connection->ssl); ++budget) {
-                int result = mbedtls_ssl_handshake_step(&connection->ssl);
-                if (result == MBEDTLS_ERR_SSL_WANT_READ || result == MBEDTLS_ERR_SSL_WANT_WRITE)
-                    return;
-                if (result == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
-                    saveSession(*connection);
-                    continue;
-                }
-                if (result) {
-                    fail("TLS handshake or certificate verification failed", -2);
-                    return;
-                }
-            }
-            if (!mbedtls_ssl_is_handshake_over(&connection->ssl)) return;
-            if (mbedtls_ssl_get_verify_result(&connection->ssl)) {
-                fail("TLS certificate verification failed", -2);
+            const char *failure = nullptr;
+            if (!connection->handshake(failure)) {
+                if (failure) fail(failure, -2);
                 return;
             }
-            if (auto *certificate = mbedtls_ssl_get_peer_cert(&connection->ssl)) {
-                connection->certificates.clear();
-                for (; certificate; certificate = certificate->next)
-                    connection->certificates.push_back(
-                        {certificate->valid_from, certificate->valid_to});
-            }
-            if (connection->certificates.empty() ||
-                !std::all_of(connection->certificates.begin(), connection->certificates.end(),
-                             [](auto &dates) { return dates.valid(); })) {
-                fail("TLS certificate validity unavailable or expired", -2);
-                return;
-            }
-            if (mbedtls_ssl_get_version_number(&connection->ssl) == MBEDTLS_SSL_VERSION_TLS1_2)
-                saveSession(*connection);
-            connection->verifiedAt = milliseconds();
-            connection->verifiedWall = time(nullptr);
             progress = now;
             state = Sending;
             const char *protocol = mbedtls_ssl_get_alpn_protocol(&connection->ssl);
@@ -748,15 +800,9 @@ struct Client::Impl {
             if (state == Sending) {
                 request.body.clear();
                 size_t count = std::min<size_t>(outgoing.size() - sent, 4096);
-                int result =
-                    request.tls ? mbedtls_ssl_write(&connection->ssl, outgoing.data() + sent, count)
-                                : sendBytes(&connection->handle, outgoing.data() + sent, count);
+                int result = connection->write(outgoing.data() + sent, count);
                 if (result == MBEDTLS_ERR_SSL_WANT_READ || result == MBEDTLS_ERR_SSL_WANT_WRITE)
                     return;
-                if (result == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
-                    saveSession(*connection);
-                    continue;
-                }
                 if (result <= 0) {
                     if (!retry()) fail("HTTP send failed", -1);
                     return;
@@ -766,23 +812,19 @@ struct Client::Impl {
                 if (sent == outgoing.size()) state = Receiving;
             } else if (state == Receiving) {
                 std::array<uint8_t, 4096> buffer;
-                int result = request.tls
-                                 ? mbedtls_ssl_read(&connection->ssl, buffer.data(), buffer.size())
-                                 : receiveBytes(&connection->handle, buffer.data(), buffer.size());
+                int result = connection->read(buffer.data(), buffer.size());
                 if (result == MBEDTLS_ERR_SSL_WANT_READ || result == MBEDTLS_ERR_SSL_WANT_WRITE)
                     return;
-                if (result == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
-                    saveSession(*connection);
-                    continue;
-                }
-                if (result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || (!request.tls && !result)) {
+                // mbedtls reports a TLS peer's end without close_notify as 0.
+                // Many servers end so; as in other browsers, that ends a body
+                // the connection's close delimits, and the parser still fails
+                // one shorter than its length or chunks say.
+                if (result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || !result) {
                     if (!parser.headersReady() && retry()) return;
                     parser.eof();
-                } else if (result <= 0) {
+                } else if (result < 0) {
                     if (retry()) return;
-                    fail(request.tls ? "TLS stream ended without a complete response"
-                                     : "HTTP receive failed",
-                         -1);
+                    fail(request.tls ? "TLS receive failed" : "HTTP receive failed", -1);
                     return;
                 } else {
                     parser.feed(buffer.data(), result);
@@ -819,16 +861,72 @@ int Client::errorCode() const { return impl->code; }
 
 Response &Client::response() { return impl->response(); }
 
-// A Fetch's request and progress, shared with the network thread under
-// network.mutex; the network thread alone touches client.
-struct FetchState {
+// Work on the network thread: a Fetch's request or a Stream's connection,
+// shared with its owner under network.mutex.
+struct Task {
+    virtual ~Task() = default;
+    // One pass: returns whether anything moved, and sets finished once the
+    // task is over.
+    virtual bool advance(bool &finished) = 0;
+    // Its sockets go on the network thread, whoever drops the task last.
+    virtual void release() = 0;
+
+    // Its owner let it go, and nothing is left to do.
+    virtual bool abandoned() const { return cancelled; }
+
+    // It waits for its peer alone.
+    virtual bool quiet() const { return false; }
+
+    bool cancelled = false;
+};
+
+// A Fetch's request and progress; the network thread alone touches client.
+struct FetchState final : Task {
     Request request;
     std::unique_ptr<Client> client;
-    bool cancelled = false, headersReady = false, done = false;
+    bool headersReady = false, done = false;
     Response response;
     std::vector<uint8_t> data;
     std::string error;
     int code = 0;
+
+    bool advance(bool &finished) final;
+
+    void release() final { client.reset(); }
+};
+
+// A Stream's connection and progress; the network thread alone touches
+// connection and the members after it.
+struct StreamState final : Task {
+    StreamState(Request request, std::function<void()> changed)
+        : request(std::move(request)), changed(std::move(changed)) { }
+
+    Request request;
+    std::function<void()> changed;
+    std::vector<uint8_t> output, input;
+    uint64_t sent = 0;
+    bool closing = false, connected = false, ended = false;
+    std::string error;
+
+    std::unique_ptr<Connection> connection;
+
+    enum { Connecting, Handshake, Open } phase = Connecting;
+
+    // The bytes being sent, taken from output once the last are: TLS retries
+    // a write with the bytes it was first given.
+    std::vector<uint8_t> sending;
+    size_t offset = 0;
+    uint64_t written = 0, closed = 0;
+    bool idle = false;
+
+    bool advance(bool &finished) final;
+
+    void release() final { connection.reset(); }
+
+    // What was written before close() still goes.
+    bool abandoned() const final { return cancelled && !closing; }
+
+    bool quiet() const final { return idle; }
 };
 
 namespace {
@@ -842,84 +940,194 @@ constexpr size_t fetchBuffer = 4 * 1024 * 1024;
 struct Network {
     std::mutex mutex;
     std::condition_variable wake;
-    std::vector<std::shared_ptr<FetchState>> added;
+    std::vector<std::shared_ptr<Task>> added;
+    // Work came since the thread's last pass began: a task, or bytes for a
+    // stream to send.
+    bool woken = false;
     std::thread thread;
 } &network = *new Network;
 
-// One pass over a request: its client polled, then its progress published.
-// Returns whether anything moved, and sets finished once the request is over.
-bool advance(FetchState &f, bool &finished) {
-    if (!f.client) f.client = std::make_unique<Client>(std::move(f.request));
-    f.client->poll();
-    std::lock_guard lock(network.mutex);
-    bool moved = false;
-    if (!f.headersReady && f.client->headersReady()) {
-        auto &source = f.client->response();
-        f.response.status = source.status;
-        f.response.reason = source.reason;
-        f.response.headers = source.headers;
-        f.response.persistent = source.persistent;
-        f.response.http2 = source.http2;
-        f.headersReady = moved = true;
-    }
-    if (!f.client->error().empty()) {
-        f.error = f.client->error();
-        f.code = f.client->errorCode();
-        f.done = finished = true;
-        return true;
-    }
-    if (f.headersReady && f.data.size() < fetchBuffer) {
-        auto chunk = f.client->takeData();
-        if (!chunk.empty()) {
-            if (f.data.empty()) f.data = std::move(chunk);
-            else f.data.insert(f.data.end(), chunk.begin(), chunk.end());
-            moved = true;
-        }
-        // Every decoded byte has moved: done() follows takeData() at once.
-        if (f.client->done()) f.done = finished = moved = true;
-    }
-    return moved;
+// Tells the network thread there is work, under network.mutex.
+void wakeNetwork() {
+    network.woken = true;
+    network.wake.notify_one();
 }
 
-// The network thread: polls its requests until none made progress, then
-// sleeps 2 ms (SOS2 cannot wait for a socket), or until a request comes
-// when it has none.
+// The network thread: runs its tasks until none made progress, then waits
+// 2 ms (SOS2 cannot wait for a socket), or until a task comes when it has
+// none. While its streams only wait for their peers it waits 8 ms, the page
+// loop's own longest sleep (web_main.cpp): a WebSocket can stay open for
+// hours. New work ends a wait at once.
 void networkLoop() {
-    std::vector<std::shared_ptr<FetchState>> active;
+    std::vector<std::shared_ptr<Task>> active;
+    bool idle = false, quiet = false;
     for (;;) {
         {
             std::unique_lock lock(network.mutex);
             if (active.empty() && network.added.empty())
                 network.wake.wait_for(lock, std::chrono::seconds(1));
-            for (auto &f : network.added) active.push_back(std::move(f));
+            else if (idle && !network.woken)
+                network.wake.wait_for(lock, std::chrono::milliseconds(quiet ? 8 : 2));
+            network.woken = false;
+            for (auto &task : network.added) active.push_back(std::move(task));
             network.added.clear();
-            // Its client goes here, on this thread, whoever drops the state last.
-            std::erase_if(active, [](auto &f) {
-                if (f->cancelled) f->client.reset();
-                return f->cancelled;
+            // Its sockets go here, on this thread, whoever drops the task last.
+            std::erase_if(active, [](auto &task) {
+                bool abandoned = task->abandoned();
+                if (abandoned) task->release();
+                return abandoned;
             });
         }
         closeIdleConnections();
-        bool moved = false;
+        idle = true;
+        quiet = true;
         for (auto at = active.begin(); at != active.end();) {
             bool finished = false;
-            moved = advance(**at, finished) || moved;
+            idle = !(*at)->advance(finished) && idle;
             if (finished) {
-                (*at)->client.reset();
+                (*at)->release();
                 at = active.erase(at);
-            } else ++at;
+            } else {
+                quiet = quiet && (*at)->quiet();
+                ++at;
+            }
         }
-        if (!moved && !active.empty()) usleep(2000);
     }
 }
+
+// Hands a task to the network thread, which the first starts.
+void start(std::shared_ptr<Task> task) {
+    std::lock_guard lock(network.mutex);
+    if (!network.thread.joinable()) network.thread = std::thread(networkLoop);
+    network.added.push_back(std::move(task));
+    wakeNetwork();
+}
+}
+
+// One pass over a request: its client polled, then its progress published.
+bool FetchState::advance(bool &finished) {
+    if (!client) client = std::make_unique<Client>(std::move(request));
+    client->poll();
+    std::lock_guard lock(network.mutex);
+    bool moved = false;
+    if (!headersReady && client->headersReady()) {
+        auto &source = client->response();
+        response.status = source.status;
+        response.reason = source.reason;
+        response.headers = source.headers;
+        response.persistent = source.persistent;
+        response.http2 = source.http2;
+        headersReady = moved = true;
+    }
+    if (!client->error().empty()) {
+        error = client->error();
+        code = client->errorCode();
+        done = finished = true;
+        return true;
+    }
+    if (headersReady && data.size() < fetchBuffer) {
+        auto chunk = client->takeData();
+        if (!chunk.empty()) {
+            if (data.empty()) data = std::move(chunk);
+            else data.insert(data.end(), chunk.begin(), chunk.end());
+            moved = true;
+        }
+        // Every decoded byte has moved: done() follows takeData() at once.
+        if (client->done()) done = finished = moved = true;
+    }
+    return moved;
+}
+
+// One pass over a stream: its connection made, then sends and receipts, each
+// bounded as a request's, then its progress published. Received bytes wait
+// for the owner up to fetchBuffer, after which TCP holds the peer back.
+bool StreamState::advance(bool &finished) {
+    bool closeWanted, more;
+    size_t room;
+    {
+        std::lock_guard lock(network.mutex);
+        if (offset == sending.size() && !output.empty()) {
+            sending = std::exchange(output, {});
+            offset = 0;
+        }
+        closeWanted = closing;
+        more = !output.empty();
+        room = fetchBuffer - std::min(fetchBuffer, input.size());
+    }
+    const char *failure = nullptr;
+    bool moved = false, eof = false;
+    if (!connection) {
+        connection = std::make_unique<Connection>(request);
+        if (!validAddress(request)) failure = "Unsupported or invalid network address";
+        else if (request.tls) failure = connection->startTLS(tls().streamConfig);
+    }
+    if (!failure && phase == Connecting && connection->connect(failure)) {
+        phase = request.tls ? Handshake : Open;
+        moved = true;
+    }
+    if (!failure && phase == Handshake && connection->handshake(failure)) {
+        phase = Open;
+        moved = true;
+    }
+    for (unsigned budget = 0; !failure && phase == Open && offset < sending.size() && budget < 4;
+         ++budget) {
+        size_t count = std::min<size_t>(sending.size() - offset, 4096);
+        int result = connection->write(sending.data() + offset, count);
+        if (result == MBEDTLS_ERR_SSL_WANT_READ || result == MBEDTLS_ERR_SSL_WANT_WRITE) break;
+        if (result <= 0) failure = "Network connection lost while sending";
+        else {
+            offset += result;
+            written += result;
+            moved = true;
+        }
+    }
+    std::vector<uint8_t> received;
+    for (unsigned budget = 0;
+         !failure && !eof && phase == Open && !closeWanted && received.size() < room && budget < 8;
+         ++budget) {
+        // Up to a whole TLS record, read where it is kept.
+        size_t at = received.size(), size = std::min<size_t>(16384, room - at);
+        received.resize(at + size);
+        int result = connection->read(received.data() + at, size);
+        received.resize(at + std::max(result, 0));
+        if (result == MBEDTLS_ERR_SSL_WANT_READ || result == MBEDTLS_ERR_SSL_WANT_WRITE) break;
+        // mbedtls reports a TLS peer's end without close_notify as 0.
+        if (!result || result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) eof = true;
+        else if (result < 0) failure = "Network connection lost";
+    }
+    // Once every byte written has gone, TLS says the stream ends (close_notify)
+    // and the socket closes. A peer that takes none for 5 s is not waited for.
+    if (closeWanted && !closed) closed = milliseconds();
+    if (!failure && closeWanted && (phase != Open || (offset == sending.size() && !more))) {
+        int result = phase == Open && request.tls ? mbedtls_ssl_close_notify(&connection->ssl) : 0;
+        finished = result != MBEDTLS_ERR_SSL_WANT_READ && result != MBEDTLS_ERR_SSL_WANT_WRITE;
+    }
+    if (closeWanted && milliseconds() - closed > 5000) finished = true;
+    idle = phase == Open && offset == sending.size() && !more && !closeWanted;
+    std::lock_guard lock(network.mutex);
+    bool news = false;
+    if (phase == Open && !connected) connected = news = true;
+    if (!received.empty()) {
+        if (input.empty()) input = std::move(received);
+        else input.insert(input.end(), received.begin(), received.end());
+        news = true;
+    }
+    if (sent != written) {
+        sent = written;
+        news = true;
+    }
+    if (failure) {
+        error = failure;
+        news = finished = true;
+    } else if (eof) ended = news = finished = true;
+    // Under the lock: a Stream's destructor, which takes it, ends the calls.
+    if (news && !cancelled && changed) changed();
+    return moved || news;
 }
 
 Fetch::Fetch(Request request) : state(std::make_shared<FetchState>()) {
     state->request = std::move(request);
-    std::lock_guard lock(network.mutex);
-    if (!network.thread.joinable()) network.thread = std::thread(networkLoop);
-    network.added.push_back(state);
-    network.wake.notify_one();
+    start(state);
 }
 
 // The client goes with the network thread's next pass: it owns the sockets.
@@ -944,5 +1152,46 @@ void Fetch::poll() {
         code = state->code;
     }
     finished = state->done;
+}
+
+Stream::Stream(std::string host, unsigned port, bool tls, std::function<void()> changed) {
+    Request request;
+    request.host = std::move(host);
+    request.port = port;
+    request.tls = tls;
+    state = std::make_shared<StreamState>(std::move(request), std::move(changed));
+    start(state);
+}
+
+// As a Fetch's client, the connection goes with the network thread's next
+// pass, or once closed.
+Stream::~Stream() {
+    std::lock_guard lock(network.mutex);
+    state->cancelled = true;
+}
+
+void Stream::write(std::span<const uint8_t> bytes) {
+    std::lock_guard lock(network.mutex);
+    state->output.insert(state->output.end(), bytes.begin(), bytes.end());
+    wakeNetwork();
+}
+
+void Stream::close() {
+    std::lock_guard lock(network.mutex);
+    state->closing = true;
+    wakeNetwork();
+}
+
+void Stream::poll() {
+    std::lock_guard lock(network.mutex);
+    open = state->connected;
+    if (!state->input.empty()) {
+        if (data.empty()) data = std::move(state->input);
+        else data.insert(data.end(), state->input.begin(), state->input.end());
+        state->input.clear();
+    }
+    sentBytes = state->sent;
+    if (!state->error.empty() && failure.empty()) failure = state->error;
+    finished = state->ended;
 }
 }

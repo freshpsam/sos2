@@ -19,6 +19,7 @@
 #include "boot_progress.h"
 #include "system_update.h"
 #include "spinlock.h"
+#include "usb_host.h"
 #ifdef SOS2_BOARD_REDMI2
 #include "redmi2_startup.h"
 #include "redmi2_adreno.h"
@@ -365,7 +366,7 @@ bool process_init(struct platform_devices *devices, uintptr_t dtb) {
 }
 
 static struct thread *thread_by_id(struct process *p, uint32_t id) {
-    for (unsigned i = 0; i < USER_THREAD_MAX; ++i)
+    for (unsigned i = 0; i < p->thread_end; ++i)
         if (p->threads[i].state != T_UNUSED && p->threads[i].id == id) return &p->threads[i];
     return 0;
 }
@@ -770,6 +771,48 @@ static void syscall(struct process *p) {
                        : (user_reg)USER_EFAULT;
             break;
         }
+        case SYS_BROWSER_OPEN: {
+            struct user_browser_command command;
+            if (!vm_copy_from_user(&p->space, &command, r[0], sizeof(command))) {
+                r[0] = (user_reg)USER_EFAULT;
+                break;
+            }
+            r[0] = (user_reg)page_host_browser_open(p->pid - 1, &command);
+            break;
+        }
+        case SYS_CLIPBOARD_WRITE:
+            r[0] = (user_reg)page_host_clipboard_write(&p->space, r[0], r[1]);
+            break;
+        case SYS_CLIPBOARD_READ:
+            r[0] = (user_reg)page_host_clipboard_read(&p->space, r[0], r[1]);
+            break;
+        case SYS_GAMEPAD_READ: {
+            /* The pads are the program's on screen alone, as other browsers
+             * keep them from hidden pages. QEMU's machines have none. */
+            struct user_gamepad pads[USER_GAMEPAD_MAX] = {0};
+            uint32_t count = r[1] < USER_GAMEPAD_MAX ? (uint32_t)r[1] : USER_GAMEPAD_MAX;
+            if (!page_host_on_screen(p->pid - 1)) count = 0;
+#ifdef SOS2_DEVICE
+            usb_gamepad_read(pads, count);
+#endif
+            r[0] = !count || vm_copy_to_user(&p->space, r[0], pads, count * sizeof(*pads))
+                       ? (user_reg)count
+                       : (user_reg)USER_EFAULT;
+            break;
+        }
+        case SYS_BROWSER_NOTICE: {
+            char text[USER_BROWSER_TITLE_MAX];
+            if (!r[1] || r[1] > sizeof(text)) {
+                r[0] = (user_reg)USER_EINVAL;
+                break;
+            }
+            if (!vm_copy_from_user(&p->space, text, r[0], r[1])) {
+                r[0] = (user_reg)USER_EFAULT;
+                break;
+            }
+            r[0] = (user_reg)page_host_browser_notice(p->pid - 1, text, r[1]);
+            break;
+        }
         case SYS_BROWSER_STATE: {
             struct user_browser_state state;
             if (!vm_copy_from_user(&p->space, &state, r[0], sizeof(state))) {
@@ -916,7 +959,7 @@ static void memory_slice(struct process *p, struct thread *t) {
 static void memory_step(void) {
     for (struct process *p = processes; p; p = p->next) {
         if (!p->memory_jobs || p->state != RUNNABLE) continue;
-        for (unsigned i = 0; i < USER_THREAD_MAX; ++i)
+        for (unsigned i = 0; i < p->thread_end; ++i)
             if (p->threads[i].state == T_MEMORY) memory_slice(p, &p->threads[i]);
     }
 }
@@ -1038,12 +1081,14 @@ static void service_step(void) {
                     break;
                 }
                 if (p->state != RUNNABLE) continue;
-                for (unsigned i = 0; i < USER_THREAD_MAX; ++i) {
-                    unsigned index = (p->next_service_thread + i) % USER_THREAD_MAX;
+                /* thread_end only grows, so the cursor stays below it. */
+                unsigned end = p->thread_end;
+                for (unsigned i = 0; i < end; ++i) {
+                    unsigned index = (p->next_service_thread + i) % end;
                     if (p->threads[index].state == T_SERVICE) {
                         io_thread = &p->threads[index];
                         io_owner = p;
-                        p->next_service_thread = (index + 1) % USER_THREAD_MAX;
+                        p->next_service_thread = (index + 1) % end;
                         break;
                     }
                 }
@@ -1601,7 +1646,7 @@ uint32_t process_idle_us(uint32_t poll_us) {
     for (struct process *p = processes; p; p = p->next) {
         if (p->running_mask || p->reap_pending) return 0;
         if (p->state != RUNNABLE) continue;
-        for (unsigned i = 0; i < USER_THREAD_MAX; ++i) {
+        for (unsigned i = 0; i < p->thread_end; ++i) {
             struct thread *t = &p->threads[i];
             if (t->state == T_SLEEP || t->state == T_WAIT) {
                 if (t->deadline < deadline) deadline = t->deadline;

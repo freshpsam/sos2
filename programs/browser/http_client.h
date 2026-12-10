@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -119,12 +121,18 @@ public:
     Fetch(const Fetch &) = delete;
     Fetch &operator=(const Fetch &) = delete;
     void poll();
+
     // Finished, with every decoded byte taken (an error reports itself first).
     bool done() const { return finished && data.empty(); }
+
     bool headersReady() const { return headers; }
+
     std::vector<uint8_t> takeData() { return std::exchange(data, {}); }
+
     const std::string &error() const { return failure; }
+
     int errorCode() const { return code; }
+
     Response &response() { return result; }
 
 private:
@@ -136,7 +144,52 @@ private:
     int code = 0;
 };
 
+struct StreamState;
+
+// A connection its owner speaks on from the first byte, such as a WebSocket's
+// (RFC 6455). The network thread owns it as it owns a Fetch's: it connects,
+// with TLS offering HTTP/1.1 alone (the protocol an upgrade starts in), sends
+// what write() queued, and keeps what arrives for poll(), as much as a Fetch
+// keeps. It calls changed, on its own thread, whenever poll() would find more:
+// the connection made, bytes received or sent, the end or an error. It calls
+// it holding the lock every Stream call takes, so changed must not call the
+// Stream back, and never once the Stream is destroyed. Destroying a Stream
+// drops the connection, after the bytes written before close() have gone.
+class Stream {
+public:
+    Stream(std::string host, unsigned port, bool tls, std::function<void()> changed);
+    ~Stream();
+    Stream(const Stream &) = delete;
+    Stream &operator=(const Stream &) = delete;
+    void write(std::span<const uint8_t>);
+    // Ends the connection once every byte written has been sent.
+    void close();
+    void poll();
+
+    bool connected() const { return open; }
+
+    // The peer ended the connection, and every byte before its end is taken.
+    bool ended() const { return finished && data.empty(); }
+
+    std::vector<uint8_t> takeData() { return std::exchange(data, {}); }
+
+    // How many of the bytes written the connection has sent.
+    uint64_t sent() const { return sentBytes; }
+
+    const std::string &error() const { return failure; }
+
+private:
+    std::shared_ptr<StreamState> state;
+    bool open = false, finished = false;
+    std::vector<uint8_t> data;
+    uint64_t sentBytes = 0;
+    std::string failure;
+};
+
 std::string lower(std::string_view);
 // A field value without the spaces and tabs around it.
 std::string_view trim(std::string_view);
+// The values of the fields of a lower-case name, the fields' case aside,
+// joined with ", ", empty values included (Fetch's combined value).
+std::string combinedHeader(const Headers &, std::string_view name);
 }

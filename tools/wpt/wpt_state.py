@@ -1,10 +1,11 @@
 """The state of a web-platform-tests run (tools/wpt.py, docs/wpt.md), which
-the runner and the server's handlers (next.py, result.py) share through files
-in the run's directory, under one lock:
+the runner and the server's handlers (next.py, result.py, back.py) share
+through files in the run's directory, under one lock:
 
   queue.json     the tests in order: {"test": URL path, "timeout": seconds,
-                 and "www": true for one WPT runs on its www subdomain},
-                 read only to hand the next one out
+                 "www": true for one WPT runs on its www subdomain, and
+                 "https": true for one it runs over TLS}, read only to hand
+                 the next one out
   state.json     where the run stands: the next test's index, the number of
                  tests, the test the browser was sent to and has not
                  reported yet, with the time, and when the run started and

@@ -26,6 +26,7 @@ extern "C" {
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
 
 struct AVCodecContext;
+struct AVCodecParameters;
 struct AVFrame;
 struct AVPacket;
 struct SwrContext;
@@ -35,8 +36,9 @@ namespace WebCore {
 
 class MediaSampleSOS2;
 
-// Decodes and presents what a player's source buffers enqueue. Each track
-// decodes on a thread of its own with FFmpeg. Audio goes to the process's
+// Decodes and presents what a player's source buffers, or its media file's
+// demuxer (MediaFileSOS2), enqueue. Each track decodes on a thread of its own
+// with FFmpeg. Audio goes to the process's
 // SOS2 audio stream, whose progress is the clock; without audio, monotonic
 // time is. Video frames wait, converted to BGRA at the size the page shows
 // them, until the clock reaches them.
@@ -79,9 +81,14 @@ public:
         // Calls back on the main thread once the queue has room again.
         void whenReadyForMoreSamples(Function<void()>&&);
 
+        // A media file's demuxer thread: waits for room in the queue. False
+        // once the track stops or interrupted holds (wake() rechecks it).
+        bool waitForRoom(const std::atomic<bool>& interrupted);
+        void wake();
+
     private:
         friend class MediaRendererSOS2;
-        Track(MediaRendererSOS2&, const ISOBMFFParserSOS2::Track&, bool active);
+        Track(MediaRendererSOS2&, const ISOBMFFParserSOS2::Track&, const AVCodecParameters*, bool active);
 
         void start();
         void stop();
@@ -100,6 +107,9 @@ public:
 
         RefPtr<MediaRendererSOS2> m_renderer;
         const ISOBMFFParserSOS2::Track m_info;
+        // A media file's stream: the decoder is set up from it rather than
+        // as H.264 or AAC with the samples' configuration.
+        AVCodecParameters* m_parameters { nullptr };
         const bool m_active; // the renderer plays one audio and one video track
         const size_t m_queueLimit;
 
@@ -110,6 +120,7 @@ public:
         unsigned m_generation WTF_GUARDED_BY_LOCK(m_lock) { 0 };
         bool m_endOfStream WTF_GUARDED_BY_LOCK(m_lock) { false };
         bool m_stopping WTF_GUARDED_BY_LOCK(m_lock) { false };
+        bool m_waitingForRoom WTF_GUARDED_BY_LOCK(m_lock) { false };
         // The earliest presentation time of a sample to show since the last
         // flush, in microseconds: output before it was only decoded to reach it.
         int64_t m_firstShownTime WTF_GUARDED_BY_LOCK(m_lock) { INT64_MAX };
@@ -143,7 +154,7 @@ public:
         bool m_drained { false };
     };
 
-    Ref<Track> addTrack(const ISOBMFFParserSOS2::Track&);
+    Ref<Track> addTrack(const ISOBMFFParserSOS2::Track&, const AVCodecParameters* = nullptr);
     // Stops a source buffer's track, which leaves room for another active one.
     void removeTrack(Track&);
     void shutdown();
@@ -170,6 +181,7 @@ public:
     // True when the frame to show changed.
     bool advance();
     RefPtr<NativeImage> currentFrame() const;
+    MediaTime currentFrameTime() const;
     unsigned shownFrames() const;
     unsigned droppedFrames() const;
 
@@ -227,6 +239,7 @@ private:
 
     // The frame shown, which advance() takes on either thread.
     RefPtr<NativeImage> m_current WTF_GUARDED_BY_LOCK(m_lock);
+    MediaTime m_currentTime WTF_GUARDED_BY_LOCK(m_lock); // of the frame shown
     IntSize m_decodedSize WTF_GUARDED_BY_LOCK(m_lock); // of the frame shown
     unsigned m_shownFrames WTF_GUARDED_BY_LOCK(m_lock) { 0 };
     unsigned m_droppedFrames WTF_GUARDED_BY_LOCK(m_lock) { 0 };

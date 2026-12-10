@@ -3,6 +3,7 @@
 
 #if ENABLE(MEDIA_SOURCE)
 
+#include "AudioStreamSOS2.h"
 #include "MediaSampleSOS2.h"
 #include <sos2.h>
 #include <unistd.h>
@@ -41,30 +42,6 @@ int64_t microseconds(const MediaTime& time)
     return time.toTimeScale(1000000).timeValue();
 }
 
-// The process has one audio stream: the first renderer with audio owns it
-// until it shuts down, and others follow monotonic time, silent.
-Lock audioOwnerLock;
-const void* audioOwner WTF_GUARDED_BY_LOCK(audioOwnerLock);
-
-// The stream starts with the pause that says whether it plays yet.
-bool acquireAudio(const void* renderer, bool paused)
-{
-    Locker locker { audioOwnerLock };
-    if (audioOwner || sos2_audio_pause(paused) < 0)
-        return false;
-    audioOwner = renderer;
-    return true;
-}
-
-void releaseAudio(const void* renderer)
-{
-    Locker locker { audioOwnerLock };
-    if (audioOwner != renderer)
-        return;
-    sos2_audio_close();
-    audioOwner = nullptr;
-}
-
 user_audio_status audioStatus()
 {
     user_audio_status status { };
@@ -85,12 +62,12 @@ MediaRendererSOS2::~MediaRendererSOS2()
     shutdown();
 }
 
-Ref<MediaRendererSOS2::Track> MediaRendererSOS2::addTrack(const ISOBMFFParserSOS2::Track& info)
+Ref<MediaRendererSOS2::Track> MediaRendererSOS2::addTrack(const ISOBMFFParserSOS2::Track& info, const AVCodecParameters* parameters)
 {
     Locker locker { m_lock };
     bool video = info.kind == ISOBMFFParserSOS2::Kind::Video;
     bool active = !m_shutDown && (video ? !m_video : !m_audio);
-    Ref track = adoptRef(*new Track(*this, info, active));
+    Ref track = adoptRef(*new Track(*this, info, parameters, active));
     if (m_shutDown) {
         Locker trackLocker { track->m_lock };
         track->m_stopping = true;
@@ -106,7 +83,7 @@ Ref<MediaRendererSOS2::Track> MediaRendererSOS2::addTrack(const ISOBMFFParserSOS
         m_audioDrained = false;
         m_audioFinished = false;
         if (!m_audioOpen)
-            m_audioOpen = acquireAudio(this, !m_playing);
+            m_audioOpen = AudioStreamSOS2::acquire(this, !m_playing);
     }
     m_tracks.append(track);
     track->start();
@@ -153,7 +130,7 @@ void MediaRendererSOS2::shutdown()
         track->stop();
     Locker locker { m_lock };
     if (std::exchange(m_audioOpen, false))
-        releaseAudio(this);
+        AudioStreamSOS2::release(this);
 }
 
 void MediaRendererSOS2::play()
@@ -251,6 +228,12 @@ RefPtr<NativeImage> MediaRendererSOS2::currentFrame() const
     return m_current;
 }
 
+MediaTime MediaRendererSOS2::currentFrameTime() const
+{
+    Locker locker { m_lock };
+    return m_currentTime;
+}
+
 unsigned MediaRendererSOS2::shownFrames() const
 {
     Locker locker { m_lock };
@@ -301,8 +284,10 @@ bool MediaRendererSOS2::advance()
                 m_audioFinished = true;
             }
         }
-        // Without audio, the clock starts with the first frame to show.
-        if (m_playing && !m_anchorWall && !followsAudio() && (!m_frames.isEmpty() || m_current))
+        // Without audio, the clock starts with the first frame to show, and
+        // at once for audio alone with no stream to play it (none, or another
+        // player's): it plays silently, as in other browsers.
+        if (m_playing && !m_anchorWall && !followsAudio() && ((m_audio && !m_video) || !m_frames.isEmpty() || m_current))
             m_anchorWall = MonotonicTime::now();
         // A frame shows the display's delay after it is taken: take it that
         // much before its sound is heard.
@@ -330,6 +315,7 @@ bool MediaRendererSOS2::advance()
         m_frameTaken.notifyAll();
         // Under the lock: two threads advancing never show frames out of order.
         m_current = NativeImage::create(WTF::move(shown->image));
+        m_currentTime = shown->time;
         m_decodedSize = shown->decodedSize;
         ++m_shownFrames;
     }
@@ -424,15 +410,17 @@ void MediaRendererSOS2::audioFailed(Track& track)
         return;
     followMonotonicTime();
     m_audioOpen = false;
-    releaseAudio(this);
+    AudioStreamSOS2::release(this);
 }
 
-MediaRendererSOS2::Track::Track(MediaRendererSOS2& renderer, const ISOBMFFParserSOS2::Track& info, bool active)
+MediaRendererSOS2::Track::Track(MediaRendererSOS2& renderer, const ISOBMFFParserSOS2::Track& info, const AVCodecParameters* parameters, bool active)
     : m_renderer(&renderer)
     , m_info(info)
     , m_active(active)
     , m_queueLimit(info.kind == ISOBMFFParserSOS2::Kind::Video ? videoQueueLimit : audioQueueLimit)
 {
+    if (parameters && (m_parameters = avcodec_parameters_alloc()) && avcodec_parameters_copy(m_parameters, parameters) < 0)
+        avcodec_parameters_free(&m_parameters);
 }
 
 // A video track's converted frames' pixels, megabytes a frame: kept for the
@@ -483,7 +471,10 @@ private:
     Vector<void*> m_buffers WTF_GUARDED_BY_LOCK(m_lock);
 };
 
-MediaRendererSOS2::Track::~Track() = default;
+MediaRendererSOS2::Track::~Track()
+{
+    avcodec_parameters_free(&m_parameters);
+}
 
 void MediaRendererSOS2::Track::start()
 {
@@ -567,6 +558,23 @@ void MediaRendererSOS2::Track::whenReadyForMoreSamples(Function<void()>&& callba
     notifyReady();
 }
 
+bool MediaRendererSOS2::Track::waitForRoom(const std::atomic<bool>& interrupted)
+{
+    Locker locker { m_lock };
+    while (!m_stopping && !interrupted && m_queue.size() >= m_queueLimit) {
+        m_waitingForRoom = true;
+        m_condition.wait(m_lock);
+    }
+    m_waitingForRoom = false;
+    return !m_stopping && !interrupted;
+}
+
+void MediaRendererSOS2::Track::wake()
+{
+    Locker locker { m_lock };
+    m_condition.notifyAll();
+}
+
 // Once the queue is half empty, so that the source buffer refills it in
 // batches rather than one sample per decode.
 void MediaRendererSOS2::Track::notifyReady()
@@ -590,7 +598,7 @@ bool MediaRendererSOS2::Track::openDecoder(std::span<const uint8_t> configuratio
     avcodec_free_context(&m_context);
     freeResampler();
     m_configuration = Vector<uint8_t>(configuration);
-    const AVCodec* codec = avcodec_find_decoder(isVideo() ? AV_CODEC_ID_H264 : AV_CODEC_ID_AAC);
+    const AVCodec* codec = avcodec_find_decoder(m_parameters ? m_parameters->codec_id : isVideo() ? AV_CODEC_ID_H264 : AV_CODEC_ID_AAC);
     m_context = codec ? avcodec_alloc_context3(codec) : nullptr;
     if (!m_packet)
         m_packet = av_packet_alloc();
@@ -598,7 +606,10 @@ bool MediaRendererSOS2::Track::openDecoder(std::span<const uint8_t> configuratio
         m_frame = av_frame_alloc();
     if (!m_context || !m_packet || !m_frame)
         return false;
-    if (!configuration.empty()) {
+    if (m_parameters) {
+        if (avcodec_parameters_to_context(m_context, m_parameters) < 0)
+            return false;
+    } else if (!configuration.empty()) {
         m_context->extradata = static_cast<uint8_t*>(av_mallocz(configuration.size() + AV_INPUT_BUFFER_PADDING_SIZE));
         if (!m_context->extradata)
             return false;
@@ -632,6 +643,8 @@ void MediaRendererSOS2::Track::run()
             if (!m_queue.isEmpty()) {
                 sample = m_queue.takeFirst();
                 notifyReady();
+                if (m_waitingForRoom)
+                    m_condition.notifyAll();
             }
         }
         // A quality switch brings its own decoder configuration.

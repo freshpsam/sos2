@@ -1,16 +1,18 @@
 // testharness.js's hook for SOS2's runs of web-platform-tests (tools/wpt.py,
 // docs/wpt.md), served in place of WPT's own: results are not drawn, timeouts
 // are stretched by MULTIPLIER for an emulated machine, and once the test is
-// done its results go to the run's server at ORIGIN and the page moves on to
-// the next test. A test whose policy blocks the post (connect-src) sends them
-// with that move, as a form. A frame that loads testharness.js reports to its
-// parent as usual. A navigate listener a test left behind (navigation-api's)
-// could cancel or intercept that move, so the hook's own listener goes first
-// and keeps the event from it.
+// done its results go to the run's server, at PLAIN_ORIGIN or over TLS at
+// SECURE_ORIGIN as the test's page is, and the page moves on to back.py for
+// the next test. A test whose policy blocks the post (connect-src) sends
+// them with that move, as a form. A frame that loads testharness.js reports
+// to its parent as usual, and a window a test opened, a page of its own
+// whose history holds just it, reports to no one. A navigate listener a test
+// left behind (navigation-api's) could cancel or intercept the move, so the
+// hook's own listener goes first and keeps the event from it.
 (function() {
-  var server = "ORIGIN/sos2/";
+  var server = (location.protocol == "https:" ? "SECURE_ORIGIN" : "PLAIN_ORIGIN") + "/sos2/";
   add_completion_callback(function(tests, harness) {
-    if (window !== window.top) return;
+    if (window !== window.top || history.length < 2) return;
     var report = JSON.stringify({
       status: harness.status,
       message: harness.message || null,
@@ -22,14 +24,14 @@
       if (self.navigation)
         navigation.addEventListener("navigate", function(e) { e.stopImmediatePropagation(); }, true);
     };
-    var next = function() {
+    var back = function() {
       leave();
-      location.href = server + "next.py";
+      location.href = server + "back.py";
     };
-    var withNext = function() {
+    var withBack = function() {
       var form = document.createElement("form");
       form.method = "POST";
-      form.action = server + "next.py";
+      form.action = server + "back.py";
       form.acceptCharset = "utf-8"; // not the test page's encoding
       var field = document.createElement("textarea");
       field.name = "results";
@@ -42,11 +44,11 @@
     try {
       var request = new XMLHttpRequest();
       request.open("POST", server + "result.py");
-      request.onload = next;
-      request.onerror = withNext;
+      request.onload = back;
+      request.onerror = withBack;
       request.send(report);
     } catch (e) {
-      withNext();
+      withBack();
     }
   });
   setup({output: false, timeout_multiplier: MULTIPLIER});

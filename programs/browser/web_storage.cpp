@@ -1,7 +1,13 @@
 #include "config.h"
+#include "web_cachestorage.h"
+#include "web_filesystem.h"
+#include "web_serviceworkers.h"
 #include "web_state.h"
 #include "web_storage.h"
+#include <WebCore/CacheStorageProvider.h>
+#include <WebCore/ClientOrigin.h>
 #include <WebCore/CookieJar.h>
+#include <WebCore/CryptoClientSOS2.h>
 #include <WebCore/Cookie.h>
 #include <WebCore/Document.h>
 #include <WebCore/DocumentPage.h>
@@ -18,6 +24,7 @@
 #include <WebCore/StorageMap.h>
 #include <WebCore/StorageNamespace.h>
 #include <WebCore/StorageNamespaceProvider.h>
+#include <WebCore/StorageProvider.h>
 #include <WebCore/StorageSessionProvider.h>
 #include <WebCore/StorageType.h>
 #include <pal/SessionID.h>
@@ -30,7 +37,6 @@
 namespace SOS2 {
 using namespace WebCore;
 
-namespace {
 std::string utf8(const String &value) {
     auto bytes = value.utf8();
     return {bytes.data(), bytes.length()};
@@ -42,6 +48,7 @@ std::u16string utf16(const String &value) {
     return result;
 }
 
+namespace {
 String string(const std::u16string &value) {
     return String(std::span<const char16_t>(value.data(), value.size()));
 }
@@ -60,7 +67,7 @@ State::Address address(const URL &url) {
 State::Store *opened;
 
 State::Store &store() {
-    static auto *instance = opened = new State::Store("/tmp/state.sqlite3", "/data/saved");
+    static auto *instance = opened = new State::Store(profileDatabase, "/data/saved");
     return *instance;
 }
 
@@ -302,6 +309,16 @@ public:
         changed(source, nullString(), nullString(), nullString());
     }
 
+    // Clear-Site-Data: the items of an area this page keeps go, without
+    // storage events, as WebKit's network process drops them. Kept items go
+    // from the store, and refresh() then finds them gone.
+    void forget() {
+        if (persistent()) return;
+        volatileBytes -= bytes;
+        bytes = 0;
+        map.clear();
+    }
+
     Ref<NativeArea> clone() {
         auto result = adoptRef(*new NativeArea(origin, type, map.quota(), !ready));
         if (!persistent() && volatileBytes + bytes <= State::profileQuota) {
@@ -313,6 +330,10 @@ public:
     }
 };
 
+class NativeNamespace;
+// Every namespace of the process's pages, for Clear-Site-Data.
+std::vector<NativeNamespace *> namespaces;
+
 class NativeNamespace final : public StorageNamespace {
     StorageType type;
     unsigned quota;
@@ -323,7 +344,19 @@ class NativeNamespace final : public StorageNamespace {
 public:
     NativeNamespace(StorageType type, unsigned quota, PAL::SessionID session,
                     RefPtr<SecurityOrigin> top = nullptr)
-        : type(type), quota(quota), session(session), top(std::move(top)) { }
+        : type(type), quota(quota), session(session), top(std::move(top)) {
+        namespaces.push_back(this);
+    }
+
+    ~NativeNamespace() { std::erase(namespaces, this); }
+
+    // Session storage, and local storage for another site's page, are kept
+    // under the top origin; the store keeps the rest.
+    void forget(const ClientOrigin &origin) {
+        if (!top || top->data() != origin.topOrigin) return;
+        auto at = areas.find(utf8(origin.clientOrigin.securityOrigin()->toRawString()));
+        if (at != areas.end()) at->second->forget();
+    }
 
     Ref<StorageArea> storageArea(const SecurityOrigin &origin) final {
         auto key = utf8(origin.toRawString());
@@ -383,10 +416,20 @@ void saveStorage() {
     if (opened) opened->save();
 }
 
+void openProfile() { store().available(); }
+
 void configureStorage(PageConfiguration &configuration) {
     configuration.cookieJar = adoptRef(*new NativeCookieJar);
     configuration.storageNamespaceProvider = adoptRef(*new NativeStorageProvider);
+    configuration.cacheStorageProvider = cacheStorageProvider();
+    configuration.storageProvider = createStorageProvider();
+    // Wraps the CryptoKeys that postMessage and IndexedDB store.
+    configuration.cryptoClient = makeUniqueRef<CryptoClientSOS2>();
     configureDatabases(configuration);
+}
+
+std::string localStorageOrigin(const SecurityOriginData &origin) {
+    return address(origin.toURL()).origin();
 }
 
 std::string requestCookies(const ResourceRequest &request, bool crossSiteRedirect) {
@@ -396,6 +439,24 @@ std::string requestCookies(const ResourceRequest &request, bool crossSiteRedirec
 void responseCookie(const ResourceRequest &request, std::string_view cookie,
                     bool crossSiteRedirect) {
     store().setCookie(requestContext(request, crossSiteRedirect), cookie, time(nullptr));
+}
+
+void clearCookies(const URL &url) {
+    auto site = address(url);
+    if (site.valid()) store().clearCookies(State::registrableDomain(site.host));
+}
+
+void clearStorage(const ClientOrigin &origin) {
+    // A page of another site keeps its local storage for its lifetime.
+    if (origin.topOrigin == origin.clientOrigin) {
+        auto identity = localStorageOrigin(origin.clientOrigin);
+        if (!identity.empty()) store().clear(identity);
+    }
+    for (auto *space : namespaces) space->forget(origin);
+    clearIndexedDB(origin);
+    clearCacheStorage(origin);
+    clearFileSystem(origin);
+    clearServiceWorkers(origin);
 }
 
 bool differentCookieSites(const URL &a, const URL &b) {

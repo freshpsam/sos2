@@ -80,50 +80,25 @@ bool originValid(std::string_view origin) {
            origin.find('\0') == origin.npos;
 }
 
-struct Statement {
-    sqlite3_stmt *value = nullptr;
-    int status = SQLITE_OK;
+// The stamp initialize puts on the database: PRAGMA application_id ("SOS2")
+// and user_version.
+constexpr std::pair<int64_t, int64_t> ourStamp{0x534f5332, 2};
 
-    Statement(sqlite3 *db, const char *sql) {
-        status = sqlite3_prepare_v2(db, sql, -1, &value, nullptr);
-    }
+// The database's stamp, both 0 before it has one; nothing if it does not
+// read.
+std::optional<std::pair<int64_t, int64_t>> readStamp(sqlite3 *db) {
+    Statement application(db, "PRAGMA application_id"), version(db, "PRAGMA user_version");
+    if (application.step() != SQLITE_ROW || version.step() != SQLITE_ROW) return std::nullopt;
+    return std::pair(application.number(0), version.number(0));
+}
 
-    ~Statement() { sqlite3_finalize(value); }
+// What every connection to the database sets.
+void configure(sqlite3 *db) {
+    sqlite3_busy_timeout(db, 5000);
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 2 * originQuota + 4096);
+    sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr);
+}
 
-    void text(int index, std::string_view data) {
-        if (status == SQLITE_OK)
-            status = sqlite3_bind_text(value, index, data.empty() ? "" : data.data(),
-                                       int(data.size()), SQLITE_TRANSIENT);
-    }
-
-    void blob(int index, const std::u16string &data) {
-        if (status == SQLITE_OK)
-            status = sqlite3_bind_blob(value, index,
-                                       data.empty() ? static_cast<const void *>("") : data.data(),
-                                       int(data.size() * 2), SQLITE_TRANSIENT);
-    }
-
-    void number(int index, int64_t number) {
-        if (status == SQLITE_OK) status = sqlite3_bind_int64(value, index, number);
-    }
-
-    int step() { return status == SQLITE_OK ? sqlite3_step(value) : status; }
-
-    int64_t number(int index) { return sqlite3_column_int64(value, index); }
-
-    std::string text(int index) {
-        auto *data = sqlite3_column_text(value, index);
-        int size = sqlite3_column_bytes(value, index);
-        return data ? std::string(reinterpret_cast<const char *>(data), size) : std::string();
-    }
-
-    std::u16string blob(int index) {
-        int size = sqlite3_column_bytes(value, index);
-        std::u16string result(size / 2, u'\0');
-        if (size) memcpy(result.data(), sqlite3_column_blob(value, index), size);
-        return result;
-    }
-};
 enum class SameSite { None, Lax, Strict };
 
 struct Cookie {
@@ -425,15 +400,9 @@ struct Store::Impl {
         return at == map.end() ? 0 : at->second;
     }
 
-    bool exec(const char *sql) {
-        return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
-    }
+    bool exec(const char *sql) { return State::exec(db, sql); }
 
-    bool commit(bool good) {
-        if (good && exec("COMMIT")) return true;
-        exec("ROLLBACK");
-        return false;
-    }
+    bool commit(bool good) { return State::commit(db, good); }
 
     // Another page holding the database past the busy timeout is temporary.
     bool busy() const {
@@ -885,9 +854,7 @@ struct Store::Impl {
                 status = Status::Broken;
                 return;
             }
-            sqlite3_busy_timeout(db, 5000);
-            sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 2 * originQuota + 4096);
-            sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr);
+            configure(db);
         }
         status = initialize();
         // Load everything: dataVersion 0 never matches.
@@ -900,14 +867,14 @@ struct Store::Impl {
             Statement check(db, "PRAGMA quick_check");
             if (check.step() != SQLITE_ROW) return failed();
             if (check.text(0) != "ok") return Status::Broken;
-            Statement version(db, "PRAGMA user_version"), application(db, "PRAGMA application_id");
-            if (version.step() != SQLITE_ROW || application.step() != SQLITE_ROW) return failed();
-            if (version.number(0) == 0 && application.number(0) == 0) {
+            auto stamp = readStamp(db);
+            if (!stamp) return failed();
+            if (*stamp == std::pair<int64_t, int64_t>()) {
                 Statement tables(
                     db, "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'");
                 if (tables.step() != SQLITE_ROW) return failed();
                 if (tables.number(0)) return Status::Broken;
-            } else if (version.number(0) != 2 || application.number(0) != 0x534f5332)
+            } else if (*stamp != ourStamp)
                 return Status::Broken;
             else stamped = true;
             checked = true;
@@ -926,11 +893,27 @@ struct Store::Impl {
                 "CREATE TABLE IF NOT EXISTS local_items(origin TEXT NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,ordinal INTEGER NOT NULL,PRIMARY KEY(origin,key));"
                 "CREATE TABLE IF NOT EXISTS cookies(name TEXT NOT NULL,value TEXT NOT NULL,domain TEXT NOT NULL,path TEXT NOT NULL,host_only INTEGER NOT NULL,secure INTEGER NOT NULL,http_only INTEGER NOT NULL,same_site INTEGER NOT NULL,expires INTEGER NOT NULL,created INTEGER NOT NULL,session TEXT NOT NULL,PRIMARY KEY(name,domain,path));"
                 "CREATE TABLE IF NOT EXISTS versions(version INTEGER PRIMARY KEY AUTOINCREMENT,scope TEXT NOT NULL UNIQUE);"
+                // The Cache API's caches and their records (web_cachestorage.cpp).
+                // A deleted cache loses its name; its records go once the
+                // process that deleted it no longer uses it, or at the next
+                // boot. A record is found by its URL without the query (key),
+                // then by its URL and what the Vary header of its response
+                // makes it depend on (vary). Its request, response and body
+                // are in /data/caches/<id>, so the database holds only that.
+                "CREATE TABLE IF NOT EXISTS caches(id INTEGER PRIMARY KEY AUTOINCREMENT,partition TEXT NOT NULL,name BLOB,UNIQUE(partition,name));"
+                "CREATE TABLE IF NOT EXISTS cache_records(id INTEGER PRIMARY KEY AUTOINCREMENT,cache INTEGER NOT NULL,key TEXT NOT NULL,url TEXT NOT NULL,vary BLOB,size INTEGER NOT NULL);"
+                "CREATE INDEX IF NOT EXISTS cache_records_key ON cache_records(cache,key);"
+                // The locks pages hold on files of the origin private file
+                // system (web_filesystem.cpp), each owner named by its
+                // process's temporary directory.
+                "CREATE TABLE IF NOT EXISTS file_locks(path TEXT NOT NULL,owner TEXT NOT NULL,exclusive INTEGER NOT NULL,PRIMARY KEY(path,owner));"
                 // An origin without items needs no version: a page that saw one
                 // reloads, and AUTOINCREMENT never hands that version out again.
                 "DELETE FROM versions WHERE scope<>'' AND scope NOT IN (SELECT origin FROM local_items);") ||
             // Once only: a page that opens and changes nothing writes nothing.
-            (!stamped && !exec("PRAGMA application_id=1397707570;PRAGMA user_version=2;"))) {
+            (!stamped && !exec(("PRAGMA application_id=" + std::to_string(ourStamp.first) +
+                                ";PRAGMA user_version=" + std::to_string(ourStamp.second))
+                                   .c_str()))) {
             auto result = failed();
             exec("ROLLBACK");
             return result;
@@ -964,9 +947,15 @@ struct Store::Impl {
         fd = ::open(file, O_WRONLY | O_CREAT | O_EXCL, 0600);
         if (fd < 0) return false;
         bool written = ::write(fd, id, 32) == 32;
+        // No page of an earlier boot is left: its file locks go, and so do
+        // the caches deleted while it used them (the first change to the
+        // caches removes their files, web_cachestorage.cpp).
         if (::close(fd) || !written ||
-            !exec(
-                "DELETE FROM cookies WHERE expires=0;INSERT OR REPLACE INTO versions(scope) VALUES('');")) {
+            !exec("DELETE FROM cookies WHERE expires=0;DELETE FROM file_locks;"
+                  "DELETE FROM cache_records WHERE cache IN "
+                  "(SELECT id FROM caches WHERE name IS NULL);"
+                  "DELETE FROM caches WHERE name IS NULL;"
+                  "INSERT OR REPLACE INTO versions(scope) VALUES('');")) {
             ::unlink(file);
             return false;
         }
@@ -1264,6 +1253,18 @@ bool Store::setCookie(const CookieContext &context, std::string_view header, int
     return true;
 }
 
+bool Store::clearCookies(std::string_view site) {
+    std::vector<Cookie> next;
+    bool written = impl->transact("", [&] {
+        if (!impl->catchUp()) return false;
+        next = impl->jar;
+        std::erase_if(next, [&](const Cookie &c) { return registrableDomain(c.domain) == site; });
+        return impl->saveCookies(next);
+    });
+    if (written) impl->jar = std::move(next);
+    return written;
+}
+
 std::string Store::cookies(const CookieContext &context, int64_t now) {
     impl->refresh(false);
     if (!available() || !allowedContext(context)) return {};
@@ -1300,5 +1301,38 @@ std::string Store::cookies(const CookieContext &context, int64_t now) {
         result += cookie->value;
     }
     return result;
+}
+
+sqlite3 *connect(const std::string &path) {
+    sqlite3 *db = nullptr;
+    if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+        sqlite3_close(db);
+        return nullptr;
+    }
+    configure(db);
+    // As Store::Impl::initialize, but a database that no Store stamped yet
+    // is left to the Store, which creates its tables.
+    if (exec(db, "PRAGMA trusted_schema=OFF;PRAGMA temp_store=MEMORY;"
+                 "PRAGMA synchronous=OFF;PRAGMA max_page_count=1536;") &&
+        readStamp(db) == ourStamp)
+        return db;
+    sqlite3_close(db);
+    return nullptr;
+}
+
+int64_t storedBytes(sqlite3 *db, std::string_view origin, std::string_view partition) {
+    Statement items(db, "SELECT coalesce(sum(length(key)+length(value)),0) FROM local_items "
+                        "WHERE origin=?");
+    items.text(1, origin);
+    int64_t records = cacheBytes(db, partition);
+    if (items.step() != SQLITE_ROW || records < 0) return -1;
+    return items.number(0) + records;
+}
+
+int64_t cacheBytes(sqlite3 *db, std::string_view partition) {
+    Statement records(db, "SELECT coalesce(sum(size),0) FROM cache_records WHERE cache IN "
+                          "(SELECT id FROM caches WHERE partition=?)");
+    records.text(1, partition);
+    return records.step() == SQLITE_ROW ? records.number(0) : -1;
 }
 }

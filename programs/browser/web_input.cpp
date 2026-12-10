@@ -30,6 +30,7 @@
 #include <WebCore/PointerCaptureController.h>
 #include <WebCore/PointerEvent.h>
 #include <WebCore/RemoteFrameGeometryTransformer.h>
+#include <WebCore/ScreenOrientationManager.h>
 #include <WebCore/ScrollingCoordinatorTypes.h>
 #include <WebCore/UndoStep.h>
 #include <wtf/text/MakeString.h>
@@ -75,6 +76,28 @@ static OptionSet<PlatformEvent::Modifier> modifiers(unsigned bits) {
     return result;
 }
 
+char typedCharacter(const user_event &event) {
+    static constexpr struct {
+        unsigned first; // the first key's code
+        const char *plain, *shifted;
+    } rows[] = {
+        {2, "1234567890-=", "!@#$%^&*()_+"},
+        {16, "qwertyuiop[]", "QWERTYUIOP{}"},
+        {30, "asdfghjkl;'`", "ASDFGHJKL:\"~"},
+        {43, "\\zxcvbnm,./", "|ZXCVBNM<>?"},
+    };
+    if (event.code == 57) return ' ';
+    bool shift = event.modifiers & USER_KEY_SHIFT;
+    for (auto &row : rows) {
+        unsigned index = event.code - row.first;
+        if (event.code < row.first || index >= strlen(row.plain)) continue;
+        char plain = row.plain[index];
+        bool caps = isASCIIAlpha(plain) && (event.modifiers & USER_KEY_CAPS_LOCK);
+        return shift != caps ? row.shifted[index] : plain;
+    }
+    return 0;
+}
+
 // US physical layout. Named keys retain their DOM key/code and native location;
 // text is produced only for printable keys and handled by WebKit's editor.
 static PlatformKeyboardEvent keyboardEvent(const user_event &event) {
@@ -114,34 +137,29 @@ static PlatformKeyboardEvent keyboardEvent(const user_event &event) {
 
     static constexpr struct {
         unsigned scan;
-        char plain, shift;
+        char plain;
         const char *code;
         unsigned vk;
     } punctuation[] = {
-        {12, '-', '_', "Minus", 189},       {13, '=', '+', "Equal", 187},
-        {26, '[', '{', "BracketLeft", 219}, {27, ']', '}', "BracketRight", 221},
-        {39, ';', ':', "Semicolon", 186},   {40, '\'', '"', "Quote", 222},
-        {41, '`', '~', "Backquote", 192},   {43, '\\', '|', "Backslash", 220},
-        {51, ',', '<', "Comma", 188},       {52, '.', '>', "Period", 190},
-        {53, '/', '?', "Slash", 191},       {57, ' ', ' ', "Space", 32},
+        {12, '-', "Minus", 189},       {13, '=', "Equal", 187},     {26, '[', "BracketLeft", 219},
+        {27, ']', "BracketRight", 221}, {39, ';', "Semicolon", 186}, {40, '\'', "Quote", 222},
+        {41, '`', "Backquote", 192},   {43, '\\', "Backslash", 220}, {51, ',', "Comma", 188},
+        {52, '.', "Period", 190},      {53, '/', "Slash", 191},     {57, ' ', "Space", 32},
     };
 
     String key = "Unidentified"_s, code = "Unidentified"_s, identifier;
     unsigned vk = 0;
-    char text = 0, plain = 0;
-    bool shift = event.modifiers & USER_KEY_SHIFT, caps = event.modifiers & USER_KEY_CAPS_LOCK;
+    char text = typedCharacter(event), plain = 0;
     unsigned scan = event.code;
     if (scan >= 16 && scan <= 25) plain = "qwertyuiop"[scan - 16];
     else if (scan >= 30 && scan <= 38) plain = "asdfghjkl"[scan - 30];
     else if (scan >= 44 && scan <= 50) plain = "zxcvbnm"[scan - 44];
     if (plain) {
         vk = plain - 'a' + 'A';
-        text = (shift != caps) ? static_cast<char>(vk) : plain;
         char physical[] = {'K', 'e', 'y', static_cast<char>(vk), 0};
         code = String::fromUTF8(physical);
     } else if (scan >= 2 && scan <= 11) {
         plain = "1234567890"[scan - 2];
-        text = shift ? "!@#$%^&*()"[scan - 2] : plain;
         vk = plain;
         char physical[] = {'D', 'i', 'g', 'i', 't', plain, 0};
         code = String::fromUTF8(physical);
@@ -149,7 +167,6 @@ static PlatformKeyboardEvent keyboardEvent(const user_event &event) {
         for (auto &item : punctuation)
             if (item.scan == scan) {
                 plain = item.plain;
-                text = shift ? item.shift : plain;
                 code = String::fromUTF8(item.code);
                 vk = item.vk;
                 break;
@@ -425,9 +442,36 @@ public:
     bool performTwoStepDrop(DocumentFragment &, const SimpleRange &, bool) final { return false; }
 };
 
+// screen.orientation: every SOS2 screen is landscape, the phones' and the
+// tablet's panels turned (the desktop's landscape layout), and never turns,
+// so the orientation never changes and no lock can turn it.
+class FixedOrientation final : public ScreenOrientationManager,
+                               public RefCounted<FixedOrientation> {
+public:
+    void ref() const final { RefCounted::ref(); }
+    void deref() const final { RefCounted::deref(); }
+
+private:
+    ScreenOrientationType currentOrientation() final {
+        return ScreenOrientationType::LandscapePrimary;
+    }
+    void lock(ScreenOrientationLockType type,
+              CompletionHandler<void(std::optional<Exception> &&)> &&completion) final {
+        using enum ScreenOrientationLockType;
+        if (type == Any || type == Natural || type == Landscape || type == LandscapePrimary)
+            completion(std::nullopt);
+        else completion(Exception{ExceptionCode::NotSupportedError});
+    }
+    void unlock() final { }
+    void addObserver(ScreenOrientationManagerObserver &) final { }
+    void removeObserver(ScreenOrientationManagerObserver &) final { }
+};
+
 void configureInput(PageConfiguration &configuration) {
     configuration.editorClient =
         makeUniqueRef<NativeEditorClient>(WTF::move(configuration.editorClient));
+    static NeverDestroyed<Ref<FixedOrientation>> orientation(adoptRef(*new FixedOrientation));
+    configuration.screenOrientationManager = orientation.get().get();
 }
 
 class PointerEvent final : public PlatformMouseEvent {
@@ -496,7 +540,27 @@ bool Input::touch(Touch kind, IntPoint point) {
     return cancelled && *cancelled;
 }
 
+// A finger held still for half a second selects the word under it, and then
+// extends the selection by words as it moves, as a double click and a drag
+// do with a mouse; the side bar's Copy takes it (web_bar.h). Its release
+// clicks nothing. Not a press the page took (it cancelled the touch), nor
+// one that scrolls.
+void Input::held() {
+    RefPtr frame = page.localMainFrame();
+    if (!frame || !tracking || scrolling || nativeDrag || touchHeld) return;
+    tracking = false;
+    clicks = 0;
+    lastClick = 0;
+    pointerPoint = pressPoint;
+    auto &handler = frame->eventHandler();
+    PointerEvent press(DoublePoint(pressPoint), PlatformEvent::Type::MousePressed, true, 2, {});
+    handler.handleMousePressEvent(press);
+    handler.invalidateClick();
+    down = true;
+}
+
 void Input::cancelPointer() {
+    ++holdGeneration;
     if (touching) touch(Touch::Cancel, touchPoint);
     if (down) {
         auto &handler = page.localMainFrame()->eventHandler();
@@ -581,7 +645,13 @@ void Input::handle(const user_event &event) {
                                  frame->view()->windowToContents(point),
                                  {HitTestRequest::Type::ReadOnly, HitTestRequest::Type::Active})
                              .scrollbar();
-            if (!nativeDrag) return;
+            if (!nativeDrag) {
+                RunLoop::mainSingleton().dispatchAfter(
+                    500_ms, [this, generation = ++holdGeneration] {
+                        if (generation == holdGeneration) held();
+                    });
+                return;
+            }
         }
         if (tracking && !nativeDrag) {
             // Wait until release to deliver a tap. Crossing the drag threshold

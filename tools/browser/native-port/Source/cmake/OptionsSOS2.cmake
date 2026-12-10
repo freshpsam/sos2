@@ -28,9 +28,11 @@ find_package(Freetype REQUIRED)
 # (WOFFFileFormatSOS2.cpp), so libwoff2 (USE_WOFF2) stays out. FreeType is
 # built to need brotli (tools/build_native_render.py), and its static library
 # leaves brotli's decoder to the final link, where the browser's br responses
-# use it too (http_client.cpp).
+# and DecompressionStream use it too (http_client.cpp). CompressionStream
+# makes brotli with its encoder (Source/WebCore/PlatformSOS2.cmake).
 SET_AND_EXPOSE_TO_BUILD(HAVE_WOFF_SUPPORT ON)
 find_library(SOS2_BROTLIDEC brotlidec REQUIRED)
+find_library(SOS2_BROTLIENC brotlienc REQUIRED)
 find_library(SOS2_BROTLICOMMON brotlicommon REQUIRED)
 set_property(TARGET Freetype::Freetype APPEND PROPERTY INTERFACE_LINK_LIBRARIES "${SOS2_BROTLIDEC}" "${SOS2_BROTLICOMMON}")
 find_package(JPEG REQUIRED)
@@ -53,13 +55,15 @@ find_library(SOS2_MBEDX509 mbedx509 REQUIRED)
 # Texture mapper and coordinated graphics are on for WebCore's layer rules
 # (which elements get layers, tiled contents, scrollbars), which SOS2's
 # compositor (programs/browser/web_compositor.h) follows; their GPU code is
-# built and never runs. EGL and OpenGL ES come from static Mesa.
+# built and never runs. EGL and OpenGL ES come from static Mesa. Web Audio's
+# HRTF panner reads its impulse responses from one file, as Cocoa's and
+# GStreamer's do (platform/audio/sos2/AudioFileReaderSOS2.cpp).
 foreach (feature USE_SKIA USE_HARFBUZZ USE_FONT_VARIANT_VIA_FEATURES USE_THEME_ADWAITA ENABLE_DRAG_SUPPORT
-                 USE_TEXTURE_MAPPER USE_COORDINATED_GRAPHICS)
+                 USE_TEXTURE_MAPPER USE_COORDINATED_GRAPHICS USE_CONCATENATED_IMPULSE_RESPONSES)
     SET_AND_EXPOSE_TO_BUILD(${feature} TRUE)
 endforeach ()
 foreach (feature USE_GLIB USE_SOUP USE_CURL USE_CAIRO USE_FREETYPE USE_LIBEPOXY USE_EGL USE_OPENGL USE_OPENGL_ES
                  USE_GSTREAMER USE_ATSPI USE_ATK
-                 ENABLE_WEB_CRYPTO ENABLE_ACCESSIBILITY USE_UNIX_DOMAIN_SOCKETS)
+                 ENABLE_ACCESSIBILITY USE_UNIX_DOMAIN_SOCKETS)
     SET_AND_EXPOSE_TO_BUILD(${feature} FALSE)
 endforeach ()

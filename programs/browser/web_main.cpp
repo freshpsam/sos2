@@ -1,17 +1,22 @@
 #include "config.h"
+#include <WebCore/BackForwardCache.h>
 #include <WebCore/ColorChooser.h>
+#include <WebCore/DataListSuggestionPicker.h>
 #include <WebCore/Document.h>
 #include <WebCore/DocumentFullscreen.h>
 #include <WebCore/DocumentView.h>
 #include <WebCore/EmptyClients.h>
+#include <WebCore/FallbackPopupMenu.h>
 #include <WebCore/FontRenderOptions.h>
 #include <WebCore/FrameLoader.h>
 #include <WebCore/FrameLoadRequest.h>
 #include <WebCore/GraphicsContextSkia.h>
+#include <WebCore/HTMLSelectElement.h>
 #include <WebCore/LocalFrame.h>
 #include <WebCore/LocalFrameInlines.h>
 #include <WebCore/LocalFrameView.h>
 #include <WebCore/MemoryRelease.h>
+#include <WebCore/NavigationAction.h>
 #include <WebCore/NodeDocument.h>
 #include <WebCore/PaintPhase.h>
 #include <WebCore/Page.h>
@@ -24,6 +29,8 @@
 #include <WebCore/PlatformScreenSOS2.h>
 #include <WebCore/RenderView.h>
 #include <WebCore/Scrollbar.h>
+#include <WebCore/WebCodecsSOS2.h>
+#include <WebCore/GamepadProviderSOS2.h>
 #include <pal/SessionID.h>
 #include <JavaScriptCore/InitializeThreading.h>
 #include <JavaScriptCore/Options.h>
@@ -44,9 +51,11 @@
 #include <vector>
 #include "MediaRendererSOS2.h"
 #include "web_input.h"
+#include "web_network.h"
 #include "web_storage.h"
 #include "web_browser.h"
 #include "web_workers.h"
+#include "web_serviceworkers.h"
 #include "web_clock.h"
 #include "web_damage.h"
 #include "web_scrolling.h"
@@ -54,11 +63,11 @@
 #include "http_client.h"
 #include "web_bar.h"
 #include "web_picker.h"
+#include "web_notifications.h"
 
 namespace SOS2 {
 void installPlatformStrategies();
 void configureNavigation(WebCore::PageConfiguration &);
-void configureNetwork(WebCore::PageConfiguration &);
 }
 
 using namespace WebCore;
@@ -304,6 +313,9 @@ private:
     std::atomic<bool> m_enabled{false};
 };
 
+// The wait for a script's dialog, which main sets (NativeChromeClient).
+static Function<void()> waitForDialog;
+
 class NativeChromeClient final : public EmptyChromeClient {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(NativeChromeClient);
     FrameSchedule &schedule;
@@ -316,6 +328,11 @@ class NativeChromeClient final : public EmptyChromeClient {
 public:
     NativeChromeClient(FrameSchedule &value, SOS2::LayerCompositor &layers)
         : schedule(value), compositor(layers) { }
+
+    // The page is a browser's own, not a utility page as WebCore takes one
+    // with an empty client for (an SVG image's), whose SVG animations never
+    // start.
+    bool isEmptyChromeClient() const final { return false; }
 
     // While composited, layer invalidations reach the compositor instead.
     void invalidateRootView(const IntRect &rect) final {
@@ -352,6 +369,64 @@ public:
     RefPtr<ColorChooser> createColorChooser(ColorChooserClient &client, const Color &color) final {
         return SOS2::createColorPicker(client, color);
     }
+
+    // A script's window (window.open, after WebCore's popup blocker): its
+    // address in a new page of the desktop's. The page has no window to
+    // hand back, so the script gets null, as for a window opened with
+    // noopener.
+    RefPtr<Page> createWindow(LocalFrame &, const String &, const WindowFeatures &,
+                              const NavigationAction &action) final {
+        SOS2::browserOpen(action.url());
+        return nullptr;
+    }
+
+    // A select element's menu (HTMLSelectElement::showPopup, the one caller):
+    // WebKit's own, in the page, which WPE shows when its embedder has none.
+    RefPtr<PopupMenu> createPopupMenu(PopupMenuClient &client) const final {
+        return FallbackPopupMenu::create(static_cast<HTMLSelectElement &>(client));
+    }
+
+    RefPtr<DataListSuggestionPicker>
+    createDataListSuggestionPicker(DataListSuggestionsClient &client) final {
+        return SOS2::createSuggestionPicker(client);
+    }
+
+    bool canShowDataListSuggestionLabels() const final { return true; }
+
+    // A script's alert, confirm and prompt, and the question before a page
+    // with unsaved changes goes (web_picker.h): the script waits for the
+    // answer, as in other browsers.
+    static SOS2::DialogResult runDialog(SOS2::DialogKind kind, const String &message,
+                                        const String &defaultText = {}) {
+        SOS2::openDialog(kind, message, defaultText);
+        if (waitForDialog) waitForDialog();
+        return SOS2::dialogResult();
+    }
+
+    void runJavaScriptAlert(LocalFrame &, const String &message) final {
+        runDialog(SOS2::DialogKind::Alert, message);
+    }
+
+    bool runJavaScriptConfirm(LocalFrame &, const String &message) final {
+        return runDialog(SOS2::DialogKind::Confirm, message).accepted;
+    }
+
+    bool runJavaScriptPrompt(LocalFrame &, const String &message, const String &defaultValue,
+                             String &result) final {
+        auto answer = runDialog(SOS2::DialogKind::Prompt, message, defaultValue);
+        result = answer.text;
+        return answer.accepted;
+    }
+
+    bool canRunBeforeUnloadConfirmPanel() final { return true; }
+
+    bool runBeforeUnloadConfirmPanel(String &&message, LocalFrame &) final {
+        return runDialog(SOS2::DialogKind::BeforeUnload, message).accepted;
+    }
+
+    // A file control's chooser (web_picker.h), which answers the control
+    // when it closes; the page goes on meanwhile.
+    void runOpenPanel(LocalFrame &, FileChooser &chooser) final { SOS2::openFileChooser(chooser); }
 
     void attachRootGraphicsLayer(LocalFrame &, GraphicsLayer *layer) final {
         bool wasActive = compositor.active();
@@ -439,29 +514,78 @@ void applySettings(Settings &settings) {
     settings.setLocalStorageEnabled(true);
     settings.setSessionStorageEnabled(true);
     settings.setCookieEnabled(true);
-    settings.setAsyncClipboardAPIEnabled(false);
+    // navigator.clipboard writes the system's clipboard in a tap, as
+    // execCommand("copy") does (the port's PasteboardSOS2.cpp); its reads
+    // ask for paste access, which the editor client refuses, as when
+    // Safari's paste prompt is dismissed.
+    settings.setAsyncClipboardAPIEnabled(true);
     settings.setJavaScriptCanAccessClipboard(false);
     // A frame from another origin than its page's gets storage of its own for
     // that page, kept in memory, as in WebKit (web_storage.cpp's transient
     // namespace).
     settings.setStorageBlockingPolicy(StorageBlockingPolicy::BlockThirdParty);
-    // The web features WPE WebKit turns on (UnifiedWebPreferences.yaml's
-    // WebKit defaults) and WebCore's own defaults leave off. Still off:
-    // service workers, the Cache API, the download attribute and directory
-    // uploads, which need storage, downloads and file uploads SOS2 lacks
-    // (docs/architecture.md).
+    // The web features WPE WebKit or Safari turn on (UnifiedWebPreferences.yaml's
+    // WebKit defaults) and WebCore's own defaults leave off.
+    settings.setShouldRespectImageOrientation(true);
+    settings.setAltitudeAngleEnabled(true);
+    settings.setAzimuthAngleEnabled(true);
+    settings.setEnableElementCurrentCSSZoom(true);
+    settings.setCanvasColorSpaceEnabled(true);
+    settings.setCSSDPropertyEnabled(true);
+    settings.setMoveBeforeEnabled(true);
+    settings.setOffscreenCanvasEnabled(true);
+    settings.setOffscreenCanvasInWorkersEnabled(true);
+    // Through SYS_AUDIO, decoding with FFmpeg (platform/audio/sos2 in the
+    // WebKit port).
+    settings.setWebAudioEnabled(true);
+    // WebCodecs' audio decoders are on by default; its video ones decode
+    // H.264, VP8 and VP9 with FFmpeg (platform/graphics/sos2).
+    settings.setWebCodecsVideoEnabled(true);
+    // video.requestVideoFrameCallback(), called for every frame shown, of a
+    // MediaSource's video or a file's.
+    settings.setRequestVideoFrameCallbackEnabled(true);
+    // <input type=checkbox switch>, as in Safari: a switch the port paints in
+    // the Adwaita theme (platform/graphics/adwaita/SwitchAdwaita.cpp).
+    settings.setSwitchControlEnabled(true);
+    // Suggestions under a text field (the browser's panel, web_picker.h) and
+    // a colour control's first swatches, as in GTK's and Apple's WebKit.
+    settings.setDataListElementEnabled(true);
     settings.setLazyImageLoadingEnabled(true);
     settings.setLazyIframeLoadingEnabled(true);
     settings.setNavigationAPIEnabled(true);
+    // screen.orientation, always landscape (web_input.cpp); WebKit leaves its
+    // locking off, as here.
+    settings.setScreenOrientationAPIEnabled(true);
+    // USB gamepads (GamepadProviderSOS2), seen while the page is on screen.
+    // Each has a vibrationActuator, as in WPE WebKit, that lists no effects:
+    // SOS2 drives no pad's motors.
+    settings.setGamepadsEnabled(true);
+    settings.setGamepadVibrationActuatorEnabled(true);
+    // The Cache API, navigator.storage and the origin private file system
+    // (web_cachestorage.cpp, web_filesystem.cpp).
+    settings.setCacheAPIEnabled(true);
+    settings.setStorageAPIEnabled(true);
+    settings.setStorageAPIEstimateEnabled(true);
+    // Clear-Site-Data: the network code clears what a response names
+    // (web_network.cpp), WebCore its prefetches and back-forward pages.
+    settings.setClearSiteDataHTTPHeaderEnabled(true);
+    settings.setFileSystemEnabled(true);
+    settings.setAccessHandleEnabled(true);
+    settings.setFileSystemWritableStreamEnabled(true);
     settings.setUserActivationAPIEnabled(true);
     settings.setVisualViewportAPIEnabled(true);
     settings.setCompressionStreamEnabled(true);
     settings.setDataTransferItemsEnabled(true);
     settings.setGenericCueAPIEnabled(true);
     settings.setScreenWakeLockAPIEnabled(true);
-    // Permissions answer as WPE's do when its application does not:
-    // "prompt" (web_platform.cpp).
+    // Notifications' as the person answered (web_notifications.h), the
+    // others "prompt", as WPE's do when its application does not answer.
     settings.setPermissionsAPIEnabled(true);
+    // A link's download attribute saves its target (web_downloads.h).
+    settings.setDownloadAttributeEnabled(true);
+    // A file control with webkitdirectory takes a folder's files, its
+    // folders' included (web_picker.h).
+    settings.setDirectoryUploadEnabled(true);
     // The media engine answers as MediaSource.isTypeSupported does
     // (MediaPlayerPrivateSOS2.cpp).
     settings.setMediaCapabilitiesEnabled(true);
@@ -471,6 +595,11 @@ void applySettings(Settings &settings) {
     settings.setBeaconAPIEnabled(true);
     // In this process, each on a page of its own (web_workers.cpp).
     settings.setSharedWorkerEnabled(true);
+    // In this process, each on a page of its own; the registrations are files
+    // that every page process reads (web_serviceworkers.cpp).
+    settings.setServiceWorkersEnabled(true);
+    // Not offered (web_serviceworkers.cpp); WebCore turns it on by default.
+    settings.setServiceWorkerNavigationPreloadEnabled(false);
     // In the page's view (NativeChromeClient).
     settings.setFullScreenEnabled(true);
     settings.setCrossOriginOpenerPolicyEnabled(true);
@@ -484,6 +613,10 @@ void applySettings(Settings &settings) {
     // attachShadow() or createElement()): shipped in Safari, though WebKit
     // turns them on for Apple's ports alone.
     settings.setScopedCustomElementRegistryEnabled(true);
+    // Observables (new Observable(), subscribe() and its operators): WebKit's
+    // implementation is marked testable and off by default; it has no
+    // EventTarget.when() yet.
+    settings.setObservableEnabled(true);
     // The date, time and colour controls Safari on an iPhone has. A date or
     // time control is a row of fields, as on a Mac: digits from the keyboard
     // (web_input.cpp) fill the field in focus, and '/', '-', ':' or an arrow
@@ -523,6 +656,9 @@ int main() {
 #if CPU(ADDRESS64)
         JSC::Options::structureHeapSizeInKB() = 16 * 1024;
         JSC::Options::jitMemoryReservationSize() = 16 * MB;
+        // WebAssembly checks each memory access: SOS2 sends no fault to a
+        // signal handler, which unchecked "fast" memories rely on.
+        JSC::Options::useWasmFaultSignalHandler() = false;
 #endif
         // The sos2.jsc= boot argument, such as useDFGJIT=false (LLInt and the
         // baseline JIT) or useJIT=false (LLInt alone); a bad one stops here.
@@ -533,7 +669,15 @@ int main() {
     ProcessCapabilities::setCanUseAcceleratedBuffers(false);
     SOS2::installPlatformStrategies();
     SOS2::installSharedWorkers();
+    SOS2::installServiceWorkers();
+    installWebCodecsSOS2();
+    installGamepadProviderSOS2();
     ProcessWarming::prewarmGlobally();
+    // Back and Forward show a page left as it was, its scripts' state and
+    // all, when WebCore's rules let it be kept (no unload handler, no media
+    // playing, nothing still loading): one page, where WebKit keeps two with
+    // half a gigabyte of memory; releaseMemory drops it.
+    BackForwardCache::singleton().setMaxSize(1);
     FrameSchedule schedule;
     // Before the page: layers keep pointers to their compositor until destroyed.
     SOS2::LayerCompositor compositor(pageWidth, pageHeight);
@@ -552,6 +696,8 @@ int main() {
     // Pages see the view as their screen (PlatformScreenSOS2.cpp).
     setScreenWidthSOS2(pageWidth);
     auto page = Page::create(WTF::move(configuration));
+    // WebCore takes a page's notifications as given (Document::notificationClient).
+    SOS2::provideNotifications(page.get());
     auto &settings = page->settings();
     SOS2::applySettings(settings);
     auto frame = page->localMainFrame();
@@ -599,7 +745,15 @@ int main() {
     } presenterStop;
 
     SOS2::Input input(page.get());
-    bool covered = false; // by the colour panel
+    // Whether a panel (web_picker.h) covers the view, and the rows it was
+    // drawn on: those in view, fewer while the touch keyboard is up (the
+    // view's own height, web_input.cpp).
+    bool covered = false;
+    int coveredHeight = 0;
+    auto panelHeight = [&] {
+        auto *view = frame->view();
+        return view ? std::min(view->height(), int(pageHeight)) : int(pageHeight);
+    };
     bool painted = false;
     bool wasVisible = false;
     // What the surface events say: whether the surface is on screen. A new
@@ -612,6 +766,62 @@ int main() {
                (!covered &&
                 (schedule.hasDamage() || (compositor.active() && compositor.needsComposite())) &&
                 (visible || !painted));
+    };
+    // A script's dialog holds its script until the panel closes, and nothing
+    // else of the page runs meanwhile, as in WebKit, whose web process waits
+    // for its UI process's answer: no timers, loads or frames, and no input
+    // but the panel's and the rows in view. The side bar's buttons do
+    // nothing; focus changes and the desktop's commands wait for the script.
+    waitForDialog = [&] {
+        presenter.setEnabled(false);
+        bool shown = false;
+        while (SOS2::dialogOpen()) {
+            if (visible && (!shown || SOS2::Panel::stale() || coveredHeight != panelHeight())) {
+                std::lock_guard surfaceGuard(SOS2::surfaceLock());
+                // Before the page's first frame, the side bar's first.
+                if (!hasPresented) {
+                    bar.draw(*barCanvas, pageHeight, page.get());
+                    user_surface_rect columns{0, 0, SOS2::barWidth, pageHeight};
+                    sos2_surface_present(surfacePixels.data(), nullptr, &columns, 1);
+                }
+                shown = covered = true;
+                coveredHeight = panelHeight();
+                SOS2::Panel::draw(*panelCanvas, pageWidth, coveredHeight);
+                user_surface_rect view{0, 0, pageWidth, pageHeight};
+                presentView(presentedPixels, {}, &view, 1);
+            }
+            user_event events[64];
+            int received = sos2_event_read(events, 64, USER_THREAD_WAIT_FOREVER);
+            if (received < 0) return;
+            for (int i = 0; i < received; ++i) {
+                auto event = events[i];
+                if (event.type == USER_EVENT_COMMAND) {
+                    RunLoop::mainSingleton().dispatch(
+                        [&] { SOS2::handleBrowserCommands(page.get()); });
+                } else if (event.type == USER_EVENT_FOCUS || event.type == USER_EVENT_RESET) {
+                    RunLoop::mainSingleton().dispatch([&input, event] { input.handle(event); });
+                } else if (event.type == USER_EVENT_SURFACE) {
+                    visible = event.y > 0;
+                    if (visible && bar.route(event, page.get())) input.handle(event);
+                } else if (event.type == USER_EVENT_KEY) {
+                    SOS2::Panel::handle(event, pageWidth, panelHeight());
+                } else if (event.type == USER_EVENT_POINTER || event.type == USER_EVENT_WHEEL) {
+                    bool press = event.type == USER_EVENT_WHEEL ||
+                                 (event.code == 1 && (event.flags & USER_EVENT_DOWN));
+                    if (press && event.x < int(SOS2::barWidth)) continue;
+                    event.x -= SOS2::barWidth;
+                    SOS2::Panel::handle(event, pageWidth, panelHeight());
+                }
+            }
+        }
+        // A gesture the page had (a press that asked) ends with the panel's,
+        // once the script is done.
+        RunLoop::mainSingleton().dispatch([&input] {
+            user_event cancel{};
+            cancel.type = USER_EVENT_POINTER;
+            cancel.flags = USER_EVENT_CANCEL;
+            input.handle(cancel);
+        });
     };
     uint64_t nextFrame = 0;
     uint32_t waitUs = 0;
@@ -640,7 +850,7 @@ int main() {
             if (!bar.route(event, page.get())) continue;
             // The open panel takes the view's pointer, keys and wheel. A press
             // on it ends a gesture the page still had.
-            if (SOS2::ColorPanel::open() &&
+            if (SOS2::Panel::open() &&
                 (event.type == USER_EVENT_POINTER || event.type == USER_EVENT_KEY ||
                  event.type == USER_EVENT_WHEEL)) {
                 if (event.type == USER_EVENT_POINTER && (event.flags & USER_EVENT_DOWN) &&
@@ -649,19 +859,21 @@ int main() {
                     cancel.flags = USER_EVENT_CANCEL;
                     input.handle(cancel);
                 }
-                SOS2::ColorPanel::handle(event, pageWidth, pageHeight);
+                SOS2::Panel::handle(event, pageWidth, panelHeight());
             } else input.handle(event);
         }
         if (page->isVisible() != visible) page->setIsVisible(visible);
         // The panel waits for the page's first frame, which carries the side
         // bar. Opened, changed or closed, it is presented whole, or the view's
         // own pixels are again.
-        bool panelOpen = hasPresented && SOS2::ColorPanel::open();
+        bool panelOpen = hasPresented && SOS2::Panel::open();
         presenter.setEnabled(visible && !panelOpen);
-        if (panelOpen ? !covered || SOS2::ColorPanel::stale() : covered) {
+        if (panelOpen ? !covered || SOS2::Panel::stale() || coveredHeight != panelHeight()
+                      : covered) {
             std::lock_guard surfaceGuard(SOS2::surfaceLock());
             covered = panelOpen;
-            if (panelOpen) SOS2::ColorPanel::draw(*panelCanvas, pageWidth, pageHeight);
+            coveredHeight = panelHeight();
+            if (panelOpen) SOS2::Panel::draw(*panelCanvas, pageWidth, coveredHeight);
             else {
                 // What the page drew meanwhile is still in its damage, and a
                 // scroll its pixels made goes with them.
@@ -783,7 +995,7 @@ int main() {
                 }
                 // The first frame is the whole surface, the side bar with it.
                 bool first = !hasPresented;
-                if (first) bar.draw(*barCanvas, pageHeight);
+                if (first) bar.draw(*barCanvas, pageHeight, page.get());
                 auto scroll = std::exchange(schedule.presentScroll, user_surface_scroll{});
                 if (std::exchange(schedule.multipleScrolls, false) || !hasPresented) scroll = {};
                 // The kernel takes only a scroll that keeps some of its
@@ -840,11 +1052,12 @@ int main() {
                 }
             }
         }
-        // Back gained or lost an address to go to: the bar alone is drawn
+        // A button of the bar came on or went dim (Back gained or lost an
+        // address to go to, a selection came or went): the bar alone is drawn
         // again and presented.
-        if (hasPresented && bar.stale()) {
+        if (hasPresented && bar.stale(page.get())) {
             std::lock_guard surfaceGuard(SOS2::surfaceLock());
-            bar.draw(*barCanvas, pageHeight);
+            bar.draw(*barCanvas, pageHeight, page.get());
             user_surface_rect columns{0, 0, SOS2::barWidth, pageHeight};
             if (sos2_surface_present(surfacePixels.data(), nullptr, &columns, 1)) return 4;
         }

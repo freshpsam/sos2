@@ -7,8 +7,8 @@
 
 /* USB as a host, shared by the controller drivers (a PC's xHCI, the phones'
  * ChipIdea EHCI, the tablet's MUSB) and the class drivers above them: the
- * keyboards and pointers of kernel/usb/hid.c, and a PC's stick. Everything
- * is polled on CPU 0. */
+ * keyboards, pointers and gamepads of kernel/usb/hid.c, and a PC's stick.
+ * Everything is polled on CPU 0. */
 
 /* A configured endpoint: a device ("slot", numbered by its controller's
  * driver) and its endpoint (DCI: twice its number, plus one going in). */
@@ -58,18 +58,24 @@ unsigned usb_parse_configuration(const uint8_t *c, unsigned size, unsigned slot,
 const char *usb_enumerate(const struct usb_host *host, unsigned slot, uint8_t address,
                           enum usb_speed speed);
 
-/* Keyboards and pointers (kernel/usb/hid.c). */
+/* Keyboards, pointers and gamepads (kernel/usb/hid.c). usb_parse_configuration
+ * lists an Xbox 360 pad's XInput interface (vendor class, subclass 0x5d,
+ * protocol 1), which has no report descriptor, as a HID boot interface of
+ * protocol USB_HID_XINPUT. */
+enum { USB_HID_XINPUT = 0x5d };
 bool usb_hid_attach(const struct usb_host *host, unsigned slot, unsigned interface,
                     uint8_t protocol, const struct usb_endpoint *in, uint16_t report_length);
 void usb_hid_report(const struct usb_host *host, unsigned slot, uint8_t dci, const uint8_t *data,
                     uint32_t length);
-/* A device gone: its keyboards and pointers let go. */
+/* A device gone: its keyboards, pointers and gamepads let go. */
 void usb_hid_detach(const struct usb_host *host, unsigned slot);
 /* What an attached interface is, as these bits. */
-enum { USB_HID_KEYBOARD = 1, USB_HID_POINTER = 2, USB_HID_VOLUME = 4 };
+enum { USB_HID_KEYBOARD = 1, USB_HID_POINTER = 2, USB_HID_VOLUME = 4, USB_HID_GAMEPAD = 8 };
 unsigned usb_hid_kinds(const struct usb_host *host, unsigned slot, uint8_t dci);
 /* Every attached device's kinds together. */
 unsigned usb_hid_attached(void);
+/* SYS_GAMEPAD_READ: the first count gamepad slots (USER_GAMEPAD_MAX at most). */
+void usb_gamepad_read(struct user_gamepad *pads, unsigned count);
 
 /* A keyboard and mouse that are not USB (a PC's PS/2 ones, boards/pc/ps2.c),
  * through the same queues: a Linux key code pressed or released, and a

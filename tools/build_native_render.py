@@ -143,9 +143,16 @@ def build(record,jobs):
 
 
 def ffmpeg(source,output,jobs):
-    # Decoders only, for the engine's media player (platform/graphics/sos2 in
-    # the WebCore port), which parses MSE's MP4 itself: H.264 and AAC with
-    # their NEON code, swscale for frames and swresample for SYS_AUDIO_WRITE.
+    # For the engine's media player (platform/graphics/sos2 in the WebCore
+    # port), which parses MSE's MP4 itself: H.264 and AAC with their NEON
+    # code, swscale for frames and swresample for SYS_AUDIO_WRITE. Media files
+    # outside MSE and Web Audio's decodeAudioData read their containers with
+    # libavformat, from memory or the page's network loads (no protocols):
+    # MP4, MP3, WAV, Ogg, FLAC, WebM and ADTS, with the codecs they carry.
+    # WebCodecs decodes with the same decoders. VP8 and VP9, 0.36 MiB
+    # compressed, stay out of ARM32's, for the phones' boot partitions: the
+    # port asks FFmpeg which decoders it has.
+    vp=[] if arch.ARCH=='arm32' else ['vp8','vp9']
     configure=[str(source/'configure'),'--prefix='+str(SYSROOT),'--enable-cross-compile','--target-os=none',
         '--arch='+arch.MESON_CPU[0],
         '--cc='+arch.tool('gcc'),'--ar='+arch.tool('ar'),
@@ -155,8 +162,11 @@ def ffmpeg(source,output,jobs):
         '--extra-ldflags='+' '.join([*arch.CPU,*link_flags()]),
         '--extra-libs='+' '.join(link_libraries()),'--enable-static','--disable-shared','--disable-debug',
         '--disable-everything','--disable-programs','--disable-doc','--disable-network','--disable-autodetect',
-        '--disable-avformat','--disable-avdevice','--disable-avfilter','--enable-swscale','--enable-swresample',
-        '--enable-decoder=h264,aac','--enable-pthreads',
+        '--enable-avformat','--disable-avdevice','--disable-avfilter','--enable-swscale','--enable-swresample',
+        '--enable-decoder='+','.join(['h264',*vp,'aac','mp3float','vorbis','opus','flac','pcm_u8','pcm_s16le',
+            'pcm_s16be','pcm_s24le','pcm_s32le','pcm_f32le','pcm_f64le','pcm_alaw','pcm_mulaw']),
+        '--enable-demuxer=mov,mp3,wav,ogg,flac,matroska,aac',
+        '--enable-parser='+','.join(['aac','h264',*vp,'mpegaudio','vorbis','opus','flac']),'--enable-pthreads',
         # The Cortex-A53 has NEON and nothing later (no SVE, dot product or I8MM).
         # x64's and x86's assembly (NASM) picks its SIMD at run time: CPUID
         # shows no AVX while the kernel leaves its state off (arch/x64/cpu.c);

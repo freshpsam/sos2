@@ -82,6 +82,9 @@ int page_host_card_at(unsigned x, unsigned y, unsigned top);
 void page_host_card(struct framebuffer *, unsigned x, unsigned y, unsigned width, const char *title,
                     const char *detail, bool dim);
 void page_host_screen_active(bool active);
+/* Whether the slot's surface is on screen: the shown page's or app's, with
+ * the screen on and no panel over it (SYS_GAMEPAD_READ's pads are its). */
+bool page_host_on_screen(unsigned slot);
 /* SYS_EVENT_READ: up to count of the slot's events to address, and how many;
  * 0 when none waits. First of them what its surface has become, if its last
  * surface event no longer holds, and a USER_EVENT_COMMAND for a command that
@@ -129,4 +132,12 @@ void page_host_usb_status(const char *error);
 void page_host_usb_device_status(const char *error);
 bool page_host_browser_command(unsigned slot, struct user_browser_command *);
 int32_t page_host_browser_state(unsigned slot, const struct user_browser_state *);
+/* SYS_BROWSER_OPEN: the page in view opens an address in a new page. */
+int32_t page_host_browser_open(unsigned slot, const struct user_browser_command *);
+/* SYS_BROWSER_NOTICE: a page's line of text in the top bar for a while. */
+int32_t page_host_browser_notice(unsigned slot, const char *text, size_t length);
+/* SYS_CLIPBOARD_WRITE and SYS_CLIPBOARD_READ, from and to a process's
+ * memory. */
+int32_t page_host_clipboard_write(const struct vm_space *, user_ptr text, size_t length);
+int32_t page_host_clipboard_read(const struct vm_space *, user_ptr buffer, size_t size);
 #endif

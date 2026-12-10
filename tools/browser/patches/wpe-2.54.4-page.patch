@@ -1,0 +1,1657 @@
+The page in SOS2's browser (programs/browser).
+
+- The empty clients it builds on let it override what it implements:
+  painting, scrolling, compositing, keyboard access, loading, frames,
+  policy decisions, session history items and traversals, the
+  back-forward cache, new windows, script dialogs, downloads, the file
+  chooser, the colour chooser, select menus and datalist suggestions. A
+  chrome client built on the empty one can say it is no empty one: WebCore
+  counts a page whose client is empty as a utility page (an SVG image's),
+  whose SVG animations never start.
+- A select's menu is WebKit's in-page fallback menu (WPE's, for embedders
+  that show none), its rows tall enough for a finger.
+- The HTML parser yields for a frame before scripts that may run long, so
+  that what a page opens with shows while they run.
+- With the visual viewport off, the layout viewport still follows
+  scrolling.
+- IndexedDB's backing stores may live on the main thread, where the page
+  runs WebCore's database server (programs/browser/web_indexeddb.cpp), and
+  the server keeps every database in SQLite's in-memory store, as WebKit's
+  private browsing does: the older HashMap store ignores getAll()'s
+  direction. The server's directory holds the files of Blob values, a
+  folder for each database, made for its first file and removed with it:
+  in-memory stores had none, so their Blob files were lost. Closing an
+  origin's open databases (Clear-Site-Data's "storage") keeps no pointer to
+  one past its removal: WebKit's set of them failed CheckedPtr's check for
+  a deleted object.
+- A week control is a row of fields too, the week and its year, as in
+  Chrome: WebKit lays out none, so its control took no input. The week
+  field's part is internal, as WebKit takes no new -webkit- parts.
+- ISO-8859-16 decodes with WebKit's own single-byte table, under the
+  Encoding Standard's one label: ICU's data has no converter for it.
+- DecompressionStream takes brotli, large windows too, with the decoder
+  the browser links for its br responses and FreeType's WOFF2 fonts, and
+  CompressionStream makes it with brotli's encoder, at quality 5, on the
+  64-bit systems (ARM32 leaves the encoder out for the phones' boot
+  partitions); WebKit has brotli streams on Apple's systems alone.
+- fetch()'s response to a HEAD request, or with status 204, 205 or 304, has
+  a null body, as the Fetch standard has it: WebKit gave it an empty stream.
+- moveBefore() keeps a node's state only within the tree scope it is
+  registered in, and only for text, comments and elements whose insertion
+  and removal steps track nothing WebKit's moving steps leave behind
+  (iframes, media, canvases, plain containers, custom elements not
+  form-associated). Any other move removes and inserts the node, as before
+  moveBefore(): WebKit's move left options with their old select, controls
+  with their old form and image maps with their old scope, and failed
+  release assertions on ids in disconnected trees.
+- Each response and redirect gets the Cross-Origin-Resource-Policy checks
+  WebKit's network process makes (NetworkLoadChecker::validateResponse): a
+  nested navigation against its parent's embedder policy, a no-cors load
+  against its own. WebCore checked other origins only for responses from
+  its memory cache, so a page that sends COOP and COEP was cross-origin
+  isolated while it loaded resources that never opted in.
+- The parser of a WebSocket handshake's Sec-WebSocket-Extensions moves past
+  each token it reads: it read the first again and again and failed every
+  server that accepted an extension (permessage-deflate, which the browser
+  offers). WebKit's ports open WebSockets with libsoup or Apple's network
+  stack, which parse their own.
+- An event's timeStamp read in an AudioWorklet is 0: WebKit took any scope
+  that is not a worker's for a document, and its checked downcast ended
+  the page.
+- A frame's pushState() entry holds the page's whole frame tree, the other
+  frames' items clones of their current ones, as WebKit's HistoryController
+  made it before its UI process completed a frame's item into one (the
+  page's client makes a load's entry so too): an iframe's entry held that
+  frame alone, and Back from it reloaded the page.
+- A push that truncates the joint session history disposes of the other
+  frames' forward entries after taking them out of their lists, and of the
+  frames below it after listing them: a dispose event's script that removed
+  a frame ended the page, as WebKit went on to read the frame it had lost.
+- A frame's first document, made as its loader starts, is HTML's initial
+  about:blank document, as the one an iframe's src of about:blank loads
+  is, and stays one moving to a fragment (WebKit loads a document for
+  that, the first one's URL being empty); a later navigation to
+  about:blank makes one that is not, and so does a javascript: URL's
+  result, in its place too. WebKit marked every about:blank document
+  loaded before the frame's first other one and not the first: an iframe
+  without a src had the Navigation API's entries and events and turned no
+  pushState() into a replace, and the document a script's navigation to
+  about:blank made replaced its next entry. Every navigation away from
+  that document, or to a fragment in it, replaces its entry, as HTML's
+  does, not only those FrameLoader::loadURL() turned into replaces (a form
+  submission, for one, added an entry): a subframe's new item takes the
+  old one's place under its parent's, as its first load's does. A frame
+  with no item, still on that document after a src load without one (a
+  204), gets one under its parent's for its state.
+- history.go() and Back go on into the frames below a same-document
+  traversal whose entries differ within their own documents: a parent's
+  and its iframe's fragment entries went back for the parent alone. The
+  Navigation API's traversals did. A frame whose entry there holds another
+  document stays, as before: the entry may be a copy the frame has since
+  replaced in the current one (an iframe's initial about:blank document).
+- A script's form submission in a child frame after its load event makes
+  an entry, as HTML's does: WebKit replaced the frame's entry to match IE
+  and Opera.
+- window.open() into its own frame ("_self") leaves the frame's opener as
+  it was: WebKit made the frame its own opener, so the next document's
+  window.opener was its own window and its page a service worker's
+  "auxiliary" client.
+
+--- a/Source/WebCore/Modules/compression/CompressionStreamEncoder.cpp
++++ b/Source/WebCore/Modules/compression/CompressionStreamEncoder.cpp
+@@ -29,6 +29,9 @@
+ #include "Exception.h"
+ #include "SharedBuffer.h"
+ #include <JavaScriptCore/GenericTypedArrayViewInlines.h>
++#if USE(SOS2_BROTLI_ENCODER)
++#include <brotli/encode.h>
++#endif
+ #include <JavaScriptCore/JSCInlines.h>
+ #include <JavaScriptCore/JSGenericTypedArrayViewInlines.h>
+ 
+@@ -84,10 +87,68 @@ ExceptionOr<Ref<JSC::ArrayBuffer>> CompressionStreamEncoder::compress(std::span<
+ #if PLATFORM(COCOA)
+     if (m_format == Formats::CompressionFormat::Brotli)
+         return compressAppleCompressionFramework(input);
++#elif USE(SOS2_BROTLI_ENCODER)
++    if (m_format == Formats::CompressionFormat::Brotli)
++        return compressBrotli(input);
+ #endif
+     return compressZlib(input);
+ }
+ 
++#if USE(SOS2_BROTLI_ENCODER)
++void CompressionStreamEncoder::BrotliDeleter::operator()(BrotliEncoderStateStruct* state) const
++{
++    BrotliEncoderDestroyInstance(state);
++}
++
++// With brotli's encoder, at quality 5 (of 11): near zlib's speed, smaller
++// output. In the steps compressZlib takes: all of the input, and once
++// flushing, all the encoder holds.
++ExceptionOr<Ref<JSC::ArrayBuffer>> CompressionStreamEncoder::compressBrotli(std::span<const uint8_t> input)
++{
++    if (!m_brotli) {
++        m_brotli.reset(BrotliEncoderCreateInstance(nullptr, nullptr, nullptr));
++        if (!m_brotli)
++            return Exception { ExceptionCode::TypeError, "Initialization Failed."_s };
++        BrotliEncoderSetParameter(m_brotli.get(), BROTLI_PARAM_QUALITY, 5);
++    }
++
++    size_t allocateSize = std::max(input.size(), startingAllocationSize);
++    auto storage = SharedBufferBuilder();
++    auto* nextIn = input.data();
++    size_t availableIn = input.size();
++    auto operation = m_didFinish ? BROTLI_OPERATION_FINISH : BROTLI_OPERATION_PROCESS;
++
++    do {
++        Vector<uint8_t> output;
++        if (!output.tryReserveInitialCapacity(allocateSize)) {
++            allocateSize /= 4;
++
++            if (allocateSize < startingAllocationSize)
++                return Exception { ExceptionCode::OutOfMemoryError };
++
++            continue;
++        }
++
++        output.grow(allocateSize);
++        auto* nextOut = output.mutableSpan().data();
++        size_t availableOut = output.size();
++        if (!BrotliEncoderCompressStream(m_brotli.get(), operation, &availableIn, &nextIn, &availableOut, &nextOut, nullptr))
++            return Exception { ExceptionCode::TypeError, "Failed to compress data."_s };
++
++        output.shrink(allocateSize - availableOut);
++        storage.append(output);
++        if (!availableOut && allocateSize < maxAllocationSize)
++            allocateSize *= 2;
++    } while (availableIn || BrotliEncoderHasMoreOutput(m_brotli.get()) || (m_didFinish && !BrotliEncoderIsFinished(m_brotli.get())));
++
++    RefPtr compressedData = storage.takeBufferAsArrayBuffer();
++    if (!compressedData)
++        return Exception { ExceptionCode::OutOfMemoryError };
++
++    return compressedData.releaseNonNull();
++}
++#endif
++
+ static ZStream::Algorithm NODELETE compressionAlgorithm(Formats::CompressionFormat format)
+ {
+     switch (format) {
+--- a/Source/WebCore/Modules/compression/CompressionStreamEncoder.h
++++ b/Source/WebCore/Modules/compression/CompressionStreamEncoder.h
+@@ -34,6 +34,13 @@
+ #include <wtf/RefPtr.h>
+ #include <wtf/Vector.h>
+ 
++// SOS2 links brotli's encoder on its 64-bit systems; ARM32 leaves it out,
++// for the phones' boot partitions (PlatformSOS2.cmake).
++#if OS(SOS2) && !CPU(ARM)
++#define USE_SOS2_BROTLI_ENCODER 1
++struct BrotliEncoderStateStruct;
++#endif
++
+ namespace WebCore {
+ 
+ class CompressionStreamEncoder : public RefCounted<CompressionStreamEncoder> {
+@@ -41,7 +48,7 @@ public:
+     static ExceptionOr<Ref<CompressionStreamEncoder>> create(unsigned char formatChar)
+     {
+         auto format = static_cast<Formats::CompressionFormat>(formatChar);
+-#if !PLATFORM(COCOA)
++#if !PLATFORM(COCOA) && !USE(SOS2_BROTLI_ENCODER)
+         if (format == Formats::CompressionFormat::Brotli)
+             return Exception { ExceptionCode::NotSupportedError, "Unsupported algorithm"_s };
+ #endif
+@@ -60,6 +67,9 @@ private:
+     bool NODELETE didDeflateFinishAppleCompressionFramework(int);
+     ExceptionOr<Ref<JSC::ArrayBuffer>> compressAppleCompressionFramework(std::span<const uint8_t>);
+ #endif
++#if USE(SOS2_BROTLI_ENCODER)
++    ExceptionOr<Ref<JSC::ArrayBuffer>> compressBrotli(std::span<const uint8_t>);
++#endif
+ 
+     explicit CompressionStreamEncoder(Formats::CompressionFormat format)
+         : m_format(format)
+@@ -78,5 +88,11 @@ private:
+     // TODO: convert to using variant
+     CompressionStream m_compressionStream;
+     ZStream m_zstream;
++#if USE(SOS2_BROTLI_ENCODER)
++    struct BrotliDeleter {
++        void operator()(BrotliEncoderStateStruct*) const;
++    };
++    std::unique_ptr<BrotliEncoderStateStruct, BrotliDeleter> m_brotli;
++#endif
+ };
+ } // namespace WebCore
+--- a/Source/WebCore/Modules/compression/DecompressionStreamDecoder.cpp
++++ b/Source/WebCore/Modules/compression/DecompressionStreamDecoder.cpp
+@@ -28,6 +28,9 @@
+ #include "BufferSource.h"
+ #include "ExceptionOr.h"
+ #include <JavaScriptCore/GenericTypedArrayViewInlines.h>
++#if OS(SOS2)
++#include <brotli/decode.h>
++#endif
+ #include <JavaScriptCore/JSCInlines.h>
+ #include <JavaScriptCore/JSGenericTypedArrayViewInlines.h>
+ 
+@@ -36,7 +39,7 @@ namespace WebCore {
+ ExceptionOr<Ref<DecompressionStreamDecoder>> DecompressionStreamDecoder::create(unsigned char formatChar)
+ {
+     auto format = static_cast<Formats::CompressionFormat>(formatChar);
+-#if !PLATFORM(COCOA)
++#if !PLATFORM(COCOA) && !OS(SOS2)
+     if (format == Formats::CompressionFormat::Brotli)
+         return Exception { ExceptionCode::NotSupportedError, "Unsupported algorithm"_s };
+ #endif
+@@ -76,10 +79,78 @@ ExceptionOr<Ref<JSC::ArrayBuffer>> DecompressionStreamDecoder::decompress(std::s
+ #if PLATFORM(COCOA)
+     if (m_format == Formats::CompressionFormat::Brotli)
+         return decompressAppleCompressionFramework(input);
++#elif OS(SOS2)
++    if (m_format == Formats::CompressionFormat::Brotli)
++        return decompressBrotli(input);
+ #endif
+     return decompressZlib(input);
+ }
+ 
++#if OS(SOS2)
++void DecompressionStreamDecoder::BrotliDeleter::operator()(BrotliDecoderStateStruct* state) const
++{
++    BrotliDecoderDestroyInstance(state);
++}
++
++// With the brotli decoder the SOS2 browser links for its br responses and
++// FreeType's WOFF2 fonts, in the steps decompressZlib takes.
++ExceptionOr<Ref<JSC::ArrayBuffer>> DecompressionStreamDecoder::decompressBrotli(std::span<const uint8_t> input)
++{
++    if (!m_brotli) {
++        m_brotli.reset(BrotliDecoderCreateInstance(nullptr, nullptr, nullptr));
++        if (!m_brotli)
++            return Exception { ExceptionCode::TypeError, "Initialization Failed."_s };
++        // Streams with windows past 16 MiB too (whatwg/compression#84).
++        BrotliDecoderSetParameter(m_brotli.get(), BROTLI_DECODER_PARAM_LARGE_WINDOW, 1);
++    }
++
++    size_t allocateSize = startingAllocationSize;
++    auto storage = SharedBufferBuilder();
++    auto* nextIn = input.data();
++    size_t availableIn = input.size();
++
++    while (!BrotliDecoderIsFinished(m_brotli.get())) {
++        Vector<uint8_t> output;
++        if (!output.tryReserveInitialCapacity(allocateSize)) {
++            allocateSize /= 4;
++
++            if (allocateSize < startingAllocationSize)
++                return Exception { ExceptionCode::OutOfMemoryError };
++
++            continue;
++        }
++
++        output.grow(allocateSize);
++        auto* nextOut = output.mutableSpan().data();
++        size_t availableOut = output.size();
++        auto result = BrotliDecoderDecompressStream(m_brotli.get(), &availableIn, &nextIn, &availableOut, &nextOut, nullptr);
++        if (result == BROTLI_DECODER_RESULT_ERROR)
++            return Exception { ExceptionCode::TypeError, "Failed to Decode Data."_s };
++
++        output.shrink(allocateSize - availableOut);
++        storage.append(output);
++
++        if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT) {
++            if (m_didFinish)
++                return Exception { ExceptionCode::TypeError, "Incomplete compressed input."_s };
++            break;
++        }
++        if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT && allocateSize < maxAllocationSize)
++            allocateSize *= 2;
++    }
++
++    // Input left once the stream has ended, now or by an earlier chunk.
++    if (BrotliDecoderIsFinished(m_brotli.get()) && availableIn)
++        m_didDetectExtraBytes = true;
++
++    RefPtr decompressedData = storage.takeBufferAsArrayBuffer();
++    if (!decompressedData)
++        return Exception { ExceptionCode::OutOfMemoryError };
++
++    return decompressedData.releaseNonNull();
++}
++#endif
++
+ // The decompression algorithm is broken up into 2 steps.
+ // 1. Decompression of Data
+ // 2. Flush Remaining Data
+--- a/Source/WebCore/Modules/compression/DecompressionStreamDecoder.h
++++ b/Source/WebCore/Modules/compression/DecompressionStreamDecoder.h
+@@ -37,6 +37,10 @@
+ #include <wtf/RefPtr.h>
+ #include <zlib.h>
+ 
++#if OS(SOS2)
++struct BrotliDecoderStateStruct;
++#endif
++
+ namespace WebCore {
+ 
+ template<typename> class ExceptionOr;
+@@ -59,6 +63,9 @@ private:
+     bool NODELETE didInflateFinishAppleCompressionFramework(int);
+     ExceptionOr<Ref<JSC::ArrayBuffer>> decompressAppleCompressionFramework(std::span<const uint8_t>);
+ #endif
++#if OS(SOS2)
++    ExceptionOr<Ref<JSC::ArrayBuffer>> decompressBrotli(std::span<const uint8_t>);
++#endif
+ 
+     explicit DecompressionStreamDecoder(Formats::CompressionFormat format)
+         : m_format(format)
+@@ -80,5 +87,11 @@ private:
+     // TODO: convert to using variant
+     CompressionStream m_compressionStream;
+     ZStream m_zstream;
++#if OS(SOS2)
++    struct BrotliDeleter {
++        void operator()(BrotliDecoderStateStruct*) const;
++    };
++    std::unique_ptr<BrotliDecoderStateStruct, BrotliDeleter> m_brotli;
++#endif
+ };
+ } // namespace WebCore
+--- a/Source/WebCore/Modules/fetch/FetchResponse.cpp
++++ b/Source/WebCore/Modules/fetch/FetchResponse.cpp
+@@ -397,6 +397,11 @@ void FetchResponse::Loader::didReceiveResponse(const ResourceResponse& resourceR
+         document->quirks().clearLogoutSurvivingIdentityCookiesIfNeeded(resourceResponse.url(), resourceResponse.httpStatusCode());
+ 
+     response->setReceivedInternalResponse(resourceResponse, m_credentials);
++    // A HEAD request's response, and one with a null body status, has a null
++    // body (Fetch's main fetch): it reads as an opaque body does, and what the
++    // network still delivers stays unread.
++    if (m_isHeadRequest || isHttpNullBodyStatus(resourceResponse.httpStatusCode()))
++        response->setBodyAsOpaque();
+ 
+     if (auto responseCallback = std::exchange(m_responseCallback, nullptr))
+         responseCallback(response.releaseNonNull());
+@@ -438,6 +443,7 @@ void FetchResponse::Loader::didReceiveData(const SharedBuffer& buffer)
+ bool FetchResponse::Loader::start(ScriptExecutionContext& context, const FetchRequest& request, const String& initiator)
+ {
+     m_credentials = request.fetchOptions().credentials;
++    m_isHeadRequest = request.method() == "HEAD"_s;
+     Ref loader = FetchLoader::create(*this, protect(m_response->m_body->consumer()).ptr());
+     m_loader = loader.copyRef();
+     loader->start(context, request, initiator);
+--- a/Source/WebCore/Modules/fetch/FetchResponse.h
++++ b/Source/WebCore/Modules/fetch/FetchResponse.h
+@@ -185,6 +185,7 @@ private:
+         RefPtr<FetchLoader> m_loader;
+         const Ref<PendingActivity<FetchResponse>> m_pendingActivity;
+         FetchOptions::Credentials m_credentials;
++        bool m_isHeadRequest { false };
+         bool m_shouldStartStreaming { false };
+     };
+ 
+--- a/Source/WebCore/Modules/indexeddb/server/IDBBackingStore.h
++++ b/Source/WebCore/Modules/indexeddb/server/IDBBackingStore.h
+@@ -63,7 +63,7 @@ class IDBBackingStore : public CanMakeThreadSafeCheckedPtr<IDBBackingStore> {
+     WTF_MAKE_TZONE_ALLOCATED(IDBBackingStore);
+     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(IDBBackingStore);
+ public:
+-    virtual ~IDBBackingStore() { RELEASE_ASSERT(!isMainThread()); }
++    virtual ~IDBBackingStore() = default;
+ 
+     virtual IDBError getOrEstablishDatabaseInfo(IDBDatabaseInfo&) = 0;
+     virtual uint64_t databaseVersion() = 0;
+@@ -120,7 +120,7 @@ public:
+     virtual void handleLowMemoryWarning() = 0;
+ 
+ protected:
+-    IDBBackingStore() { RELEASE_ASSERT(!isMainThread()); }
++    IDBBackingStore() = default;
+ };
+ 
+ } // namespace IDBServer
+--- a/Source/WebCore/Modules/indexeddb/server/IDBServer.cpp
++++ b/Source/WebCore/Modules/indexeddb/server/IDBServer.cpp
+@@ -123,13 +123,13 @@ UniqueIDBDatabase& IDBServer::getOrCreateUniqueIDBDatabase(const IDBDatabaseIden
+ std::unique_ptr<IDBBackingStore> IDBServer::createBackingStore(const IDBDatabaseIdentifier& identifier)
+ {
+     ASSERT(!isMainThread());
++    // Every database lives in memory. The directory holds the files of their
++    // Blob values: a folder for each store, numbered so that none shares one.
+     if (m_databaseDirectoryPath.isEmpty())
+-        return makeUnique<MemoryIDBBackingStore>(identifier);
++        return makeUnique<SQLiteMemoryIDBBackingStore>(identifier);
+ 
+-    if (identifier.isTransient())
+-        return makeUnique<MemoryIDBBackingStore>(identifier);
+-
+-    return makeUnique<SQLiteIDBBackingStore>(identifier, upgradedDatabaseDirectory(identifier));
++    static uint64_t lastBlobDirectory;
++    return makeUnique<SQLiteMemoryIDBBackingStore>(identifier, FileSystem::pathByAppendingComponent(m_databaseDirectoryPath, String::number(++lastBlobDirectory)));
+ }
+ 
+ void IDBServer::openDatabase(const IDBOpenRequestData& requestData)
+@@ -601,19 +601,23 @@ void IDBServer::closeDatabasesForOrigins(const Vector<SecurityOriginData>& targe
+ {
+     ASSERT(!isMainThread());
+ 
+-    HashSet<CheckedPtr<UniqueIDBDatabase>> openDatabases;
+-    for (auto& database : m_uniqueIDBDatabaseMap.values()) {
+-        const auto& databaseOrigin = database->identifier().origin();
++    Vector<IDBDatabaseIdentifier> openDatabases;
++    for (auto& entry : m_uniqueIDBDatabaseMap) {
++        const auto& databaseOrigin = entry.value->identifier().origin();
+         bool filtered = std::ranges::any_of(targetOrigins, [&databaseOrigin, &filter](auto& targetOrigin) {
+             return filter(targetOrigin, databaseOrigin);
+         });
+         if (filtered)
+-            openDatabases.add(database.get());
++            openDatabases.append(entry.key);
+     }
+ 
+-    for (auto& database : openDatabases) {
+-        database->immediateClose();
+-        m_uniqueIDBDatabaseMap.remove(database->identifier());
++    // No pointer to a database outlives its removal from the map, which
++    // deletes it: a set of them did, and the next one's release ended the
++    // process (CheckedPtr's check for a deleted object).
++    for (auto& identifier : openDatabases) {
++        if (CheckedPtr database = m_uniqueIDBDatabaseMap.get(identifier))
++            database->immediateClose();
++        m_uniqueIDBDatabaseMap.remove(identifier);
+     }
+ }
+ 
+--- a/Source/WebCore/Modules/indexeddb/server/SQLiteIDBTransaction.cpp
++++ b/Source/WebCore/Modules/indexeddb/server/SQLiteIDBTransaction.cpp
+@@ -100,6 +100,9 @@ void SQLiteIDBTransaction::moveBlobFilesIfNecessary()
+     ASSERT(!isReadOnly());
+ 
+     String databaseDirectory = m_backingStore->databaseDirectory();
++    // An in-memory store's folder waits for its first file.
++    if (!m_blobTemporaryAndStoredFilenames.isEmpty())
++        FileSystem::makeAllDirectories(databaseDirectory);
+     for (auto& entry : m_blobTemporaryAndStoredFilenames) {
+         if (!FileSystem::hardLinkOrCopyFile(entry.first, FileSystem::pathByAppendingComponent(databaseDirectory, entry.second)))
+             LOG_ERROR("Failed to link/copy temporary blob file '%s' to location '%s'", entry.first.utf8().data(), FileSystem::pathByAppendingComponent(databaseDirectory, entry.second).utf8().data());
+--- a/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp
++++ b/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp
+@@ -31,6 +31,7 @@
+ #include "IDBSerialization.h"
+ #include "Logging.h"
+ #include "SQLiteDatabase.h"
++#include <wtf/FileSystem.h>
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore {
+@@ -38,12 +39,16 @@ namespace IDBServer {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(SQLiteMemoryIDBBackingStore);
+ 
+-SQLiteMemoryIDBBackingStore::SQLiteMemoryIDBBackingStore(const IDBDatabaseIdentifier& identifier)
+-    : SQLiteIDBBackingStore(identifier, emptyString())
++SQLiteMemoryIDBBackingStore::SQLiteMemoryIDBBackingStore(const IDBDatabaseIdentifier& identifier, const String& blobDirectory)
++    : SQLiteIDBBackingStore(identifier, blobDirectory.isNull() ? emptyString() : blobDirectory)
+ {
+ }
+ 
+-SQLiteMemoryIDBBackingStore::~SQLiteMemoryIDBBackingStore() = default;
++SQLiteMemoryIDBBackingStore::~SQLiteMemoryIDBBackingStore()
++{
++    if (!databaseDirectory().isEmpty())
++        FileSystem::deleteNonEmptyDirectory(databaseDirectory());
++}
+ 
+ IDBError SQLiteMemoryIDBBackingStore::getOrEstablishDatabaseInfo(IDBDatabaseInfo& info)
+ {
+@@ -123,9 +128,9 @@ IDBError SQLiteMemoryIDBBackingStore::getOrEstablishDatabaseInfo(IDBDatabaseInfo
+         return error;
+     }
+ 
+-    // Create blob tables for schema compatibility with the base class.
+-    // Note: Blobs are not actually supported in ephemeral sessions - see webkit.org/b/156347.
+-    // The blob rejection happens at the SerializedScriptValue level, so these tables stay empty.
++    // The blob tables find Blob values' files in the store's directory. An
++    // ephemeral session has none (webkit.org/b/156347): SerializedScriptValue
++    // refuses Blob values there, so its tables stay empty.
+     error = ensureValidBlobTables();
+     if (!error.isNull()) {
+         closeSQLiteDB();
+--- a/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.h
++++ b/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.h
+@@ -39,7 +39,9 @@ class SQLiteMemoryIDBBackingStore final : public SQLiteIDBBackingStore {
+     WTF_MAKE_TZONE_ALLOCATED_EXPORT(SQLiteMemoryIDBBackingStore, WEBCORE_EXPORT);
+     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(SQLiteMemoryIDBBackingStore);
+ public:
+-    WEBCORE_EXPORT explicit SQLiteMemoryIDBBackingStore(const IDBDatabaseIdentifier&);
++    // Blob values' files go to blobDirectory, made for the first of them and
++    // removed with the store.
++    WEBCORE_EXPORT explicit SQLiteMemoryIDBBackingStore(const IDBDatabaseIdentifier&, const String& blobDirectory = { });
+     WEBCORE_EXPORT ~SQLiteMemoryIDBBackingStore() final;
+ 
+     // Override database initialization to use in-memory SQLite database
+--- a/Source/WebCore/Modules/websockets/WebSocketExtensionParser.cpp
++++ b/Source/WebCore/Modules/websockets/WebSocketExtensionParser.cpp
+@@ -67,12 +67,11 @@ void WebSocketExtensionParser::skipSpaces()
+ bool WebSocketExtensionParser::consumeToken()
+ {
+     skipSpaces();
+-    auto start = m_data;
+     size_t tokenLength = 0;
+     while (tokenLength < m_data.size() && isASCIIPrintable(m_data[tokenLength]) && !isSeparator(m_data[tokenLength]))
+         ++tokenLength;
+     if (tokenLength) {
+-        m_currentToken = String(consumeSpan(start, tokenLength));
++        m_currentToken = String(consumeSpan(m_data, tokenLength));
+         return true;
+     }
+     return false;
+--- a/Source/WebCore/PAL/pal/text/TextCodecICU.cpp
++++ b/Source/WebCore/PAL/pal/text/TextCodecICU.cpp
+@@ -57,7 +57,6 @@ DECLARE_ALIASES(ISO_8859_10, "csisolatin6"_s, "iso-ir-157"_s, "iso8859-10"_s, "i
+ DECLARE_ALIASES(ISO_8859_13, "iso8859-13"_s, "iso885913"_s);
+ DECLARE_ALIASES(ISO_8859_14, "iso8859-14"_s, "iso885914"_s, "isoceltic"_s, "iso8859141998"_s, "isoir199"_s, "latin8"_s, "l8"_s);
+ DECLARE_ALIASES(ISO_8859_15, "csisolatin9"_s, "iso8859-15"_s, "iso885915"_s, "iso_8859-15"_s, "l9"_s);
+-DECLARE_ALIASES(ISO_8859_16, "isoir226"_s, "iso8859162001"_s, "l10"_s, "latin10"_s);
+ DECLARE_ALIASES(KOI8_R, "cskoi8r"_s, "koi"_s, "koi8"_s, "koi8_r"_s);
+ DECLARE_ALIASES(macintosh, "csmacintosh"_s, "mac"_s, "x-mac-roman"_s, "macroman"_s, "x-macroman"_s);
+ DECLARE_ALIASES(windows_1250, "cp1250"_s, "x-cp1250"_s, "winlatin2"_s);
+@@ -88,7 +87,6 @@ static const struct EncodingName {
+     DECLARE_ENCODING_NAME("ISO-8859-13"_s, ISO_8859_13),
+     DECLARE_ENCODING_NAME("ISO-8859-14"_s, ISO_8859_14),
+     DECLARE_ENCODING_NAME("ISO-8859-15"_s, ISO_8859_15),
+-    DECLARE_ENCODING_NAME("ISO-8859-16"_s, ISO_8859_16),
+     DECLARE_ENCODING_NAME("KOI8-R"_s, KOI8_R),
+     DECLARE_ENCODING_NAME("macintosh"_s, macintosh),
+     DECLARE_ENCODING_NAME("windows-1250"_s, windows_1250),
+--- a/Source/WebCore/PAL/pal/text/TextCodecSingleByte.cpp
++++ b/Source/WebCore/PAL/pal/text/TextCodecSingleByte.cpp
+@@ -45,6 +45,7 @@ enum class TextCodecSingleByte::Encoding : uint8_t {
+     ISO_8859_6,
+     ISO_8859_7,
+     ISO_8859_8,
++    ISO_8859_16,
+     Windows_874,
+     Windows_1253,
+     Windows_1255,
+@@ -105,6 +106,18 @@ static constexpr SingleByteDecodeTable iso88598 {
+     0x05E0, 0x05E1, 0x05E2, 0x05E3, 0x05E4, 0x05E5, 0x05E6, 0x05E7, 0x05E8, 0x05E9, 0x05EA, 0xFFFD, 0xFFFD, 0x200E, 0x200F, 0xFFFD
+ };
+ 
++// From https://encoding.spec.whatwg.org/index-iso-8859-16.txt
++static constexpr SingleByteDecodeTable iso885916 {
++    0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0087, 0x0088, 0x0089, 0x008A, 0x008B, 0x008C, 0x008D, 0x008E, 0x008F,
++    0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x0096, 0x0097, 0x0098, 0x0099, 0x009A, 0x009B, 0x009C, 0x009D, 0x009E, 0x009F,
++    0x00A0, 0x0104, 0x0105, 0x0141, 0x20AC, 0x201E, 0x0160, 0x00A7, 0x0161, 0x00A9, 0x0218, 0x00AB, 0x0179, 0x00AD, 0x017A, 0x017B,
++    0x00B0, 0x00B1, 0x010C, 0x0142, 0x017D, 0x201D, 0x00B6, 0x00B7, 0x017E, 0x010D, 0x0219, 0x00BB, 0x0152, 0x0153, 0x0178, 0x017C,
++    0x00C0, 0x00C1, 0x00C2, 0x0102, 0x00C4, 0x0106, 0x00C6, 0x00C7, 0x00C8, 0x00C9, 0x00CA, 0x00CB, 0x00CC, 0x00CD, 0x00CE, 0x00CF,
++    0x0110, 0x0143, 0x00D2, 0x00D3, 0x00D4, 0x0150, 0x00D6, 0x015A, 0x0170, 0x00D9, 0x00DA, 0x00DB, 0x00DC, 0x0118, 0x021A, 0x00DF,
++    0x00E0, 0x00E1, 0x00E2, 0x0103, 0x00E4, 0x0107, 0x00E6, 0x00E7, 0x00E8, 0x00E9, 0x00EA, 0x00EB, 0x00EC, 0x00ED, 0x00EE, 0x00EF,
++    0x0111, 0x0144, 0x00F2, 0x00F3, 0x00F4, 0x0151, 0x00F6, 0x015B, 0x0171, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x0119, 0x021B, 0x00FF
++};
++
+ // From https://encoding.spec.whatwg.org/index-windows-874.txt with 0xFFFD filling the gaps
+ static constexpr SingleByteDecodeTable windows874 {
+     0x20AC, 0x0081, 0x0082, 0x0083, 0x0084, 0x2026, 0x0086, 0x0087, 0x0088, 0x0089, 0x008A, 0x008B, 0x008C, 0x008D, 0x008E, 0x008F,
+@@ -207,6 +220,8 @@ static SingleByteEncodeTable tableForEncoding(TextCodecSingleByte::Encoding enco
+         return tableForEncoding<iso88597>();
+     case TextCodecSingleByte::Encoding::ISO_8859_8:
+         return tableForEncoding<iso88598>();
++    case TextCodecSingleByte::Encoding::ISO_8859_16:
++        return tableForEncoding<iso885916>();
+     case TextCodecSingleByte::Encoding::Windows_874:
+         return tableForEncoding<windows874>();
+     case TextCodecSingleByte::Encoding::Windows_1253:
+@@ -234,6 +249,8 @@ static const SingleByteDecodeTable& NODELETE tableForDecoding(TextCodecSingleByt
+         return iso88597;
+     case TextCodecSingleByte::Encoding::ISO_8859_8:
+         return iso88598;
++    case TextCodecSingleByte::Encoding::ISO_8859_16:
++        return iso885916;
+     case TextCodecSingleByte::Encoding::Windows_874:
+         return windows874;
+     case TextCodecSingleByte::Encoding::Windows_1253:
+@@ -385,6 +402,10 @@ void TextCodecSingleByte::registerEncodingNames(EncodingNameRegistrar registrar)
+         "logical"_s
+     });
+ 
++    registerAliases({
++        "ISO-8859-16"_s
++    });
++
+     registerAliases({
+         "windows-874"_s,
+         "dos-874"_s,
+@@ -442,6 +463,9 @@ void TextCodecSingleByte::registerCodecs(TextCodecRegistrar registrar)
+     registrar("ISO-8859-8-I"_s, [] {
+         return makeUnique<TextCodecSingleByte>(Encoding::ISO_8859_8);
+     });
++    registrar("ISO-8859-16"_s, [] {
++        return makeUnique<TextCodecSingleByte>(Encoding::ISO_8859_16);
++    });
+     registrar("windows-874"_s, [] {
+         return makeUnique<TextCodecSingleByte>(Encoding::Windows_874);
+     });
+--- a/Source/WebCore/css/CSSPseudoSelectors.json
++++ b/Source/WebCore/css/CSSPseudoSelectors.json
+@@ -361,6 +361,9 @@
+             "status": "non-standard",
+             "user-agent-part": true
+         },
++        "-internal-datetime-edit-week-field": {
++            "user-agent-part": true
++        },
+         "-webkit-datetime-edit-year-field": {
+             "status": "non-standard",
+             "user-agent-part": true
+--- a/Source/WebCore/css/html.css
++++ b/Source/WebCore/css/html.css
+@@ -534,6 +534,7 @@ input::-webkit-datetime-edit-fields-wrapper {
+ 
+ input::-webkit-datetime-edit-year-field,
+ input::-webkit-datetime-edit-month-field,
++input::-internal-datetime-edit-week-field,
+ input::-webkit-datetime-edit-day-field,
+ input::-webkit-datetime-edit-hour-field,
+ input::-webkit-datetime-edit-minute-field,
+@@ -548,6 +549,7 @@ input::-webkit-datetime-edit-meridiem-field {
+ 
+ input::-webkit-datetime-edit-year-field:focus,
+ input::-webkit-datetime-edit-month-field:focus,
++input::-internal-datetime-edit-week-field:focus,
+ input::-webkit-datetime-edit-day-field:focus,
+ input::-webkit-datetime-edit-hour-field:focus,
+ input::-webkit-datetime-edit-minute-field:focus,
+@@ -567,6 +569,7 @@ input::-webkit-datetime-edit-meridiem-field:focus {
+ 
+ input[disabled]::-webkit-datetime-edit-year-field,
+ input[disabled]::-webkit-datetime-edit-month-field,
++input[disabled]::-internal-datetime-edit-week-field,
+ input[disabled]::-webkit-datetime-edit-day-field,
+ input[disabled]::-webkit-datetime-edit-hour-field,
+ input[disabled]::-webkit-datetime-edit-minute-field,
+@@ -1211,7 +1214,7 @@ select::-internal-fallback-popup-menu {
+ 
+ select::-internal-fallback-popup-menu-item,
+ select::-internal-fallback-popup-menu-item-selected {
+-    padding-block: 4px;
++    padding-block: 10px;
+     padding-inline: 12px;
+     cursor: default;
+     border-radius: 4px;
+@@ -1231,7 +1234,7 @@ select::-internal-fallback-popup-menu-item-selected:hover {
+ }
+ 
+ select::-internal-fallback-popup-menu-group-label {
+-    padding-block: 4px;
++    padding-block: 10px;
+     padding-inline: 12px;
+     font-weight: bold;
+     color: color-mix(in srgb, CanvasText 60%, transparent);
+--- a/Source/WebCore/dom/ContainerNode.cpp
++++ b/Source/WebCore/dom/ContainerNode.cpp
+@@ -28,6 +28,7 @@
+ #include "ChildChangeInvalidation.h"
+ #include "ChildListMutationScope.h"
+ #include "ClassCollection.h"
++#include "Comment.h"
+ #include "CommonAtomStrings.h"
+ #include "CommonVM.h"
+ #include "ContainerNodeAlgorithms.h"
+@@ -1433,6 +1434,114 @@ void ContainerNode::replaceChildrenWithoutValidityCheck(NodeVector&& newChildren
+     dispatchSubtreeModifiedEvent();
+ }
+ 
++#if OS(SOS2)
++// Whether moveBefore() may keep the moved node's state. WebKit's moving steps
++// update ids, names, text direction, language and focus, but none of what
++// most elements' insertion and removal steps keep: an option's or a rule's
++// select, a control's form, a source's media element or picture, an area's
++// map, a label's control, a slot's assignments, a style sheet's scope, a
++// script's run. Ids and names move only between maps they are in, so a
++// disconnected tree, never in them, fails TreeScopeOrderedMap's release
++// assertions; other scope-keyed state stays with the old scope. So a node
++// keeps its state within the tree scope it is registered in (the document,
++// or a shadow tree) when its subtree holds only text, comments and the
++// elements below, whose steps keep nothing of the kind. Any other move is a
++// removal and an insertion, as before moveBefore().
++static bool moveKeepsState(ContainerNode& oldParent, ContainerNode& newParent, Node& node)
++{
++    if (&oldParent.treeScope() != &newParent.treeScope() || !oldParent.isInTreeScope())
++        return false;
++    for (RefPtr descendant = &node; descendant; descendant = NodeTraversal::next(*descendant, &node)) {
++        if (is<Text>(*descendant) || is<Comment>(*descendant))
++            continue;
++        RefPtr element = dynamicDowncast<HTMLElement>(*descendant);
++        if (!element || element->isFormListedElement())
++            return false;
++        switch (element->elementName()) {
++        case ElementName::Unknown: // custom elements, unless form-associated
++        case ElementName::HTML_a:
++        case ElementName::HTML_abbr:
++        case ElementName::HTML_address:
++        case ElementName::HTML_article:
++        case ElementName::HTML_aside:
++        case ElementName::HTML_audio:
++        case ElementName::HTML_b:
++        case ElementName::HTML_bdi:
++        case ElementName::HTML_bdo:
++        case ElementName::HTML_blockquote:
++        case ElementName::HTML_br:
++        case ElementName::HTML_canvas:
++        case ElementName::HTML_caption:
++        case ElementName::HTML_cite:
++        case ElementName::HTML_code:
++        case ElementName::HTML_col:
++        case ElementName::HTML_colgroup:
++        case ElementName::HTML_data:
++        case ElementName::HTML_dd:
++        case ElementName::HTML_del:
++        case ElementName::HTML_dfn:
++        case ElementName::HTML_div:
++        case ElementName::HTML_dl:
++        case ElementName::HTML_dt:
++        case ElementName::HTML_em:
++        case ElementName::HTML_figcaption:
++        case ElementName::HTML_figure:
++        case ElementName::HTML_footer:
++        case ElementName::HTML_h1:
++        case ElementName::HTML_h2:
++        case ElementName::HTML_h3:
++        case ElementName::HTML_h4:
++        case ElementName::HTML_h5:
++        case ElementName::HTML_h6:
++        case ElementName::HTML_header:
++        case ElementName::HTML_hgroup:
++        case ElementName::HTML_i:
++        case ElementName::HTML_iframe:
++        case ElementName::HTML_ins:
++        case ElementName::HTML_kbd:
++        case ElementName::HTML_li:
++        case ElementName::HTML_main:
++        case ElementName::HTML_mark:
++        case ElementName::HTML_menu:
++        case ElementName::HTML_nav:
++        case ElementName::HTML_ol:
++        case ElementName::HTML_p:
++        case ElementName::HTML_pre:
++        case ElementName::HTML_q:
++        case ElementName::HTML_rp:
++        case ElementName::HTML_rt:
++        case ElementName::HTML_ruby:
++        case ElementName::HTML_s:
++        case ElementName::HTML_samp:
++        case ElementName::HTML_search:
++        case ElementName::HTML_section:
++        case ElementName::HTML_small:
++        case ElementName::HTML_span:
++        case ElementName::HTML_strong:
++        case ElementName::HTML_sub:
++        case ElementName::HTML_sup:
++        case ElementName::HTML_table:
++        case ElementName::HTML_tbody:
++        case ElementName::HTML_td:
++        case ElementName::HTML_tfoot:
++        case ElementName::HTML_th:
++        case ElementName::HTML_thead:
++        case ElementName::HTML_time:
++        case ElementName::HTML_tr:
++        case ElementName::HTML_u:
++        case ElementName::HTML_ul:
++        case ElementName::HTML_var:
++        case ElementName::HTML_video:
++        case ElementName::HTML_wbr:
++            break;
++        default:
++            return false;
++        }
++    }
++    return true;
++}
++#endif
++
+ // https://dom.spec.whatwg.org/#dom-parentnode-movebefore
+ ExceptionOr<void> ContainerNode::moveBefore(Node& node, RefPtr<Node>&& refChild)
+ {
+@@ -1473,6 +1582,11 @@ ExceptionOr<void> ContainerNode::moveBefore(Node& node, RefPtr<Node>&& refChild)
+     RefPtr oldParent = node.parentNode();
+     ASSERT(oldParent);
+ 
++#if OS(SOS2)
++    if (!moveKeepsState(*oldParent, *this, node))
++        return insertBefore(node, WTF::move(refChild));
++#endif
++
+     RefPtr oldPreviousSibling = node.previousSibling();
+     RefPtr oldNextSibling = node.nextSibling();
+ 
+--- a/Source/WebCore/dom/Event.cpp
++++ b/Source/WebCore/dom/Event.cpp
+@@ -185,8 +185,11 @@ DOMHighResTimeStamp Event::timeStampForBindings(ScriptExecutionContext& context)
+     RefPtr<Performance> performance;
+     if (auto* globalScope = dynamicDowncast<WorkerGlobalScope>(context))
+         performance = globalScope->performance();
+-    else if (RefPtr window = downcast<Document>(context).window())
+-        performance = window->performance();
++    else if (auto* document = dynamicDowncast<Document>(context)) {
++        // A worklet's scope, the other kind, has no Performance: 0 below.
++        if (RefPtr window = document->window())
++            performance = window->performance();
++    }
+ 
+     if (!performance)
+         return 0;
+--- a/Source/WebCore/html/HTMLFormControlElement.cpp
++++ b/Source/WebCore/html/HTMLFormControlElement.cpp
+@@ -228,7 +228,7 @@ bool HTMLFormControlElement::isKeyboardFocusable(const FocusEventData& focusEven
+ 
+ bool HTMLFormControlElement::isMouseFocusable() const
+ {
+-#if (PLATFORM(GTK) || PLATFORM(WPE))
++#if (PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(SOS2))
+     return HTMLElement::isMouseFocusable();
+ #else
+     // FIXME: We can remove needsFormControlToBeMouseFocusable if there are no more quirks
+--- a/Source/WebCore/html/WeekInputType.cpp
++++ b/Source/WebCore/html/WeekInputType.cpp
+@@ -32,12 +32,14 @@
+ #include "WeekInputType.h"
+ 
+ #include "DateComponents.h"
++#include "DateTimeFieldsState.h"
+ #include "Decimal.h"
+ #include "ElementInlines.h"
+ #include "HTMLInputElement.h"
+ #include "HTMLNames.h"
+ #include "InputTypeNames.h"
+ #include "StepRange.h"
++#include <wtf/text/MakeString.h>
+ 
+ namespace WebCore {
+ 
+@@ -97,13 +99,19 @@ bool WeekInputType::isValidFormat(OptionSet<DateTimeFormatValidationResults> res
+     return results.containsAll({ DateTimeFormatValidationResults::HasYear, DateTimeFormatValidationResults::HasWeek });
+ }
+ 
+-String WeekInputType::formatDateTimeFieldsState(const DateTimeFieldsState&) const
++String WeekInputType::formatDateTimeFieldsState(const DateTimeFieldsState& state) const
+ {
+-    return emptyString();
++    if (!state.year || !state.week)
++        return emptyString();
++
++    return makeString(pad('0', 4, *state.year), "-W"_s, pad('0', 2, *state.week));
+ }
+ 
+-void WeekInputType::setupLayoutParameters(DateTimeEditElement::LayoutParameters&, const DateComponents&) const
++void WeekInputType::setupLayoutParameters(DateTimeEditElement::LayoutParameters& layoutParameters, const DateComponents&) const
+ {
++    // A week and its year, as Chrome shows them.
++    layoutParameters.dateTimeFormat = "'Week 'ww', 'yyyy"_s;
++    layoutParameters.fallbackDateTimeFormat = "yyyy-'W'ww"_s;
+ }
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/html/parser/HTMLParserScheduler.cpp
++++ b/Source/WebCore/html/parser/HTMLParserScheduler.cpp
+@@ -37,6 +37,9 @@
+ #include "ScriptElement.h"
+ #include <wtf/TZoneMallocInlines.h>
+ #include "FrameDestructionObserverInlines.h"
++#if OS(SOS2)
++#include "Page.h"
++#endif
+ 
+ namespace WebCore {
+ 
+@@ -110,6 +113,19 @@ void HTMLParserScheduler::continueNextChunkTimerFired()
+     if (m_documentHasActiveParserYieldTokens)
+         return;
+ 
++#if OS(SOS2)
++    if (m_frameWaitStart) {
++        constexpr auto frameWaitLimit = 100_ms;
++        RefPtr page = m_parser->document()->page();
++        if (page && page->lastRenderingUpdateTimestamp() < m_frameWaitStart && MonotonicTime::now() - m_frameWaitStart < frameWaitLimit) {
++            page->scheduleRenderingUpdate(RenderingUpdateStep::LayerFlush);
++            m_continueNextChunkTimer.startOneShot(1_ms);
++            return;
++        }
++        m_frameWaitStart = { };
++    }
++#endif
++
+     // FIXME: The timer class should handle timer priorities instead of this code.
+     // If a layout is scheduled, wait again to let the layout timer run first.
+     if (m_parser->document()->isLayoutPending()) {
+@@ -129,6 +145,31 @@ static bool NODELETE parsingProgressedSinceLastYield(PumpSession& session)
+     return false;
+ }
+ 
++#if OS(SOS2)
++// The browser draws frames between turns of the event loop, and parsing goes
++// on at the next one, so a script that holds the parser hid what came before
++// it until it ended: YouTube's skeleton, 8 s on a Nexus 5. A layout, which
++// isVisuallyNonEmpty() needs, had not run either. Before such a script the
++// parser waits for a frame, a few times a load.
++bool HTMLParserScheduler::shouldWaitForFrame(Document& document, const ScriptElement* script, PumpSession& session)
++{
++    constexpr unsigned frameWaitsPerDocument = 3;
++    constexpr unsigned longInlineScript = 1024;
++    if (m_frameWaits >= frameWaitsPerDocument || !script || script->hasAsyncAttribute() || script->hasDeferAttribute())
++        return false;
++    if (!script->hasSourceAttribute() && script->scriptContent().length() < longInlineScript)
++        return false;
++    RefPtr page = document.page();
++    if (!page || !page->isVisible() || !document.frame()->isMainFrame())
++        return false;
++    if (!parsingProgressedSinceLastYield(session))
++        return false;
++    ++m_frameWaits;
++    m_frameWaitStart = MonotonicTime::now();
++    return true;
++}
++#endif
++
+ bool HTMLParserScheduler::shouldYieldBeforeExecutingScript(const ScriptElement* scriptElement, PumpSession& session)
+ {
+     // If we've never painted before and a layout is pending, yield prior to running
+@@ -149,6 +190,11 @@ bool HTMLParserScheduler::shouldYieldBeforeExecutingScript(const ScriptElement*
+     if (m_documentHasActiveParserYieldTokens) [[unlikely]]
+         return true;
+ 
++#if OS(SOS2)
++    if (shouldWaitForFrame(*document, scriptElement, session))
++        return true;
++#endif
++
+     // Yield if we have never painted and there is meaningful content
+     if (document->view() && !document->view()->hasEverPainted() && document->view()->isVisuallyNonEmpty())
+         return parsingProgressedSinceLastYield(session);
+--- a/Source/WebCore/html/parser/HTMLParserScheduler.h
++++ b/Source/WebCore/html/parser/HTMLParserScheduler.h
+@@ -135,6 +135,11 @@ private:
+     bool m_suspended;
+ #endif
+     bool m_documentHasActiveParserYieldTokens { false };
++#if OS(SOS2)
++    bool shouldWaitForFrame(Document&, const ScriptElement*, PumpSession&);
++    unsigned m_frameWaits { 0 };
++    MonotonicTime m_frameWaitStart; // Null: not waiting.
++#endif
+ };
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/html/shadow/DateTimeEditElement.cpp
++++ b/Source/WebCore/html/shadow/DateTimeEditElement.cpp
+@@ -168,6 +168,11 @@ void DateTimeEditBuilder::visitField(DateTimeFormat::FieldType fieldType, int co
+         return;
+     }
+ 
++    case DateTimeFormat::FieldTypeWeekOfYear: {
++        m_editElement->addField(DateTimeWeekFieldElement::create(document.get(), m_editElement));
++        return;
++    }
++
+     case DateTimeFormat::FieldTypeYear: {
+         m_editElement->addField(DateTimeYearFieldElement::create(document.get(), m_editElement));
+         return;
+--- a/Source/WebCore/html/shadow/DateTimeFieldElements.cpp
++++ b/Source/WebCore/html/shadow/DateTimeFieldElements.cpp
+@@ -334,6 +334,42 @@ void DateTimeSymbolicMonthFieldElement::setValueAsDate(const DateComponents& dat
+     setValueAsInteger(date.month());
+ }
+ 
++WTF_MAKE_TZONE_ALLOCATED_IMPL(DateTimeWeekFieldElement);
++
++// The ISO week of the placeholder date, today's.
++static int placeholderWeek(const GregorianDateTime& date)
++{
++    auto week = DateComponents::fromMillisecondsSinceEpochForWeek(dateToDaysFrom1970(date.year(), date.month(), date.monthDay()) * msPerDay);
++    return week ? week->week() : 1;
++}
++
++DateTimeWeekFieldElement::DateTimeWeekFieldElement(Document& document, DateTimeFieldElementFieldOwner& fieldOwner)
++    : DateTimeNumericFieldElement(document, fieldOwner, Range(1, 53), placeholderWeek(fieldOwner.placeholderDate()))
++{
++}
++
++Ref<DateTimeWeekFieldElement> DateTimeWeekFieldElement::create(Document& document, DateTimeFieldElementFieldOwner& fieldOwner)
++{
++    auto element = adoptRef(*new DateTimeWeekFieldElement(document, fieldOwner));
++    ScriptDisallowedScope::EventAllowedScope eventAllowedScope { element };
++    element->setUserAgentPart(UserAgentParts::internalDatetimeEditWeekField());
++    element->setAttributeWithoutSynchronization(HTMLNames::roleAttr, AtomString { "spinbutton"_s });
++    return element;
++}
++
++void DateTimeWeekFieldElement::populateDateTimeFieldsState(DateTimeFieldsState& state, DateTimePlaceholderIfNoValue placeholderIfNoValue)
++{
++    if (hasValue())
++        state.week = valueAsInteger();
++    else if (placeholderIfNoValue == DateTimePlaceholderIfNoValue::Yes)
++        state.week = placeholderValueAsInteger();
++}
++
++void DateTimeWeekFieldElement::setValueAsDate(const DateComponents& date)
++{
++    setValueAsInteger(date.week());
++}
++
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(DateTimeYearFieldElement);
+ 
+ DateTimeYearFieldElement::DateTimeYearFieldElement(Document& document, DateTimeFieldElementFieldOwner& fieldOwner)
+--- a/Source/WebCore/html/shadow/DateTimeFieldElements.h
++++ b/Source/WebCore/html/shadow/DateTimeFieldElements.h
+@@ -155,6 +155,21 @@ private:
+     void populateDateTimeFieldsState(DateTimeFieldsState&, DateTimePlaceholderIfNoValue) final;
+ };
+ 
++class DateTimeWeekFieldElement final : public DateTimeNumericFieldElement {
++    WTF_MAKE_TZONE_ALLOCATED(DateTimeWeekFieldElement);
++    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(DateTimeWeekFieldElement);
++
++public:
++    static Ref<DateTimeWeekFieldElement> create(Document&, DateTimeFieldElementFieldOwner&);
++
++private:
++    DateTimeWeekFieldElement(Document&, DateTimeFieldElementFieldOwner&);
++
++    // DateTimeFieldElement functions:
++    void setValueAsDate(const DateComponents&) final;
++    void populateDateTimeFieldsState(DateTimeFieldsState&, DateTimePlaceholderIfNoValue) final;
++};
++
+ class DateTimeYearFieldElement final : public DateTimeNumericFieldElement {
+     WTF_MAKE_TZONE_ALLOCATED(DateTimeYearFieldElement);
+     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(DateTimeYearFieldElement);
+--- a/Source/WebCore/loader/DocumentLoader.cpp
++++ b/Source/WebCore/loader/DocumentLoader.cpp
+@@ -53,6 +53,7 @@
+ #include "DocumentWriter.h"
+ #include "ElementChildIteratorInlines.h"
+ #include "Event.h"
++#include "EventLoop.h"
+ #include "EventNames.h"
+ #include "ExtensionStyleSheets.h"
+ #include "FormSubmission.h"
+@@ -2138,7 +2139,15 @@ bool DocumentLoader::maybeLoadEmpty()
+     }
+ 
+     SetForScope isInFinishedLoadingOfEmptyDocument { m_isInFinishedLoadingOfEmptyDocument, true };
+-    m_isInitialAboutBlank = isDisplayingInitialEmptyDocument ? IsInitialAboutBlank::Yes : IsInitialAboutBlank::No;
++    // HTML's initial about:blank document is the frame's first, the one an
++    // iframe's src of about:blank loads in its place, or one moving to a
++    // fragment from those (a load here, the first's URL being empty).
++    RefPtr currentLoader = frameLoader()->documentLoader();
++    bool isInitialMovingToFragment = currentLoader && currentLoader->isInitialAboutBlank() == IsInitialAboutBlank::Yes
++        && m_request.url().hasFragmentIdentifier() && equalIgnoringFragmentIdentifier(m_request.url(), aboutBlankURL());
++    bool isInitialEmptyDocument = frameLoader()->stateMachine().creatingInitialEmptyDocument() || isInitialMovingToFragment
++        || (isDisplayingInitialEmptyDocument && triggeringAction().isInitialFrameSrcLoad());
++    m_isInitialAboutBlank = isInitialEmptyDocument ? IsInitialAboutBlank::Yes : IsInitialAboutBlank::No;
+     finishedLoading();
+     return true;
+ }
+--- a/Source/WebCore/loader/DocumentLoader.h
++++ b/Source/WebCore/loader/DocumentLoader.h
+@@ -541,6 +541,7 @@ public:
+     WEBCORE_EXPORT void NODELETE setNavigationID(NavigationIdentifier);
+ 
+     IsInitialAboutBlank isInitialAboutBlank() const { return m_isInitialAboutBlank; }
++    void setIsInitialAboutBlank(IsInitialAboutBlank isInitialAboutBlank) { m_isInitialAboutBlank = isInitialAboutBlank; }
+ 
+     CanTriggerCrossDocumentViewTransition navigationCanTriggerCrossDocumentViewTransition(Document& oldDocument, bool fromBackForwardCache);
+     WEBCORE_EXPORT void whenDocumentIsCreated(Function<void(Document*)>&&);
+--- a/Source/WebCore/loader/DocumentWriter.cpp
++++ b/Source/WebCore/loader/DocumentWriter.cpp
+@@ -84,6 +84,11 @@ void DocumentWriter::replaceDocumentWithResultOfExecutingJavascriptURL(const Str
+     if (frame->documentIsBeingReplaced())
+         return;
+ 
++    // The result is a new document, not HTML's initial about:blank one even in
++    // its place (an iframe's src of javascript:): its navigations add entries.
++    if (RefPtr loader = frame->loader().documentLoader())
++        loader->setIsInitialAboutBlank(IsInitialAboutBlank::No);
++
+     begin(protect(frame->document())->url(), true, ownerDocument);
+ 
+     setEncoding("UTF-8"_s, IsEncodingUserChosen::No);
+--- a/Source/WebCore/loader/EmptyClients.h
++++ b/Source/WebCore/loader/EmptyClients.h
+@@ -76,7 +76,7 @@ class EmptyChromeClient : public ChromeClient {
+     void focusedElementChanged(Element*, LocalFrame*, FocusOptions, BroadcastFocusedElement) final { }
+     void focusedFrameChanged(Frame*) final { }
+ 
+-    RefPtr<Page> createWindow(LocalFrame&, const String&, const WindowFeatures&, const NavigationAction&) final;
++    RefPtr<Page> createWindow(LocalFrame&, const String&, const WindowFeatures&, const NavigationAction&) override;
+     void show() final { }
+ 
+     bool canRunModal() const final { return false; }
+@@ -88,22 +88,22 @@ class EmptyChromeClient : public ChromeClient {
+ 
+     void addMessageToConsole(JSC::MessageSource, JSC::MessageLevel, const String&, unsigned, unsigned, const String&) final { }
+ 
+-    bool canRunBeforeUnloadConfirmPanel() final { return false; }
+-    bool runBeforeUnloadConfirmPanel(String&&, LocalFrame&) final { return true; }
++    bool canRunBeforeUnloadConfirmPanel() override { return false; }
++    bool runBeforeUnloadConfirmPanel(String&&, LocalFrame&) override { return true; }
+ 
+     void closeWindow() final { }
+ 
+     void rootFrameAdded(const LocalFrame&) final { }
+     void rootFrameRemoved(const LocalFrame&) final { }
+ 
+-    void runJavaScriptAlert(LocalFrame&, const String&) final { }
+-    bool runJavaScriptConfirm(LocalFrame&, const String&) final { return false; }
+-    bool runJavaScriptPrompt(LocalFrame&, const String&, const String&, String&) final { return false; }
++    void runJavaScriptAlert(LocalFrame&, const String&) override { }
++    bool runJavaScriptConfirm(LocalFrame&, const String&) override { return false; }
++    bool runJavaScriptPrompt(LocalFrame&, const String&, const String&, String&) override { return false; }
+ 
+-    RefPtr<PopupMenu> createPopupMenu(PopupMenuClient&) const final;
++    RefPtr<PopupMenu> createPopupMenu(PopupMenuClient&) const override;
+     RefPtr<SearchPopupMenu> createSearchPopupMenu(PopupMenuClient&) const final;
+ 
+-    KeyboardUIMode keyboardUIMode() final { return KeyboardAccessDefault; }
++    KeyboardUIMode keyboardUIMode() override { return KeyboardAccessDefault; }
+ 
+     bool hasAccessoryMousePointingDevice() const final { return false; }
+     bool hoverSupportedByPrimaryPointingDevice() const final { return false; };
+@@ -111,10 +111,10 @@ class EmptyChromeClient : public ChromeClient {
+     std::optional<PointerCharacteristics> pointerCharacteristicsOfPrimaryPointingDevice() const final { return std::nullopt; };
+     OptionSet<PointerCharacteristics> pointerCharacteristicsOfAllAvailablePointingDevices() const final { return { }; }
+ 
+-    void invalidateRootView(const IntRect&) final { }
++    void invalidateRootView(const IntRect&) override { }
+     void invalidateContentsAndRootView(const IntRect&) override { }
+-    void invalidateContentsForSlowScroll(const IntRect&) final { }
+-    void scroll(const IntSize&, const IntRect&, const IntRect&) final { }
++    void invalidateContentsForSlowScroll(const IntRect&) override { }
++    void scroll(const IntSize&, const IntRect&, const IntRect&) override { }
+ 
+     IntPoint screenToRootView(const IntPoint& p) const final { return p; }
+     IntPoint rootViewToScreen(const IntPoint& p) const final { return p; }
+@@ -139,10 +139,10 @@ class EmptyChromeClient : public ChromeClient {
+ 
+     void exceededDatabaseQuota(LocalFrame&, const String&, DatabaseDetails) final { }
+ 
+-    RefPtr<ColorChooser> createColorChooser(ColorChooserClient&, const Color&) final;
++    RefPtr<ColorChooser> createColorChooser(ColorChooserClient&, const Color&) override;
+ 
+-    RefPtr<DataListSuggestionPicker> createDataListSuggestionPicker(DataListSuggestionsClient&) final;
+-    bool canShowDataListSuggestionLabels() const final { return false; }
++    RefPtr<DataListSuggestionPicker> createDataListSuggestionPicker(DataListSuggestionsClient&) override;
++    bool canShowDataListSuggestionLabels() const override { return false; }
+ 
+     RefPtr<DateTimeChooser> createDateTimeChooser(DateTimeChooserClient&) final;
+ 
+@@ -151,7 +151,7 @@ class EmptyChromeClient : public ChromeClient {
+ 
+     DisplayRefreshMonitorFactory* NODELETE displayRefreshMonitorFactory() const final;
+ 
+-    void NODELETE runOpenPanel(LocalFrame&, FileChooser&) final;
++    void NODELETE runOpenPanel(LocalFrame&, FileChooser&) override;
+     void NODELETE showShareSheet(ShareDataWithParsedURL&&, CompletionHandler<void(bool)>&&) final;
+     void loadIconForFiles(const Vector<String>&, FileIconLoader&) final { }
+ 
+@@ -164,10 +164,10 @@ class EmptyChromeClient : public ChromeClient {
+     void scrollContainingScrollViewsToRevealRect(const IntRect&) const final { }
+     void scrollMainFrameToRevealRect(const IntRect&) const final { }
+ 
+-    void attachRootGraphicsLayer(LocalFrame&, GraphicsLayer*) final { }
++    void attachRootGraphicsLayer(LocalFrame&, GraphicsLayer*) override { }
+     void attachViewOverlayGraphicsLayer(GraphicsLayer*) final { }
+     void setNeedsOneShotDrawingSynchronization() final { }
+-    void triggerRenderingUpdate() final { }
++    void triggerRenderingUpdate() override { }
+ 
+ #if PLATFORM(WIN)
+     void AXStartFrameLoad() final { }
+@@ -218,7 +218,7 @@ class EmptyChromeClient : public ChromeClient {
+ 
+     void wheelEventHandlersChanged(bool) final { }
+     
+-    bool isEmptyChromeClient() const final { return true; }
++    bool isEmptyChromeClient() const override { return true; }
+ 
+     void didAssociateFormControls(const Vector<Ref<Element>>&, LocalFrame&) final { }
+     bool shouldNotifyOnFormChanges() final { return false; }
+--- a/Source/WebCore/loader/EmptyFrameLoaderClient.h
++++ b/Source/WebCore/loader/EmptyFrameLoaderClient.h
+@@ -40,7 +40,7 @@ private:
+     Ref<DocumentLoader> createDocumentLoader(ResourceRequest&&, SubstituteData&&, ResourceRequest&&) override;
+     Ref<DocumentLoader> createDocumentLoader(ResourceRequest&&, SubstituteData&&) override;
+ 
+-    bool NODELETE hasWebView() const final;
++    bool NODELETE hasWebView() const override;
+ 
+     void NODELETE makeRepresentation(DocumentLoader*) final;
+ 
+@@ -55,7 +55,7 @@ private:
+     void NODELETE detachedFromParent2() final;
+     void NODELETE detachedFromParent3() final;
+ 
+-    void NODELETE convertMainResourceLoadToDownload(DocumentLoader*, const ResourceRequest&, const ResourceResponse&) final;
++    void NODELETE convertMainResourceLoadToDownload(DocumentLoader*, const ResourceRequest&, const ResourceResponse&) override;
+ 
+     void NODELETE assignIdentifierToInitialRequest(ResourceLoaderIdentifier, DocumentLoader*, const ResourceRequest&) final;
+     bool NODELETE shouldUseCredentialStorage(DocumentLoader*, ResourceLoaderIdentifier) override;
+@@ -90,19 +90,19 @@ private:
+     void NODELETE dispatchDidStartProvisionalLoad() final;
+     void NODELETE dispatchDidReceiveTitle(const StringWithDirection&) final;
+     void NODELETE dispatchDidCommitLoad(std::optional<HasInsecureContent>, std::optional<UsedLegacyTLS>, std::optional<WasPrivateRelayed>) final;
+-    void NODELETE dispatchDidFailProvisionalLoad(const ResourceError&, WillContinueLoading, WillInternallyHandleFailure) final;
+-    void NODELETE dispatchDidFailLoad(const ResourceError&) final;
++    void NODELETE dispatchDidFailProvisionalLoad(const ResourceError&, WillContinueLoading, WillInternallyHandleFailure) override;
++    void NODELETE dispatchDidFailLoad(const ResourceError&) override;
+     void NODELETE dispatchDidFinishDocumentLoad() final;
+-    void NODELETE dispatchDidFinishLoad() final;
++    void NODELETE dispatchDidFinishLoad() override;
+     void NODELETE dispatchDidReachLayoutMilestone(OptionSet<LayoutMilestone>) final;
+     void NODELETE dispatchDidReachVisuallyNonEmptyState() final;
+ 
+     LocalFrame* NODELETE dispatchCreatePage(const NavigationAction&, NewFrameOpenerPolicy, const String&) final;
+     void NODELETE dispatchShow() final;
+ 
+-    void NODELETE dispatchDecidePolicyForResponse(const ResourceResponse&, const ResourceRequest&, const String&, FramePolicyFunction&&) final;
+-    void NODELETE dispatchDecidePolicyForNewWindowAction(const NavigationAction&, const ResourceRequest&, FormState*, const String&, std::optional<HitTestResult>&&, FramePolicyFunction&&) final;
+-    void NODELETE dispatchDecidePolicyForNavigationAction(const NavigationAction&, const ResourceRequest&, const ResourceResponse& redirectResponse, FormState*, const String&, std::optional<NavigationIdentifier>, std::optional<HitTestResult>&&, bool, NavigationUpgradeToHTTPSBehavior, SandboxFlags, PolicyDecisionMode, FramePolicyFunction&&) final;
++    void NODELETE dispatchDecidePolicyForResponse(const ResourceResponse&, const ResourceRequest&, const String&, FramePolicyFunction&&) override;
++    void NODELETE dispatchDecidePolicyForNewWindowAction(const NavigationAction&, const ResourceRequest&, FormState*, const String&, std::optional<HitTestResult>&&, FramePolicyFunction&&) override;
++    void NODELETE dispatchDecidePolicyForNavigationAction(const NavigationAction&, const ResourceRequest&, const ResourceResponse& redirectResponse, FormState*, const String&, std::optional<NavigationIdentifier>, std::optional<HitTestResult>&&, bool, NavigationUpgradeToHTTPSBehavior, SandboxFlags, PolicyDecisionMode, FramePolicyFunction&&) override;
+     void NODELETE updateSandboxFlags(SandboxFlags) final;
+     void NODELETE updateOpener(std::optional<FrameIdentifier>) final;
+     void setPrinting(bool, FloatSize, FloatSize, float, AdjustViewSize) final;
+@@ -118,7 +118,7 @@ private:
+ 
+     void NODELETE setMainFrameDocumentReady(bool) final;
+ 
+-    void NODELETE startDownload(const ResourceRequest&, const String&, FromDownloadAttribute = FromDownloadAttribute::No) final;
++    void NODELETE startDownload(const ResourceRequest&, const String&, FromDownloadAttribute = FromDownloadAttribute::No) override;
+ 
+     void NODELETE willChangeTitle(DocumentLoader*) final;
+     void NODELETE didChangeTitle(DocumentLoader*) final;
+@@ -126,16 +126,16 @@ private:
+     void NODELETE willReplaceMultipartContent() final;
+     void NODELETE didReplaceMultipartContent() final;
+ 
+-    void NODELETE committedLoad(DocumentLoader*, const SharedBuffer&) final;
+-    void NODELETE finishedLoading(DocumentLoader*) final;
++    void NODELETE committedLoad(DocumentLoader*, const SharedBuffer&) override;
++    void NODELETE finishedLoading(DocumentLoader*) override;
+ 
+     void NODELETE loadStorageAccessQuirksIfNeeded() final;
+ 
+     bool NODELETE shouldFallBack(const ResourceError&) const final;
+ 
+-    bool NODELETE canHandleRequest(const ResourceRequest&) const final;
+-    bool NODELETE canShowMIMEType(const String&) const final;
+-    bool NODELETE canShowMIMETypeAsHTML(const String&) const final;
++    bool NODELETE canHandleRequest(const ResourceRequest&) const override;
++    bool NODELETE canShowMIMEType(const String&) const override;
++    bool NODELETE canShowMIMETypeAsHTML(const String&) const override;
+     bool NODELETE representationExistsForURLScheme(StringView) const final;
+     String NODELETE generatedMIMETypeForURLScheme(StringView) const final;
+ 
+@@ -155,21 +155,21 @@ private:
+ #if PLATFORM(IOS_FAMILY)
+     void didRestoreFrameHierarchyForCachedFrame() final;
+ #endif
+-    void NODELETE transitionToCommittedForNewPage(InitializingIframe) final;
++    void NODELETE transitionToCommittedForNewPage(InitializingIframe) override;
+ 
+     void NODELETE didRestoreFromBackForwardCache() final;
+ 
+     void NODELETE updateGlobalHistory() final;
+     void NODELETE updateGlobalHistoryRedirectLinks() final;
+-    ShouldGoToHistoryItem NODELETE shouldGoToHistoryItem(HistoryItem&, IsSameDocumentNavigation) const final;
++    ShouldGoToHistoryItem NODELETE shouldGoToHistoryItem(HistoryItem&, IsSameDocumentNavigation) const override;
+     bool NODELETE supportsAsyncShouldGoToHistoryItem() const final;
+     void NODELETE shouldGoToHistoryItemAsync(HistoryItem&, CompletionHandler<void(ShouldGoToHistoryItem)>&&) const final;
+     void NODELETE dispatchGoToBackForwardItemAtIndex(int steps) final;
+     void NODELETE dispatchEnqueueHistoryTraversalDelta(int delta) final;
+ 
+     void NODELETE saveViewStateToItem(HistoryItem&) final;
+-    bool NODELETE canCachePage() const final;
+-    RefPtr<LocalFrame> createFrame(const AtomString&, HTMLFrameOwnerElement&) final;
++    bool NODELETE canCachePage() const override;
++    RefPtr<LocalFrame> createFrame(const AtomString&, HTMLFrameOwnerElement&) override;
+     RefPtr<Widget> createPlugin(HTMLPlugInElement&, const URL&, const Vector<AtomString>&, const Vector<AtomString>&, const String&, bool) final;
+ 
+     ObjectContentType NODELETE objectContentType(const URL&, const String&) final;
+@@ -203,7 +203,7 @@ private:
+ 
+     void NODELETE dispatchLoadEventToOwnerElementInAnotherProcess() final;
+ 
+-    RefPtr<HistoryItem> createHistoryItemTree(bool, BackForwardItemIdentifier) const final;
++    RefPtr<HistoryItem> createHistoryItemTree(bool, BackForwardItemIdentifier) const override;
+ };
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/loader/FrameLoader.cpp
++++ b/Source/WebCore/loader/FrameLoader.cpp
+@@ -1379,7 +1379,7 @@ void FrameLoader::loadInSameDocument(URL url, RefPtr<SerializedScriptValue> stat
+         if (!document->hasRecentUserInteractionForNavigationFromJS() && !documentLoader()->triggeringAction().isRequestFromClientOrUserInput())
+             wasCreatedByJSWithoutUserInteraction = HistoryController::WasCreatedByJSWithoutUserInteraction::Yes;
+ 
+-        if (historyHandling == NavigationHistoryBehavior::Replace)
++        if (historyHandling == NavigationHistoryBehavior::Replace || m_documentLoader->isInitialAboutBlank() == IsInitialAboutBlank::Yes)
+             history().updateBackForwardListForReplaceState(nullptr, url.string(), wasCreatedByJSWithoutUserInteraction);
+         else
+             history().updateBackForwardListForFragmentScroll(wasCreatedByJSWithoutUserInteraction);
+@@ -2675,6 +2675,9 @@ void FrameLoader::transitionToCommitted(CachedPage* cachedPage)
+     if (RefPtr documentLoader = m_documentLoader)
+         documentLoader->stopLoadingPlugIns();
+ 
++    // HTML replaces the entry of the initial about:blank document a frame leaves.
++    bool leavesInitialAboutBlank = m_documentLoader && m_documentLoader->isInitialAboutBlank() == IsInitialAboutBlank::Yes;
++
+     // Setting our document loader invokes the unload event handler of our child frames.
+     // Script can do anything. If the script initiates a new load, we need to abandon the
+     // current load or the two will stomp each other.
+@@ -2726,7 +2729,7 @@ void FrameLoader::transitionToCommitted(CachedPage* cachedPage)
+         break;
+ 
+     case FrameLoadType::Standard:
+-        history().updateForStandardLoad();
++        history().updateForStandardLoad(leavesInitialAboutBlank ? HistoryController::UpdateLeavingInitialAboutBlank : HistoryController::UpdateAll);
+         if (RefPtr view = m_frame->view())
+             view->setScrollbarsSuppressed(true);
+         m_client->transitionToCommittedForNewPage(m_documentLoader && m_documentLoader->isInFinishedLoadingOfEmptyDocument() ?
+@@ -5039,7 +5042,9 @@ std::pair<RefPtr<Frame>, CreatedNewPage> createWindow(LocalFrame& openerFrame, F
+                 if (RefPtr page = frame->page(); page && isInVisibleAndActivePage(openerFrame) && openerWindow && openerWindow->hasTransientActivation())
+                     page->chrome().focus();
+             }
+-            frame->updateOpener(openerFrame);
++            // A frame is not its own opener (window.open(url, "_self")).
++            if (frame.get() != &openerFrame)
++                frame->updateOpener(openerFrame);
+             return { frame, CreatedNewPage::No };
+         }
+     }
+--- a/Source/WebCore/loader/HistoryController.cpp
++++ b/Source/WebCore/loader/HistoryController.cpp
+@@ -578,7 +578,11 @@ void HistoryController::updateForStandardLoad(HistoryUpdateType updateType)
+                     wasCreatedByJSWithoutUserInteraction = WasCreatedByJSWithoutUserInteraction::Yes;
+             }
+ #endif
+-            if (updateType != UpdateAllExceptBackForwardList)
++            // A frame's item replaces the one its initial about:blank document
++            // had under its parent's, as its first load's does.
++            if (updateType == UpdateLeavingInitialAboutBlank && !m_frame->isMainFrame())
++                createItemUnderParent();
++            else if (updateType != UpdateAllExceptBackForwardList)
+                 updateBackForwardListClippedAtTarget(true, wasCreatedByJSWithoutUserInteraction);
+ 
+             if (canRecordHistory) {
+@@ -628,17 +632,8 @@ void HistoryController::updateForRedirectWithLockedBackForwardList()
+             auto scope = protect(page->historyItemClient())->ignoreChangesForScopeDuringRedirect(m_frame);
+             updateCurrentItem();
+         }
+-    } else {
+-        RefPtr page = m_frame->page();
+-        RefPtr parentFrame = dynamicDowncast<LocalFrame>(m_frame->tree().parent());
+-        if (page && parentFrame) {
+-            if (RefPtr parentCurrentItem = parentFrame->loader().history().currentItem()) {
+-                Ref item = createItem(page->historyItemClient(), parentCurrentItem->itemID());
+-                parentCurrentItem->setChildItem(item.copyRef());
+-                protect(page->backForward())->setChildItem(parentCurrentItem->frameItemID(), WTF::move(item));
+-            }
+-        }
+-    }
++    } else
++        createItemUnderParent();
+ 
+     if (!historyURL.isEmpty() && canRecordHistory) {
+         Ref frame = m_frame.get();
+@@ -983,8 +978,13 @@ void HistoryController::recursiveSetProvisionalItem(HistoryItem& item, HistoryIt
+ // do have the content the item requests.
+ void HistoryController::recursiveGoToItem(HistoryItem& item, HistoryItem* fromItem, FrameLoadType type, ShouldTreatAsContinuingLoad shouldTreatAsContinuingLoad, ShouldRestoreFromBackForwardCache shouldRestoreFromBackForwardCache)
+ {
+-    if (!itemsAreClones(item, fromItem))
+-        return m_frame->loader().loadItem(item, fromItem, type, shouldTreatAsContinuingLoad, shouldRestoreFromBackForwardCache);
++    bool sameDocumentTraversal = false;
++    if (!itemsAreClones(item, fromItem)) {
++        sameDocumentTraversal = fromItem && fromItem->shouldDoSameDocumentNavigationTo(item);
++        m_frame->loader().loadItem(item, fromItem, type, shouldTreatAsContinuingLoad, shouldRestoreFromBackForwardCache);
++        if (!sameDocumentTraversal)
++            return;
++    }
+ 
+     // Just iterate over the rest, looking for frames to navigate.
+     for (Ref childItem : copyToVector(item.children())) {
+@@ -996,6 +996,13 @@ void HistoryController::recursiveGoToItem(HistoryItem& item, HistoryItem* fromIt
+         if (!fromChildItem)
+             continue;
+ 
++        // Below a same-document traversal, frames whose entries differ within
++        // their own documents traverse too, as in HTML. One whose entry holds
++        // another document stays: the entry may be an old copy of one the frame
++        // has since replaced (its initial about:blank document's).
++        if (sameDocumentTraversal && !itemsAreClones(childItem, fromChildItem.get()) && !fromChildItem->shouldDoSameDocumentNavigationTo(childItem))
++            continue;
++
+         if (RefPtr childFrame = dynamicDowncast<LocalFrame>(m_frame->tree().descendantByFrameID(*frameID)))
+             childFrame->loader().history().recursiveGoToItem(childItem, fromChildItem.get(), type, shouldTreatAsContinuingLoad, shouldRestoreFromBackForwardCache);
+     }
+@@ -1084,7 +1091,12 @@ void HistoryController::pushState(RefPtr<SerializedScriptValue>&& stateObject, c
+ 
+     bool shouldRestoreScrollPosition = currentItem->shouldRestoreScrollPosition();
+ 
+-    Ref topItem = frame->loader().history().createItemTree(page->historyItemClient(), frame, false, BackForwardItemIdentifier::generate());
++    // The entry holds the page's whole frame tree, the other frames' items
++    // clones of their current ones, as WebKit's HistoryController made it
++    // before its UI process completed a frame's item into one: SOS2's browser
++    // has none, and an iframe's entry of that frame alone made Back from it
++    // reload the page.
++    Ref topItem = protect(frame->rootFrame())->loader().history().createItemTree(page->historyItemClient(), frame, false, BackForwardItemIdentifier::generate());
+ 
+     RefPtr document = frame->document();
+     if (document && !document->hasRecentUserInteractionForNavigationFromJS())
+@@ -1130,8 +1142,26 @@ void HistoryController::updateBackForwardListForReplaceState(RefPtr<SerializedSc
+     currentItem->notifyChanged();
+ }
+ 
++void HistoryController::createItemUnderParent()
++{
++    RefPtr page = m_frame->page();
++    RefPtr parentFrame = dynamicDowncast<LocalFrame>(m_frame->tree().parent());
++    if (!page || !parentFrame)
++        return;
++    RefPtr parentCurrentItem = parentFrame->loader().history().currentItem();
++    if (!parentCurrentItem)
++        return;
++    Ref item = createItem(page->historyItemClient(), parentCurrentItem->itemID());
++    parentCurrentItem->setChildItem(item.copyRef());
++    protect(page->backForward())->setChildItem(parentCurrentItem->frameItemID(), WTF::move(item));
++}
++
+ void HistoryController::replaceState(RefPtr<SerializedScriptValue>&& stateObject, const String& urlString)
+ {
++    // A frame still on its initial about:blank document after a src load
++    // without a document (a 204) has no item: it gets one under its parent's.
++    if (!m_currentItem)
++        createItemUnderParent();
+     RefPtr currentItem = m_currentItem;
+     if (!currentItem)
+         return;
+--- a/Source/WebCore/loader/HistoryController.h
++++ b/Source/WebCore/loader/HistoryController.h
+@@ -50,7 +50,7 @@ class HistoryController final : public CanMakeWeakPtr<HistoryController>  {
+     WTF_MAKE_NONCOPYABLE(HistoryController);
+     WTF_DEPRECATED_MAKE_FAST_ALLOCATED_WITH_HEAP_IDENTIFIER(HistoryController, Loader);
+ public:
+-    enum HistoryUpdateType { UpdateAll, UpdateAllExceptBackForwardList };
++    enum HistoryUpdateType { UpdateAll, UpdateAllExceptBackForwardList, UpdateLeavingInitialAboutBlank };
+     enum WasCreatedByJSWithoutUserInteraction : bool { No, Yes };
+ 
+     explicit HistoryController(LocalFrame&);
+@@ -112,6 +112,7 @@ private:
+ 
+     void initializeItem(HistoryItem&, RefPtr<DocumentLoader>);
+     Ref<HistoryItem> createItem(HistoryItemClient&, BackForwardItemIdentifier);
++    void createItemUnderParent();
+     Ref<HistoryItem> createItemTree(HistoryItemClient&, LocalFrame& targetFrame, bool clipAtTarget, BackForwardItemIdentifier);
+ 
+     enum class ForNavigationAPI : bool { No, Yes };
+--- a/Source/WebCore/loader/NavigationScheduler.cpp
++++ b/Source/WebCore/loader/NavigationScheduler.cpp
+@@ -779,14 +779,7 @@ void NavigationScheduler::scheduleFormSubmission(Ref<FormSubmission>&& submissio
+     RefPtr localFrame = dynamicDowncast<LocalFrame>(m_frame.get());
+     bool duringLoad = localFrame && (!localFrame->loader().isComplete() || !localFrame->loader().stateMachine().committedFirstRealDocumentLoad());
+ 
+-    // If this is a child frame and the form submission was triggered by a script, lock the back/forward list
+-    // to match IE and Opera.
+-    // See https://bugs.webkit.org/show_bug.cgi?id=32383 for the original motivation for this.
+     LockBackForwardList lockBackForwardList = mustLockBackForwardList(protect(m_frame));
+-    if (lockBackForwardList == LockBackForwardList::No
+-        && (submission->state()->formSubmissionTrigger() == SubmittedByJavaScript && m_frame->tree().parent() && !UserGestureIndicator::processingUserGesture())) {
+-        lockBackForwardList = LockBackForwardList::Yes;
+-    }
+ 
+     bool isJavaScriptURL = submission->requestURL().protocolIsJavaScript();
+ 
+--- a/Source/WebCore/loader/SubresourceLoader.cpp
++++ b/Source/WebCore/loader/SubresourceLoader.cpp
+@@ -207,6 +207,43 @@ bool SubresourceLoader::isSubresourceLoader() const
+     return true;
+ }
+ 
++#if OS(SOS2)
++// SOS2 has no network process: the Cross-Origin-Resource-Policy checks that
++// WebKit's NetworkLoadChecker::validateResponse makes of each response and
++// redirect, of a nested navigation against its parent's embedder policy and
++// of a no-cors load against its own. WebCore checks other origins only for
++// responses from its memory cache.
++static std::optional<ResourceError> resourcePolicyError(const SubresourceLoader& loader, const ResourceResponse& response)
++{
++    RefPtr frame = loader.frame();
++    auto& options = loader.options();
++    auto& url = loader.request().url();
++    if (!frame || url.protocolIsData())
++        return std::nullopt;
++    auto& patterns = OriginAccessPatternsForWebProcess::singleton();
++    if (options.mode == FetchOptions::Mode::Navigate) {
++        RefPtr parent = dynamicDowncast<LocalFrame>(frame->tree().parent());
++        RefPtr document = parent ? parent->document() : nullptr;
++        if (!document)
++            return std::nullopt;
++        return validateCrossOriginResourcePolicy(document->crossOriginEmbedderPolicy().value, document->securityOrigin(), url, response, ForNavigation::Yes, patterns);
++    }
++    // The request's own origin, as WebKit's network process keeps it for a
++    // no-cors load: the loader's becomes opaque after a redirect to another
++    // origin, for the Origin header.
++    CachedResource* resource = loader.cachedResource();
++    RefPtr origin = resource ? resource->origin() : nullptr;
++    if (options.mode != FetchOptions::Mode::NoCors || !origin)
++        return std::nullopt;
++    auto policy = CrossOriginEmbedderPolicyValue::UnsafeNone;
++    if (options.crossOriginEmbedderPolicy)
++        policy = options.crossOriginEmbedderPolicy->value;
++    else if (RefPtr document = frame->document())
++        policy = document->crossOriginEmbedderPolicy().value;
++    return validateCrossOriginResourcePolicy(policy, *origin, url, response, ForNavigation::No, patterns);
++}
++#endif
++
+ void SubresourceLoader::willSendRequestInternal(ResourceRequest&& newRequest, const ResourceResponse& redirectResponse, CompletionHandler<void(ResourceRequest&&)>&& completionHandler)
+ {
+     Ref protectedThis { *this };
+@@ -340,6 +377,13 @@ void SubresourceLoader::willSendRequestInternal(ResourceRequest&& newRequest, co
+             return completionHandler(WTF::move(newRequest));
+         }
+ 
++#if OS(SOS2)
++        if (auto error = resourcePolicyError(*this, redirectResponse)) {
++            cancel(WTF::move(*error));
++            return completionHandler(WTF::move(newRequest));
++        }
++#endif
++
+         if (resource->isImage() && cachedResourceLoader->shouldDeferImageLoad(newRequest.url())) {
+             SUBRESOURCELOADER_RELEASE_LOG(SubResourceLoaderWillSendRequestInternalResourceLoadCancelledAfterImageBeingDeferred);
+             cancel();
+@@ -477,6 +521,13 @@ void SubresourceLoader::didReceiveResponse(ResourceResponse&& response, Completi
+         return;
+     }
+ 
++#if OS(SOS2)
++    if (auto error = resourcePolicyError(*this, response)) {
++        cancel(WTF::move(*error));
++        return;
++    }
++#endif
++
+     if (response.isRedirection()) {
+         if (options().redirect == FetchOptions::Redirect::Follow && isLocationURLFailure(response)) {
+             // Implementing https://fetch.spec.whatwg.org/#concept-http-redirect-fetch step 5
+--- a/Source/WebCore/page/LocalFrameView.cpp
++++ b/Source/WebCore/page/LocalFrameView.cpp
+@@ -2042,6 +2042,15 @@ LayoutRect LocalFrameView::layoutViewportRect() const
+     if (m_layoutViewportOverrideRect)
+         return m_layoutViewportOverrideRect.value();
+ 
++#if OS(SOS2)
++    // SOS2 turns the visual viewport off, which leaves m_layoutViewportOrigin
++    // at the document's origin. The layout viewport still moves with the page:
++    // fixed elements lay out against the scrolled rectangle
++    // (viewportConstrainedVisibleContentRect()), and intersection observers,
++    // content-visibility and scroll anchoring measure against this one.
++    if (!m_frame->settings().visualViewportEnabled())
++        return LayoutRect(scrollPositionForFixedPosition(), baseLayoutViewportSize());
++#endif
+     // Size of initial containing block, anchored at scroll position, in document coordinates (unchanged by scale factor).
+     return LayoutRect(m_layoutViewportOrigin, baseLayoutViewportSize());
+ }
+--- a/Source/WebCore/page/Navigation.cpp
++++ b/Source/WebCore/page/Navigation.cpp
+@@ -743,7 +743,8 @@ void Navigation::disposeOfForwardEntriesInParents(BackForwardItemIdentifier item
+ 
+ void Navigation::recursivelyDisposeOfForwardEntriesInParents(BackForwardItemIdentifier itemID, LocalFrame* navigatedFrame)
+ {
+-    if (frame() == navigatedFrame)
++    RefPtr frame = this->frame();
++    if (!frame || frame == navigatedFrame)
+         return;
+ 
+     std::optional<size_t> index;
+@@ -757,13 +758,19 @@ void Navigation::recursivelyDisposeOfForwardEntriesInParents(BackForwardItemIden
+     if (!index)
+         return;
+ 
++    // The entries leave the list, and the frames below are taken, before the
++    // dispose events: an event's script may remove a frame, this one too, and
++    // the walk went on to read the frame it had lost. A frame removed is left
++    // out of the rest of the walk.
++    Vector<Ref<NavigationHistoryEntry>> disposedEntries;
+     for (size_t i = *index + 1; i < m_entries.size(); i++)
+-        Ref { m_entries[i] }->dispatchDisposeEvent();
++        disposedEntries.append(m_entries[i]);
+ 
+     m_currentEntryIndex = index;
+     m_entries.resize(*m_currentEntryIndex + 1);
+ 
+-    for (RefPtr child = frame()->tree().firstChild(); child; child = child->tree().nextSibling()) {
++    Vector<Ref<Navigation>> children;
++    for (RefPtr child = frame->tree().firstChild(); child; child = child->tree().nextSibling()) {
+         RefPtr localChild = dynamicDowncast<LocalFrame>(child.get());
+         if (!localChild)
+             continue;
+@@ -772,8 +779,14 @@ void Navigation::recursivelyDisposeOfForwardEntriesInParents(BackForwardItemIden
+         if (!window)
+             continue;
+ 
+-        protect(window->navigation())->recursivelyDisposeOfForwardEntriesInParents(itemID, navigatedFrame);
++        children.append(window->navigation());
+     }
++
++    for (auto& disposedEntry : disposedEntries)
++        disposedEntry->dispatchDisposeEvent();
++
++    for (auto& child : children)
++        child->recursivelyDisposeOfForwardEntriesInParents(itemID, navigatedFrame);
+ }
+ 
+ // https://html.spec.whatwg.org/multipage/nav-history-apis.html#update-the-navigation-api-entries-for-a-same-document-navigation

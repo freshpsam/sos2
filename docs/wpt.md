@@ -11,12 +11,12 @@ loses.
 ```sh
 make wpt-fetch          # once: the pinned checkout (about 130 MB) and its manifests
 make engine ARCH=x64    # the engine the runs use
-make wpt                # the default set on x64, four SOS2s at a time: about 1½ hours
+make wpt                # the default set on x64, four SOS2s at a time: about 2⅓ hours
 ```
 
 | `make wpt` | `tools/wpt.py run` | Effect |
 | --- | --- | --- |
-| `WPT_PATHS='dom css/css-grid'` | `--paths` | Directories or files of the checkout, or `all`: every test not skipped (about 29,000) |
+| `WPT_PATHS='dom css/css-grid'` | `--paths` | Directories or files of the checkout, or `all`: every test not skipped (about 35,500) |
 | `WPT_ARCH=arm32` | `--arch` | Another system (`arm32` or `arm64`) and its engine; the emulated ARM systems run several times slower |
 | `WPT_JOBS=N` | `--jobs` | N SOS2s at a time (default 4), each in QEMU with four CPUs and 2 GiB |
 | `WPT_UPDATE=1` | `--update` | Record the run as the baseline, `tools/wpt/expected-ARCH.txt`, and in the tables below |
@@ -33,44 +33,56 @@ each changed test's `path status passed/total` line before and after.
 
 A run splits its tests into `WPT_JOBS` shards. Shard *k* is one SOS2 in
 QEMU, RAM-only and without a display, and a WPT server on the host's
-loopback at HTTP port 8000 + 10 *k*. The servers run on the system's
+loopback at HTTP ports 8000 + 10 *k* and the next. The servers run on the system's
 Python; some handlers need its `cryptography` and PyYAML. A run needs its
 ports free, so only one runs at a time. Stopping it (Ctrl-C, `kill`, a
 closed terminal) stops its QEMUs and servers.
 
 - The boot argument `sos2.open=` (`kernel/protection/page_host.c`) opens
-  the runner page, `/sos2/next.py?start`, once the network is up.
+  the runner page at `tools/wpt/home.html`, on the second HTTP port (an
+  origin no test's page has), once the network is up. It is the first
+  entry of the page's session history and goes on to `next.py`.
 - `sos2.test-host=10.0.2.2` (`kernel/net/network.c`) resolves every name
   under `.test` to the host, so `web-platform.test`, its subdomains and
   `not-web-platform.test` all reach the server, and cross-origin tests
   work.
 - `tools/wpt/next.py` sends the page to the next test. Tests run top-level,
-  as SOS2 opens no windows; those flagged `www` run on
-  `www.web-platform.test`.
+  one after another in the same page, each starting with two history
+  entries, `home.html`'s and its own; those flagged `www` run on
+  `www.web-platform.test`. A window a test opens is a page of its own on
+  SOS2's desktop, which reports nothing, and the script gets no window back.
 - SOS2's hook, `tools/wpt/testharnessreport.js`, replaces WPT's and, like
   it, is cached for an hour. It multiplies timeouts by 1 on x64 (KVM) and 5 on
-  the emulated ARM systems, posts the results to
-  `tools/wpt/result.py` (or, when `connect-src` blocks that, to `next.py`
-  as a form) and moves on to `next.py`.
+  the emulated ARM systems, posts the results to `tools/wpt/result.py` and
+  moves on to `back.py` (or, when `connect-src` blocks the post, sends them
+  there as a form). That page goes back to `home.html`, whose next move
+  drops the test's entries and the pages kept for them. A test that leaves
+  50 entries, all a session history keeps, has pushed `home.html` out: the
+  page stays, and the run starts SOS2 again.
 - When a page's process ends, `sos2.open` reopens the runner page, which
   records the test as CRASH. A test that reports nothing within its timeout
   plus 30 s is recorded as TIMEOUT, and one whose QEMU exits as CRASH;
-  either way the run starts SOS2 again, from the next test.
+  either way the run starts SOS2 again, from the next test. A page that
+  leaves its test without results, going back past its first entry say, ends
+  the test as ERROR.
 
 ## What runs
 
 | Skipped | Why |
 | --- | --- |
 | Reftests and manual tests | Only testharness tests run |
-| Tests flagged `https`, `h2`, `serviceworker` or `serviceworker-module`, in the file name (`.https.`) or the query (`?wpt_flags=h2`) | They need TLS, and SOS2's certificate store lacks WPT's test authority |
+| Tests flagged `h2`, in the file name (`.h2.`) or the query (`?wpt_flags=h2`) | WPT's HTTP/2 server stays off |
 | Tests that use `testdriver.js` | It drives input through WebDriver, which SOS2 lacks |
 | `jsshell` and `pac` tests | Not pages: they are for JavaScript shells, or run behind a proxy auto-config script |
 | `encoding/legacy-mb-*` | Each is a long test of one legacy multi-byte character set |
 
-The WebSocket tests' `?wss` variants still run (their pages are plain HTTP)
-and time out.
+Tests flagged `https` (`.https.` in the name), and those that run in a
+service worker (`serviceworker`), run over TLS, on the shard's own TLS port:
+the run's copy of the engine bundle, `build/wpt/engine-ARCH.bundle`, adds
+WPT's test authority (`tools/certs/cacert.pem` in the checkout) to the roots
+the browser trusts, which no page or setting can change.
 
-The default set (`DEFAULT_PATHS` in `tools/wpt.py`), about 13,000 tests, is
+The default set (`DEFAULT_PATHS` in `tools/wpt.py`), about 18,500 tests, is
 the platform SOS2's pages use:
 
 - **DOM:** dom, domparsing, shadow-dom, custom-elements, selection.
@@ -88,9 +100,12 @@ the platform SOS2's pages use:
   resize-observer, uievents, navigation-api, trusted-types, permissions,
   media-capabilities, visual-viewport, screen-wake-lock, fullscreen,
   loading.
-
-SOS2 has no WebSocket ([Architecture](architecture.md)); its tests stay in
-the set, failing, to show it.
+- **Browsing, media and more:** html/browsers/history,
+  html/browsers/browsing-the-web, html/browsers/the-window-object,
+  html/browsers/windows, html/canvas/offscreen, secure-contexts,
+  WebCryptoAPI, webaudio, webcodecs, mediasession, notifications, storage,
+  fs, service-workers, screen-orientation, clipboard-apis, wasm/jsapi,
+  wasm/webapi, gamepad.
 
 ## Moving the pin
 
@@ -121,47 +136,47 @@ nothing, so SOS2 is restarted):
 | `html/syntax/parsing/foster-parenting-moved-table.window.html` | Stall | |
 | `mathml/relations/html5-tree/a-rel-policy.html` and `href-navigation.html` | Stall | MathML `_blank` links |
 | `navigation-api/navigate-event/navigate-anchor-download.html` | Stall | |
-| `custom-elements/registries/adoption-before-upgrade.window.html` | Crash | A WebKit 2.54.3 bug |
-| `dom/xpath-evaluation-detached-nodes.html` | Crash | A WebKit 2.54.3 bug |
-| `html/syntax/parsing/adoption-agency-reparenting-shadow-cycle.html` and `custom-element-reparenting-shadow-cycle.html` | Crash | WebKit 2.54.3 bugs in the HTML parser's shadow-crossing cycles |
-| WebSockets over TLS, lazily loaded audio and video | Timeout | They wait for what SOS2 lacks instead of failing |
+| `custom-elements/registries/adoption-before-upgrade.window.html` | Crash | A WebKit 2.54.4 bug |
+| `dom/xpath-evaluation-detached-nodes.html` | Crash | A WebKit 2.54.4 bug |
+| `html/syntax/parsing/adoption-agency-reparenting-shadow-cycle.html` and `custom-element-reparenting-shadow-cycle.html` | Crash | WebKit 2.54.4 bugs in the HTML parser's shadow-crossing cycles |
 
 <!-- wpt-results: begin (tools/wpt.py run --update) -->
 
-2026-12-09, x64, WPT 742664426f10 (merge_pr_65919): 13042 tests, 12161 OK, 772 TIMEOUT, 104 ERROR, 5 CRASH; 355815 of 381013 subtests pass (93.4%).
+2026-12-10, x64, WPT 742664426f10 (merge_pr_65919): 18505 tests, 17504 OK, 822 TIMEOUT, 175 ERROR, 4 CRASH; 437592 of 489650 subtests pass (89.4%).
 
 | Area | Tests | Harness OK | Subtests passing |
 | --- | ---: | ---: | ---: |
-| dom | 700 | 694 | 64513 / 66443 (97.1%) |
+| dom | 703 | 701 | 65451 / 66945 (97.8%) |
 | domparsing | 98 | 98 | 807 / 3764 (21.4%) |
-| shadow-dom | 187 | 185 | 8790 / 8885 (98.9%) |
-| custom-elements | 214 | 211 | 3885 / 4865 (79.9%) |
+| shadow-dom | 187 | 185 | 8792 / 8885 (99.0%) |
+| custom-elements | 214 | 211 | 3889 / 4869 (79.9%) |
 | selection | 134 | 133 | 34208 / 34330 (99.6%) |
-| html/dom | 254 | 241 | 64307 / 66298 (97.0%) |
-| html/semantics | 2252 | 2019 | 13875 / 16728 (82.9%) |
+| html/dom | 258 | 245 | 70280 / 72474 (97.0%) |
+| html/semantics | 2265 | 2081 | 14215 / 16852 (84.4%) |
 | html/syntax | 406 | 403 | 8645 / 9004 (96.0%) |
-| html/webappapis | 352 | 336 | 3198 / 3349 (95.5%) |
-| html/cross-origin-opener-policy | 5 | 0 | 0 / 10 (0.0%) |
-| html/cross-origin-embedder-policy | 7 | 2 | 2 / 12 (16.7%) |
+| html/webappapis | 364 | 353 | 3271 / 3676 (89.0%) |
+| html/cross-origin-opener-policy | 164 | 3 | 8 / 658 (1.2%) |
+| html/cross-origin-embedder-policy | 109 | 64 | 292 / 551 (53.0%) |
 | url | 79 | 79 | 12344 / 12549 (98.4%) |
-| encoding | 120 | 113 | 23116 / 23967 (96.4%) |
-| fetch/api | 404 | 400 | 5200 / 5753 (90.4%) |
-| xhr | 439 | 433 | 2157 / 2324 (92.8%) |
-| streams | 234 | 229 | 4278 / 4379 (97.7%) |
-| FileAPI | 106 | 104 | 1544 / 1604 (96.3%) |
-| compression | 57 | 57 | 699 / 957 (73.0%) |
-| webstorage | 53 | 43 | 1271 / 1290 (98.5%) |
-| eventsource | 107 | 107 | 148 / 154 (96.1%) |
-| websockets | 555 | 292 | 767 / 1503 (51.0%) |
-| IndexedDB | 629 | 617 | 4426 / 4524 (97.8%) |
-| beacon | 8 | 8 | 46 / 46 (100.0%) |
-| clear-site-data | 3 | 2 | 4 / 10 (40.0%) |
+| encoding | 137 | 130 | 23860 / 24273 (98.3%) |
+| fetch/api | 518 | 512 | 7455 / 7779 (95.8%) |
+| fetch/cross-origin-resource-policy | 16 | 16 | 106 / 107 (99.1%) |
+| xhr | 440 | 434 | 2202 / 2334 (94.3%) |
+| streams | 308 | 303 | 5685 / 5805 (97.9%) |
+| FileAPI | 113 | 107 | 1561 / 1645 (94.9%) |
+| compression | 78 | 78 | 1284 / 1316 (97.6%) |
+| webstorage | 54 | 44 | 1272 / 1291 (98.5%) |
+| eventsource | 109 | 109 | 151 / 157 (96.2%) |
+| websockets | 585 | 571 | 1140 / 1631 (69.9%) |
+| IndexedDB | 819 | 814 | 5858 / 5884 (99.6%) |
+| beacon | 17 | 17 | 102 / 102 (100.0%) |
+| clear-site-data | 11 | 11 | 21 / 28 (75.0%) |
 | css/cssom | 275 | 275 | 4277 / 4470 (95.7%) |
-| css/selectors | 400 | 391 | 5821 / 5996 (97.1%) |
+| css/selectors | 400 | 399 | 5838 / 5996 (97.4%) |
 | css/css-values | 297 | 296 | 6826 / 10481 (65.1%) |
 | css/css-variables | 65 | 65 | 511 / 594 (86.0%) |
-| css/css-cascade | 107 | 107 | 1639 / 1677 (97.7%) |
-| css/css-color | 72 | 72 | 11802 / 12775 (92.4%) |
+| css/css-cascade | 107 | 107 | 1644 / 1682 (97.7%) |
+| css/css-color | 72 | 72 | 11848 / 12775 (92.7%) |
 | css/css-fonts | 179 | 178 | 8260 / 8728 (94.6%) |
 | css/css-flexbox | 391 | 391 | 4683 / 4933 (94.9%) |
 | css/css-grid | 777 | 777 | 14998 / 16047 (93.5%) |
@@ -169,67 +184,86 @@ nothing, so SOS2 is restarted):
 | css/css-animations | 135 | 134 | 1388 / 1451 (95.7%) |
 | css/css-transitions | 127 | 127 | 3337 / 3442 (96.9%) |
 | css/css-scrollbars | 25 | 25 | 55 / 83 (66.3%) |
-| web-animations | 141 | 141 | 4061 / 4232 (96.0%) |
-| svg | 819 | 766 | 14246 / 15860 (89.8%) |
+| web-animations | 141 | 141 | 4062 / 4232 (96.0%) |
+| svg | 819 | 806 | 14702 / 15863 (92.7%) |
 | mathml | 214 | 212 | 3599 / 4261 (84.5%) |
-| workers | 314 | 301 | 1443 / 1539 (93.8%) |
-| webmessaging | 164 | 148 | 245 / 309 (79.3%) |
-| hr-time | 14 | 14 | 117 / 120 (97.5%) |
-| intersection-observer | 162 | 156 | 349 / 452 (77.2%) |
+| workers | 339 | 327 | 1508 / 1598 (94.4%) |
+| webmessaging | 167 | 150 | 250 / 318 (78.6%) |
+| hr-time | 22 | 20 | 151 / 164 (92.1%) |
+| intersection-observer | 162 | 157 | 349 / 452 (77.2%) |
 | resize-observer | 37 | 36 | 119 / 134 (88.8%) |
 | uievents | 17 | 17 | 271 / 278 (97.5%) |
-| navigation-api | 504 | 353 | 148 / 574 (25.8%) |
-| trusted-types | 228 | 204 | 3486 / 3643 (95.7%) |
-| permissions | 9 | 9 | 167 / 172 (97.1%) |
-| media-capabilities | 11 | 9 | 237 / 287 (82.6%) |
+| navigation-api | 516 | 472 | 478 / 591 (80.9%) |
+| trusted-types | 248 | 218 | 3548 / 3725 (95.2%) |
+| permissions | 12 | 12 | 195 / 200 (97.5%) |
+| media-capabilities | 12 | 10 | 243 / 308 (78.9%) |
 | visual-viewport | 17 | 16 | 13 / 32 (40.6%) |
-| screen-wake-lock | 3 | 3 | 2 / 3 (66.7%) |
+| screen-wake-lock | 8 | 8 | 38 / 52 (73.1%) |
 | fullscreen | 19 | 16 | 126 / 154 (81.8%) |
 | loading | 7 | 7 | 7 / 7 (100.0%) |
+| html/browsers/history | 141 | 108 | 436 / 516 (84.5%) |
+| html/browsers/browsing-the-web | 342 | 217 | 345 / 588 (58.7%) |
+| html/browsers/the-window-object | 103 | 59 | 483 / 885 (54.6%) |
+| html/browsers/windows | 53 | 26 | 58 / 123 (47.2%) |
+| html/canvas/offscreen | 2119 | 2114 | 2093 / 2563 (81.7%) |
+| secure-contexts | 13 | 6 | 59 / 76 (77.6%) |
+| WebCryptoAPI | 340 | 338 | 48088 / 70600 (68.1%) |
+| webaudio | 345 | 333 | 5485 / 5867 (93.5%) |
+| webcodecs | 360 | 319 | 1493 / 3830 (39.0%) |
+| mediasession | 8 | 8 | 91 / 126 (72.2%) |
+| notifications | 21 | 12 | 145 / 297 (48.8%) |
+| storage | 56 | 51 | 155 / 482 (32.2%) |
+| fs | 103 | 91 | 743 / 1107 (67.1%) |
+| service-workers | 327 | 290 | 2721 / 3249 (83.7%) |
+| screen-orientation | 2 | 2 | 20 / 27 (74.1%) |
+| clipboard-apis | 7 | 6 | 97 / 110 (88.2%) |
+| wasm/jsapi | 170 | 162 | 2359 / 2543 (92.8%) |
+| wasm/webapi | 87 | 75 | 1062 / 1078 (98.5%) |
+| gamepad | 6 | 5 | 84 / 92 (91.3%) |
 
 The web features with the most tests run ([web-features](https://github.com/web-platform-dx/web-features) IDs):
 
 | Feature | Tests | Subtests passing |
 | --- | ---: | ---: |
-| indexeddb | 623 | 4264 / 4362 (97.8%) |
+| offscreen-canvas | 1134 | 1151 / 1561 (73.7%) |
+| indexeddb | 811 | 5642 / 5668 (99.5%) |
+| websockets | 585 | 1140 / 1631 (69.9%) |
 | grid | 574 | 9059 / 9267 (97.8%) |
-| websockets | 555 | 767 / 1503 (51.0%) |
-| navigation | 498 | 147 / 555 (26.5%) |
-| xhr | 439 | 2157 / 2324 (92.8%) |
+| navigation | 510 | 459 / 572 (80.2%) |
+| fetch | 497 | 6573 / 6772 (97.1%) |
+| xhr | 440 | 2202 / 2334 (94.3%) |
 | flexbox | 391 | 4683 / 4933 (94.9%) |
-| fetch | 386 | 4936 / 5438 (90.8%) |
-| smil-svg-animations | 304 | 83 / 388 (21.4%) |
+| webcodecs | 360 | 1493 / 3830 (39.0%) |
+| web-cryptography | 340 | 48088 / 70600 (68.1%) |
+| service-workers | 324 | 2703 / 3230 (83.7%) |
+| smil-svg-animations | 304 | 291 / 388 (75.0%) |
 | script | 299 | 1936 / 1978 (97.9%) |
-| trusted-types | 228 | 3486 / 3643 (95.7%) |
+| trusted-types | 248 | 3548 / 3725 (95.2%) |
+| web-audio | 241 | 4117 / 4306 (95.6%) |
+| streams | 223 | 4222 / 4251 (99.3%) |
 | mathml | 218 | 3619 / 4281 (84.5%) |
-| streams | 169 | 3176 / 3199 (99.3%) |
 | selectors | 156 | 2062 / 2141 (96.3%) |
-| dedicated-workers | 148 | 478 / 484 (98.8%) |
-| document-write | 147 | 261 / 284 (91.9%) |
-| web-animations | 141 | 4061 / 4232 (96.0%) |
-| js-modules | 138 | 375 / 440 (85.2%) |
-| text-encoding | 120 | 23116 / 23967 (96.4%) |
+| dedicated-workers | 151 | 485 / 488 (99.4%) |
+| document-write | 147 | 271 / 284 (95.4%) |
+| js-modules | 144 | 395 / 457 (86.4%) |
+| wasm | 142 | 3131 / 3197 (97.9%) |
+| web-animations | 141 | 4062 / 4232 (96.0%) |
+| text-encoding | 137 | 23860 / 24273 (98.3%) |
 | animations-css | 119 | 1202 / 1261 (95.3%) |
+| history | 115 | 218 / 299 (72.9%) |
 | intersection-observer | 115 | 332 / 364 (91.2%) |
 | masonry | 114 | 2229 / 2962 (75.3%) |
 | selection-api | 114 | 33922 / 34002 (99.8%) |
-| server-sent-events | 107 | 148 / 154 (96.1%) |
+| file | 113 | 1561 / 1645 (94.9%) |
+| canvas-roundrect | 112 | 112 / 112 (100.0%) |
+| server-sent-events | 109 | 151 / 157 (96.2%) |
+| postmessage | 107 | 169 / 174 (97.1%) |
 | transitions | 107 | 2610 / 2673 (97.6%) |
-| file | 106 | 1544 / 1604 (96.3%) |
-| postmessage | 105 | 169 / 172 (98.3%) |
-| text-tracks | 101 | 163 / 222 (73.4%) |
-| events | 99 | 673 / 713 (94.4%) |
+| events | 101 | 942 / 993 (94.9%) |
+| text-tracks | 101 | 177 / 222 (79.7%) |
+| window | 97 | 481 / 876 (54.9%) |
 | autonomous-custom-elements | 88 | 3102 / 3358 (92.4%) |
+| compression-streams | 78 | 1284 / 1316 (97.6%) |
 | form | 78 | 682 / 714 (95.5%) |
-| transforms2d | 77 | 4672 / 4782 (97.7%) |
-| url | 77 | 12328 / 12533 (98.4%) |
-| template-for | 73 | 20 / 581 (3.4%) |
-| loading-lazy | 72 | 65 / 87 (74.7%) |
-| iframe-sandbox | 69 | 56 / 99 (56.6%) |
-| canvas | 68 | 118 / 140 (84.3%) |
-| custom-properties | 65 | 511 / 594 (86.0%) |
-| blocking-render | 60 | 98 / 113 (86.7%) |
-| move-before | 60 | 3 / 174 (1.7%) |
-| shared-workers | 60 | 205 / 220 (93.2%) |
 
 <!-- wpt-results: end -->

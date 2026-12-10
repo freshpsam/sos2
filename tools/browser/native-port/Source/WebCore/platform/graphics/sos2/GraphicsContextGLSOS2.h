@@ -23,6 +23,9 @@ public:
     bool copyTextureFromVideoFrame(VideoFrame&, PlatformGLObject, GCGLenum, GCGLint, GCGLenum, GCGLenum, GCGLenum, bool, bool) final { return false; }
 #endif
     RefPtr<PixelBuffer> readCompositedResults() final;
+#if ENABLE(MEDIA_STREAM) || ENABLE(WEB_CODECS)
+    RefPtr<VideoFrame> surfaceBufferToVideoFrame(SurfaceBuffer) final;
+#endif
     bool reshapeDrawingBuffer() final;
     void prepareForDisplay() final;
 

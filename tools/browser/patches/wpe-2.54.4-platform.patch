@@ -11,19 +11,40 @@ own files).
   generic RunLoop tells when it next has work (at once while dispatched
   functions wait, else when its earliest timer is due): the browser's page
   loop waits for SOS2's events itself and sleeps no longer than that.
+  Workers' threads run theirs each turn of their loop, as on Windows:
+  JavaScriptCore's timers there (the deferred work that ends WebAssembly's
+  asynchronous compilations, the GC's) never fired, so compileStreaming()
+  never settled in a worker.
+  A red-black tree's removed node keeps no links: they are CheckedPtrs, and
+  a timer the generic RunLoop stopped kept pointing at its former
+  children, so deleting one of their timers ended the page when the
+  stopped timer started again or was deleted (a media player paused, then
+  torn down).
 - bmalloc: zeroing through MADV_DONTNEED (SOS2's mmap never replaces a
   mapping), libpas's assertion macro and its pair helpers on 32-bit x86 as
   on ARM32 (GCC has no 128-bit integer there; libpas runs on 64-bit
   systems only).
 - JavaScriptCore: cache maintenance for the 64-bit JITs, LLInt's global
   addresses as static code, x64's AVX only where SOS2 saves its state, and
-  JIT headers that compile without WebAssembly's.
+  JIT headers that compile without WebAssembly's. WebAssembly runs in its
+  in-place interpreter without FTL: B3 conversions only where B3 is built,
+  and memories bounds-checked where no machine context reaches a fault
+  handler.
 - x64's engine is static and linked far above 4 GiB, where a call to an
   undefined weak TLS init function cannot reach address 0: the one
   thread_local WebCore reads across files is constinit.
 - WebCore: the media engine's registration (platform/graphics/sos2), no
-  accelerated filters, and declarations a port without accessibility,
-  WebCrypto keys, a pasteboard or shared memory needs.
+  accelerated filters, and declarations a port without accessibility, a
+  pasteboard or shared memory needs. Canvases make
+  WebCodecs VideoFrames through the port's VideoFrame, as Cocoa's and
+  GStreamer's do, and the codec fallbacks compile.
+- Web Crypto: EC and RSA keys hold what the port's Mbed TLS backend
+  (crypto/sos2) works from, and the generic Ed25519, X25519 and OKP key
+  code and RSA-PSS's guard give way to it, as to Cocoa's and GCrypt's.
+- WebCodecs: the port's frames (VideoFrameSOS2, FFmpeg's or Skia's pixels)
+  stand in for the generic VideoFrame stubs and give their pixel format
+  themselves; audio decoders and raw audio data come from the port
+  (WebCodecsSOS2.cpp), as from Cocoa's and GStreamer's code.
 
 --- a/Source/JavaScriptCore/assembler/ARM64Assembler.h
 +++ b/Source/JavaScriptCore/assembler/ARM64Assembler.h
@@ -168,6 +189,77 @@ own files).
  #include "Debugger.h"
  #include "EvalCodeBlock.h"
  #include "FunctionCodeBlock.h"
+--- a/Source/JavaScriptCore/wasm/WasmAddressType.cpp
++++ b/Source/JavaScriptCore/wasm/WasmAddressType.cpp
+@@ -52,7 +52,7 @@ AddressType::AddressType(TypeKind typeKind)
+     }
+ }
+ 
+-#if !PLATFORM(PLAYSTATION) && ENABLE(JIT)
++#if !PLATFORM(PLAYSTATION) && ENABLE(B3_JIT)
+ AddressType::AddressType(B3::Type type)
+ {
+     switch (type.kind()) {
+@@ -92,7 +92,7 @@ Wasm::Type AddressType::asWasmType() const
+     RELEASE_ASSERT_NOT_REACHED(invalidAddressTypeConversion);
+ }
+ 
+-#if !PLATFORM(PLAYSTATION) && ENABLE(JIT)
++#if !PLATFORM(PLAYSTATION) && ENABLE(B3_JIT)
+ B3::TypeKind AddressType::asB3TypeKind() const
+ {
+     switch (m_type) {
+--- a/Source/JavaScriptCore/wasm/WasmAddressType.h
++++ b/Source/JavaScriptCore/wasm/WasmAddressType.h
+@@ -46,7 +46,7 @@ public:
+     AddressType() = default;
+     AddressType(TypeKind);
+     AddressType(AddressType::Kind);
+-#if !PLATFORM(PLAYSTATION) && ENABLE(JIT)
++#if !PLATFORM(PLAYSTATION) && ENABLE(B3_JIT)
+     AddressType(B3::Type);
+ #endif
+     explicit AddressType(bool is64bit);
+--- a/Source/JavaScriptCore/wasm/WasmFaultSignalHandler.cpp
++++ b/Source/JavaScriptCore/wasm/WasmFaultSignalHandler.cpp
+@@ -60,6 +60,7 @@ static constexpr bool verbose = false;
+ }
+ }
+ 
++#if HAVE(MACHINE_CONTEXT)
+ static SignalAction trapHandler(Signal signal, SigInfo& sigInfo, PlatformRegisters& context)
+ {
+     RELEASE_ASSERT(signal == Signal::AccessFault);
+@@ -129,6 +130,7 @@ static SignalAction trapHandler(Signal signal, SigInfo& sigInfo, PlatformRegiste
+     }
+     return SignalAction::NotHandled;
+ }
++#endif // HAVE(MACHINE_CONTEXT)
+ 
+ void activateSignalingMemory()
+ {
+@@ -140,7 +142,9 @@ void activateSignalingMemory()
+         if (!Options::useWasmFaultSignalHandler())
+             return;
+ 
++#if HAVE(MACHINE_CONTEXT)
+         activateSignalHandlersFor(Signal::AccessFault);
++#endif
+     });
+ }
+ 
+@@ -157,9 +161,11 @@ void prepareSignalingMemory()
+ #if CPU(ARM64E) && HAVE(HARDENED_MACH_EXCEPTIONS)
+         presignedTrampoline = g_wtfConfig.signalHandlers.presignReturnPCForHandler(LLInt::getCodePtr<NoPtrTag>(wasm_throw_from_fault_handler_trampoline_reg_instance));
+ #endif
++#if HAVE(MACHINE_CONTEXT)
+         addSignalHandler(Signal::AccessFault, [] (Signal signal, SigInfo& sigInfo, PlatformRegisters& ucontext) {
+             return trapHandler(signal, sigInfo, ucontext);
+         });
++#endif
+     });
+ }
+ 
 --- a/Source/ThirdParty/ANGLE/include/EGL/eglplatform.h
 +++ b/Source/ThirdParty/ANGLE/include/EGL/eglplatform.h
 @@ -139,7 +139,7 @@ typedef void              *EGLNativeDisplayType;
@@ -423,6 +515,20 @@ own files).
  #elif OS(UNIX)
      ssize_t amountRead = 0;
      while (static_cast<size_t>(amountRead) < buffer.size()) {
+--- a/Source/WTF/wtf/RedBlackTree.h
++++ b/Source/WTF/wtf/RedBlackTree.h
+@@ -286,6 +286,11 @@ public:
+         } else if (y->color() == Black)
+             removeFixup(x, xParent);
+ 
++        // The removed node keeps no links. They are CheckedPtrs: one left
++        // pointing at a former child that is deleted while this node is out
++        // of the tree (a timer the generic RunLoop stopped, say) ends the
++        // process when this node is inserted again or deleted.
++        z->reset();
+         return z;
+     }
+     
 --- a/Source/WTF/wtf/RunLoop.h
 +++ b/Source/WTF/wtf/RunLoop.h
 @@ -146,6 +146,14 @@ public:
@@ -771,6 +877,50 @@ own files).
      RefPtr<AccessibilityObjectWrapper> m_wrapper;
  #elif USE(ATSPI)
      RefPtr<AccessibilityObjectAtspi> m_wrapper;
+--- a/Source/WebCore/crypto/algorithms/CryptoAlgorithmEd25519.cpp
++++ b/Source/WebCore/crypto/algorithms/CryptoAlgorithmEd25519.cpp
+@@ -35,7 +35,7 @@
+ 
+ namespace WebCore {
+ 
+-#if !PLATFORM(COCOA) && !USE(GCRYPT)
++#if !PLATFORM(COCOA) && !USE(GCRYPT) && !OS(SOS2)
+ ExceptionOr<Vector<uint8_t>> CryptoAlgorithmEd25519::platformSign(const CryptoKeyOKP&, const Vector<uint8_t>&)
+ {
+     ASSERT_NOT_REACHED();
+--- a/Source/WebCore/crypto/algorithms/CryptoAlgorithmRSA_PSS.cpp
++++ b/Source/WebCore/crypto/algorithms/CryptoAlgorithmRSA_PSS.cpp
+@@ -26,7 +26,7 @@
+ #include "config.h"
+ #include "CryptoAlgorithmRSA_PSS.h"
+ 
+-#if HAVE(RSA_PSS)
++#if HAVE(RSA_PSS) || OS(SOS2)
+ 
+ #include "CryptoAlgorithmRsaHashedImportParams.h"
+ #include "CryptoAlgorithmRsaHashedKeyGenParams.h"
+--- a/Source/WebCore/crypto/algorithms/CryptoAlgorithmRSA_PSS.h
++++ b/Source/WebCore/crypto/algorithms/CryptoAlgorithmRSA_PSS.h
+@@ -27,7 +27,7 @@
+ 
+ #include "CryptoAlgorithm.h"
+ 
+-#if HAVE(RSA_PSS)
++#if HAVE(RSA_PSS) || OS(SOS2)
+ 
+ namespace WebCore {
+ 
+--- a/Source/WebCore/crypto/algorithms/CryptoAlgorithmX25519.cpp
++++ b/Source/WebCore/crypto/algorithms/CryptoAlgorithmX25519.cpp
+@@ -58,7 +58,7 @@ void CryptoAlgorithmX25519::generateKey(const CryptoAlgorithmParameters&, bool e
+     callback(WTF::move(pair));
+ }
+ 
+-#if !PLATFORM(COCOA) && !USE(GCRYPT)
++#if !PLATFORM(COCOA) && !USE(GCRYPT) && !OS(SOS2)
+ std::optional<Vector<uint8_t>> CryptoAlgorithmX25519::platformDeriveBits(const CryptoKeyOKP&, const CryptoKeyOKP&)
+ {
+     return std::nullopt;
 --- a/Source/WebCore/crypto/keys/CryptoKeyEC.h
 +++ b/Source/WebCore/crypto/keys/CryptoKeyEC.h
 @@ -57,6 +57,10 @@ using PlatformECKeyContainer = WebCore::EvpPKeyPtr;
@@ -778,22 +928,34 @@ own files).
  
  struct JsonWebKey;
 +#if OS(SOS2)
-+// No native asymmetric-key backend is registered in the initial port.
-+using PlatformECKeyContainer = std::nullptr_t;
++// The uncompressed public point (04 || X || Y), then the private scalar d for private keys.
++using PlatformECKeyContainer = Vector<uint8_t>;
 +#endif
  template<typename> class ExceptionOr;
  
  class CryptoKeyEC final : public CryptoKey {
+--- a/Source/WebCore/crypto/keys/CryptoKeyOKP.cpp
++++ b/Source/WebCore/crypto/keys/CryptoKeyOKP.cpp
+@@ -232,7 +232,7 @@ CryptoKey::Data CryptoKeyOKP::data() const
+     };
+ }
+ 
+-#if !PLATFORM(COCOA) && !USE(GCRYPT)
++#if !PLATFORM(COCOA) && !USE(GCRYPT) && !OS(SOS2)
+ 
+ bool CryptoKeyOKP::supportsNamedCurve()
+ {
 --- a/Source/WebCore/crypto/keys/CryptoKeyRSA.h
 +++ b/Source/WebCore/crypto/keys/CryptoKeyRSA.h
-@@ -28,6 +28,12 @@
+@@ -28,6 +28,13 @@
  #include "CryptoKey.h"
  #include <wtf/Function.h>
  
 +#if OS(SOS2)
-+struct SOS2UnavailableRSAKey { };
-+using PlatformRSAKey = SOS2UnavailableRSAKey*;
-+using PlatformRSAKeyContainer = std::unique_ptr<SOS2UnavailableRSAKey>;
++#include "CryptoKeyRSAComponents.h"
++// The key's numbers; each operation builds its own Mbed TLS context from them.
++using PlatformRSAKey = WebCore::CryptoKeyRSAComponents*;
++using PlatformRSAKeyContainer = std::unique_ptr<WebCore::CryptoKeyRSAComponents>;
 +#endif
 +
  #if OS(DARWIN) && !PLATFORM(GTK)
@@ -812,16 +974,28 @@ own files).
  };
  
  } // namespace WebCore
---- a/Source/WebCore/loader/DocumentLoader.cpp
-+++ b/Source/WebCore/loader/DocumentLoader.cpp
-@@ -53,6 +53,7 @@
- #include "DocumentWriter.h"
- #include "ElementChildIteratorInlines.h"
- #include "Event.h"
-+#include "EventLoop.h"
- #include "EventNames.h"
- #include "ExtensionStyleSheets.h"
- #include "FormSubmission.h"
+--- a/Source/WebCore/html/HTMLCanvasElement.cpp
++++ b/Source/WebCore/html/HTMLCanvasElement.cpp
+@@ -100,6 +100,10 @@
+ #include "VideoFrameGStreamer.h"
+ #endif
+ 
++#if PLATFORM(SOS2) && (ENABLE(MEDIA_STREAM) || ENABLE(WEB_CODECS))
++#include "VideoFrame.h"
++#endif
++
+ #if PLATFORM(COCOA)
+ #include "VideoFrameCV.h"
+ #include <pal/cf/CoreMediaSoftLink.h>
+@@ -776,7 +780,7 @@ RefPtr<ImageData> HTMLCanvasElement::getImageData()
+ 
+ RefPtr<VideoFrame> HTMLCanvasElement::toVideoFrame()
+ {
+-#if PLATFORM(COCOA) || USE(GSTREAMER)
++#if PLATFORM(COCOA) || USE(GSTREAMER) || PLATFORM(SOS2)
+     Ref document = this->document();
+ #if ENABLE(WEBGL)
+     if (RefPtr context = dynamicDowncast<WebGLRenderingContextBase>(m_context.get())) {
 --- a/Source/WebCore/page/Page.cpp
 +++ b/Source/WebCore/page/Page.cpp
 @@ -4909,7 +4909,7 @@ OptionSet<FilterRenderingMode> Page::preferredFilterRenderingModes(const Graphic
@@ -833,6 +1007,55 @@ own files).
      if (settings().hardwareAccelerationEnabled())
          modes.add(FilterRenderingMode::Accelerated);
  #endif
+--- a/Source/WebCore/platform/AudioDecoder.cpp
++++ b/Source/WebCore/platform/AudioDecoder.cpp
+@@ -38,6 +38,10 @@
+ #include "GStreamerRegistryScanner.h"
+ #endif
+ 
++#if PLATFORM(SOS2)
++#include "WebCodecsSOS2.h"
++#endif
++
+ #include <wtf/UniqueRef.h>
+ #include <wtf/text/WTFString.h>
+ 
+@@ -60,6 +64,8 @@ bool AudioDecoder::isCodecSupported(const StringView& codec)
+     result = scanner.isCodecSupported(GStreamerRegistryScanner::Configuration::Decoding, codec.toString());
+ #elif USE(AVFOUNDATION)
+     result = !!AudioDecoderCocoa::isCodecSupported(codec);
++#elif PLATFORM(SOS2)
++    result = isAudioDecoderCodecSupportedSOS2(codec);
+ #endif
+ 
+     return result;
+@@ -77,12 +83,14 @@ Ref<AudioDecoder::CreatePromise> AudioDecoder::create(const String& codecName, c
+     return promise;
+ #elif USE(AVFOUNDATION)
+     return AudioDecoderCocoa::create(codecName, config, WTF::move(outputCallback));
++#elif PLATFORM(SOS2)
++    return createAudioDecoderSOS2(codecName, config, WTF::move(outputCallback));
+ #else
+     UNUSED_PARAM(codecName);
+     UNUSED_PARAM(config);
+     UNUSED_PARAM(outputCallback);
+ 
+-    return CreatePromise::createAndReject("Not supported"_s));
++    return CreatePromise::createAndReject("Not supported"_s);
+ #endif
+ }
+ 
+--- a/Source/WebCore/platform/AudioEncoder.cpp
++++ b/Source/WebCore/platform/AudioEncoder.cpp
+@@ -51,7 +51,7 @@ Ref<AudioEncoder::CreatePromise> AudioEncoder::create(const String& codecName, c
+     UNUSED_PARAM(descriptionCallback);
+     UNUSED_PARAM(outputCallback);
+ 
+-    return CreatePromise::createAndReject("Not supported"_s));
++    return CreatePromise::createAndReject("Not supported"_s);
+ #endif
+ }
+ 
 --- a/Source/WebCore/platform/Pasteboard.h
 +++ b/Source/WebCore/platform/Pasteboard.h
 @@ -107,7 +107,7 @@ struct PasteboardWebContent {
@@ -857,6 +1080,67 @@ own files).
          UnixFileDescriptor;
  #elif OS(DARWIN)
          MachSendRight;
+--- a/Source/WebCore/platform/VideoFrame.cpp
++++ b/Source/WebCore/platform/VideoFrame.cpp
+@@ -32,7 +32,7 @@
+ #include "VideoFrameGStreamer.h"
+ #endif
+ 
+-#if !PLATFORM(COCOA) && !USE(GSTREAMER)
++#if !PLATFORM(COCOA) && !USE(GSTREAMER) && !PLATFORM(SOS2)
+ #include "ImageOrientation.h"
+ #endif
+ 
+@@ -76,7 +76,7 @@ bool VideoFrame::is10bits() const
+ }
+ #endif
+ 
+-#if !PLATFORM(COCOA) && !USE(GSTREAMER)
++#if !PLATFORM(COCOA) && !USE(GSTREAMER) && !PLATFORM(SOS2)
+ RefPtr<VideoFrame> VideoFrame::fromNativeImage(NativeImage&)
+ {
+     // FIXME: Add support.
+@@ -137,7 +137,7 @@ bool VideoFrame::is10bits() const
+     return false;
+ }
+ 
+-#endif // !PLATFORM(COCOA) && !USE(GSTREAMER)
++#endif // !PLATFORM(COCOA) && !USE(GSTREAMER) && !PLATFORM(SOS2)
+ 
+ }
+ 
+--- a/Source/WebCore/platform/VideoPixelFormat.cpp
++++ b/Source/WebCore/platform/VideoPixelFormat.cpp
+@@ -74,6 +74,18 @@ std::optional<VideoPixelFormat> convertVideoFramePixelFormat(uint32_t format, bo
+     default:
+         break;
+     }
++#elif PLATFORM(SOS2)
++    // SOS2's frames (VideoFrameSOS2) give their VideoPixelFormat itself.
++    if (format <= static_cast<uint32_t>(VideoPixelFormat::BGRX)) {
++        auto pixelFormat = static_cast<VideoPixelFormat>(format);
++        if (shouldDiscardAlpha && pixelFormat == VideoPixelFormat::I420A)
++            return VideoPixelFormat::I420;
++        if (shouldDiscardAlpha && pixelFormat == VideoPixelFormat::RGBA)
++            return VideoPixelFormat::RGBX;
++        if (shouldDiscardAlpha && pixelFormat == VideoPixelFormat::BGRA)
++            return VideoPixelFormat::BGRX;
++        return pixelFormat;
++    }
+ #else
+     UNUSED_PARAM(format);
+     UNUSED_PARAM(shouldDiscardAlpha);
+--- a/Source/WebCore/platform/audio/PlatformRawAudioData.cpp
++++ b/Source/WebCore/platform/audio/PlatformRawAudioData.cpp
+@@ -29,7 +29,7 @@
+ 
+ namespace WebCore {
+ 
+-#if !USE(GSTREAMER) && !USE(AVFOUNDATION)
++#if !USE(GSTREAMER) && !USE(AVFOUNDATION) && !PLATFORM(SOS2)
+ RefPtr<PlatformRawAudioData> PlatformRawAudioData::create(std::span<const uint8_t>, AudioSampleFormat, float, int64_t, size_t, size_t)
+ {
+     notImplemented();
 --- a/Source/WebCore/platform/graphics/MediaPlayer.cpp
 +++ b/Source/WebCore/platform/graphics/MediaPlayer.cpp
 @@ -84,6 +84,10 @@
@@ -926,6 +1210,24 @@ own files).
  #include "DNSResolveQueueGLib.h"
  #elif USE(CURL)
  #include "DNSResolveQueueCurl.h"
+--- a/Source/WebCore/workers/WorkerRunLoop.cpp
++++ b/Source/WebCore/workers/WorkerRunLoop.cpp
+@@ -300,6 +300,15 @@ WorkerDedicatedRunLoop::RunInModeResult WorkerDedicatedRunLoop::runInMode(Worker
+     }
+ #endif
+ 
++#if OS(SOS2)
++    // The thread's generic RunLoop holds JavaScriptCore's timers (the
++    // deferred work that ends WebAssembly's asynchronous compilations, the
++    // GC's) and what is dispatched to it, as on Windows: they run here, and
++    // the wait lasts no longer than its next one.
++    RunLoop::cycle();
++    timeoutDelay = std::max(0_s, RunLoop::currentSingleton().nextWorkTime() - MonotonicTime::now());
++#endif
++
+     if (predicate.isDefaultMode() && m_sharedTimer->isActive())
+         timeoutDelay = std::min(timeoutDelay, m_sharedTimer->fireTimeDelay());
+ 
 --- a/Source/bmalloc/bmalloc/VMAllocate.h
 +++ b/Source/bmalloc/bmalloc/VMAllocate.h
 @@ -303,7 +303,9 @@ inline void vmZeroAndPurge(void* p, size_t vmSize, VMTag usage)

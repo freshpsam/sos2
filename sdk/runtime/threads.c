@@ -10,6 +10,9 @@
 
 static struct sos2_thread threads[USER_THREAD_MAX];
 static struct sos2_lock registry_lock;
+/* One past the last of threads[] used since the start, under registry_lock:
+ * scans stop there, so the table's untouched entries take no memory. */
+static unsigned thread_end = 1;
 
 static struct {
     unsigned used, generation;
@@ -279,7 +282,7 @@ pthread_t pthread_self(void) { return self_id(); }
 int pthread_equal(pthread_t a, pthread_t b) { return a == b; }
 
 static struct sos2_thread *lookup(pthread_t id) {
-    for (unsigned i = 0; i < USER_THREAD_MAX; ++i)
+    for (unsigned i = 0; i < thread_end; ++i)
         if (threads[i].used && threads[i].tid == id) return &threads[i];
     return NULL;
 }
@@ -292,7 +295,7 @@ static void release(struct sos2_thread *t) {
 
 /* A thread is gone once the kernel cleared its completion word. */
 static void reap_detached(void) {
-    for (unsigned i = 1; i < USER_THREAD_MAX; ++i) {
+    for (unsigned i = 1; i < thread_end; ++i) {
         struct sos2_thread *t = &threads[i];
         if (t->used && t->detached && t->tid && !sos2_load(&t->completion)) release(t);
     }
@@ -323,6 +326,7 @@ int pthread_create(pthread_t *id, const pthread_attr_t *attr, void *(*entry)(voi
     for (unsigned i = 1; i < USER_THREAD_MAX; ++i)
         if (!threads[i].used) {
             t = &threads[i];
+            if (i >= thread_end) thread_end = i + 1;
             break;
         }
     if (!t) {

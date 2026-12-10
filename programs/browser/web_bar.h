@@ -1,12 +1,14 @@
 #pragma once
 // A web page's side bar: the left columns of the page's surface, the top
-// bar's dark band turned on its side, with two square buttons from the top,
-// Back and Refresh. Back is dim while the page has no earlier address
-// (web_browser.h). The bar is this program's own: it draws it into every
-// frame's surface, takes the taps on it, and lays the page out in the
-// columns to its right, the page's view. The kernel knows none of it; it
-// shows the surface's rows above the touch keyboard, which keeps both
-// buttons in view.
+// bar's dark band turned on its side, with four square buttons from the top,
+// Back, Refresh, Copy and Paste. Back is dim while the page has no earlier
+// address (web_browser.h), Copy while nothing is selected (a finger held on
+// text selects it, web_input.cpp), Paste outside a field. Copy and Paste
+// use the system's clipboard, which pages and apps share. The bar is this
+// program's own: it draws it into every frame's surface, takes the taps on
+// it, and lays the page out in the columns to its right, the page's view.
+// The kernel knows none of it; it shows the surface's rows above the touch
+// keyboard, which keeps the buttons in view.
 #include <skia/core/SkColor.h>
 #include <user_abi.h>
 
@@ -25,6 +27,8 @@ constexpr int barWidth = 48, barButton = 36, barGap = 6;
 // The desktop's colours (kernel/protection/page_host.c): the band, a button
 // and its mark.
 constexpr SkColor barBand = 0xff17232c, barFace = 0xff31515c, barMark = 0xfff1f5f6;
+// A dimmed button's: one that does nothing yet.
+constexpr SkColor dimFace = 0xff22363f, dimMark = 0xffb9c9d0;
 
 // A button's mark, 'X' where a square goes: drawn as the desktop's text is,
 // in 2 by 2 pixel squares, a line one square thick.
@@ -51,17 +55,20 @@ public:
     bool route(user_event &, WebCore::Page &);
 
     // Whether the bar no longer looks as it was last drawn.
-    bool stale() const;
+    bool stale(WebCore::Page &) const;
     // Draws the bar's columns, `height` rows of them, in the surface's own
     // coordinates.
-    void draw(SkCanvas &, int height);
+    void draw(SkCanvas &, int height, WebCore::Page &);
 
 private:
-    enum class Button { None, Back, Refresh };
+    enum class Button { None, Back, Refresh, Copy, Paste };
+    static constexpr int buttons = 4;
     static Button buttonAt(int x, int y);
+    static bool available(Button, WebCore::Page &);
 
     bool m_held = false; // a press that began on the bar
     Button m_press = Button::None;
-    bool m_drawn = false, m_back = false; // Back as drawn
+    bool m_drawn = false;
+    bool m_available[buttons] = {}; // as drawn
 };
 }

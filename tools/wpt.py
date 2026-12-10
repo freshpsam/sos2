@@ -6,11 +6,13 @@
   tools/wpt.py report [--arch x64] [--update]
 
 A run serves the checkout with WPT's own server on the host and starts SOS2 in
-QEMU with sos2.open= at the run's first test and sos2.test-host= sending every
-.test name to the host (10.0.2.2 on QEMU's user network). Each test's harness
-posts its results to the server and moves the page on (tools/wpt/
-testharnessreport.js, next.py, result.py); a test that stalls, or a QEMU that
-exits, is recorded and SOS2 starts again where the run stands. The report:
+QEMU with sos2.open= at the runner's first page, which goes on to the run's
+first test, and sos2.test-host= sending every .test name to the host (10.0.2.2
+on QEMU's user network). Each test's harness posts its results to the server
+and takes the page back to that first page, which drops the test's history
+and moves on to the next test (tools/wpt/testharnessreport.js, home.html,
+next.py, result.py, back.py); a test that stalls, or a QEMU that exits, is
+recorded and SOS2 starts again where the run stands. The report:
 wptreport JSON in build/wpt/results/, a summary by area and by web feature,
 and the changes against tools/wpt/expected-ARCH.txt, which --update rewrites
 with the tables in docs/wpt.md."""
@@ -26,6 +28,7 @@ from pathlib import Path
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -43,17 +46,19 @@ LOCK = json.loads((ROOT / 'tools/browser/wpt.lock.json').read_text())
 WPT = ROOT / 'build/wpt'
 SOURCE = WPT / 'src'
 DOCS = ROOT / 'docs/wpt.md'
-# Shard k's ports: http PORT + 10 k (and one more WPT picks), https PORT_TLS
-# + 10 k and the next.
+# Shard k's ports: http PORT + 10 k and the next, https PORT_TLS + 10 k and
+# the next. Tests' pages are on the first of each; the second http port's
+# origin is the runner's first page's alone (home.html).
 PORT, PORT_TLS = 8000, 8443
 
-# What a run covers by default: the platform SOS2's pages use, about 13,000
-# tests. --paths all runs every test the exclusions leave, about 29,000.
+# What a run covers by default: the platform SOS2's pages use, about 18,500
+# tests. --paths all runs every test the exclusions leave, about 35,500.
 DEFAULT_PATHS = (
     'dom', 'domparsing', 'shadow-dom', 'custom-elements', 'selection',
     'html/dom', 'html/semantics', 'html/syntax', 'html/webappapis',
     'html/cross-origin-opener-policy', 'html/cross-origin-embedder-policy',
-    'url', 'encoding', 'fetch/api', 'xhr', 'streams', 'FileAPI', 'compression', 'webstorage',
+    'url', 'encoding', 'fetch/api', 'fetch/cross-origin-resource-policy', 'xhr', 'streams',
+    'FileAPI', 'compression', 'webstorage',
     'eventsource', 'websockets', 'IndexedDB', 'beacon', 'clear-site-data',
     'css/cssom', 'css/selectors', 'css/css-values', 'css/css-variables', 'css/css-cascade',
     'css/css-color', 'css/css-fonts', 'css/css-flexbox', 'css/css-grid', 'css/css-transforms',
@@ -62,16 +67,20 @@ DEFAULT_PATHS = (
     'workers', 'webmessaging', 'hr-time', 'intersection-observer', 'resize-observer', 'uievents',
     'navigation-api', 'trusted-types', 'permissions', 'media-capabilities', 'visual-viewport',
     'screen-wake-lock', 'fullscreen', 'loading',
+    'html/browsers/history', 'html/browsers/browsing-the-web', 'html/browsers/the-window-object',
+    'html/browsers/windows', 'html/canvas/offscreen', 'secure-contexts', 'WebCryptoAPI',
+    'webaudio', 'webcodecs', 'mediasession', 'notifications', 'storage', 'fs',
+    'service-workers',
+    'screen-orientation', 'clipboard-apis', 'wasm/jsapi', 'wasm/webapi', 'gamepad',
 )
 
-# Not run: tests over TLS or HTTP/2 (SOS2 does not trust WPT's test CA) and
-# service workers, which need them, by the flags WPT reads from a test's file
-# name and query; tests that drive input through WebDriver (testdriver.js);
-# tests for JavaScript shells, and behind a proxy script (PAC), which no page
-# is; and the legacy multi-byte encoding tables, each a long test of one
+# Not run: tests over HTTP/2, by the flag WPT reads from a test's file name
+# and query; tests that drive input through WebDriver (testdriver.js); tests
+# for JavaScript shells, and behind a proxy script (PAC), which no page is;
+# and the legacy multi-byte encoding tables, each a long test of one
 # character set.
 EXCLUDED_PATHS = ('/encoding/legacy-mb-',)
-EXCLUDED_FLAGS = {'https', 'h2', 'serviceworker', 'serviceworker-module'}
+EXCLUDED_FLAGS = {'h2'}
 
 # Harness timeouts are stretched by this for each machine: KVM runs x64 near
 # the host's speed (WPT's own multiplier, 1), QEMU's emulator the ARM systems
@@ -165,8 +174,13 @@ def select(paths):
                 path.startswith(EXCLUDED_PATHS) or marks & EXCLUDED_FLAGS):
             continue
         test = {'test': url, 'timeout': 60 if extras.get('timeout') == 'long' else 10}
-        if 'www' in marks:
-            test['www'] = True
+        for mark in ('www', 'https'):
+            if mark in marks:
+                test[mark] = True
+        # As WPT's manifest has it (tools/manifest/item.py), a test that runs
+        # in a service worker is served over TLS.
+        if marks & {'serviceworker', 'serviceworker-module'}:
+            test['https'] = True
         queue.append(test)
     return queue
 
@@ -183,22 +197,29 @@ def shards(arch):
 
 class Shard:
     """One SOS2 in QEMU and its test server: a part of the run's queue, on
-    its own ports (http PORT + 10 k, https PORT_TLS + 10 k)."""
+    its own ports (see PORT)."""
 
     def __init__(self, directory, index, arch, engine):
-        self.directory, self.index, self.arch, self.engine = directory, index, arch, engine
-        self.port = PORT + 10 * index
+        self.directory, self.arch, self.engine = directory, arch, engine
+        # As WPT's config gives them.
+        self.ports = {'http': [PORT + 10 * index, PORT + 10 * index + 1],
+                      'https': [PORT_TLS + 10 * index, PORT_TLS + 10 * index + 1]}
         self.server = self.qemu = None
         self.boots = self.failures = 0
         self.booted = 0.0
         self.done = False
 
-    def origin(self):
-        return f'http://web-platform.test:{self.port}'
+    def origin(self, scheme='http'):
+        return f'{scheme}://web-platform.test:{self.ports[scheme][0]}'
+
+    def home(self):
+        """The runner's first page (home.html), on an origin no test's page
+        has, so that the navigation API does not list its entry."""
+        return f'http://web-platform.test:{self.ports["http"][1]}/sos2/home.html'
 
     def check_ports(self):
         """A left-over WPT server may still be serving the previous queue."""
-        for port in (self.port, PORT_TLS + 10 * self.index, PORT_TLS + 10 * self.index + 1):
+        for port in self.ports['http'] + self.ports['https']:
             with socket.socket() as probe:
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:
@@ -214,8 +235,10 @@ class Shard:
         hook and /sos2/ handlers on the host loopback that QEMU reaches."""
         run = self.directory
         hook = (ROOT / 'tools/wpt/testharnessreport.js').read_text()
-        (run / 'testharnessreport.js').write_text(
-            hook.replace('MULTIPLIER', str(MULTIPLIER[self.arch])).replace('ORIGIN', self.origin()))
+        for name, value in (('MULTIPLIER', str(MULTIPLIER[self.arch])),
+                            ('PLAIN_ORIGIN', self.origin()), ('SECURE_ORIGIN', self.origin('https'))):
+            hook = hook.replace(name, value)
+        (run / 'testharnessreport.js').write_text(hook)
         # As WPT's own hook is served: in UTF-8 whatever the test page's
         # encoding, which a UTF-16 or legacy page would otherwise lend it.
         (run / 'testharnessreport.js.headers').write_text(
@@ -224,8 +247,7 @@ class Shard:
             'server_host': '127.0.0.1',
             'check_subdomains': False,
             'logging': {'level': 'warning'},
-            'ports': {'http': [self.port, 'auto'],
-                      'https': [PORT_TLS + 10 * self.index, PORT_TLS + 10 * self.index + 1]},
+            'ports': self.ports,
             'aliases': [{'url-path': '/sos2/', 'local-dir': str(ROOT / 'tools/wpt')},
                         {'url-path': '/resources/testharnessreport.js', 'local-dir': str(run)}],
         }
@@ -246,8 +268,9 @@ class Shard:
             if self.server.poll() is not None:
                 raise SystemExit(f'a test server stopped; see {run / "server.log"}')
             try:
-                request = urllib.request.Request(f'http://127.0.0.1:{self.port}/sos2/done.html',
-                                                 headers={'Host': f'web-platform.test:{self.port}'})
+                port = self.ports['http'][0]
+                request = urllib.request.Request(f'http://127.0.0.1:{port}/sos2/done.html',
+                                                 headers={'Host': f'web-platform.test:{port}'})
                 with urllib.request.urlopen(request, timeout=2):
                     return
             except OSError:
@@ -258,7 +281,7 @@ class Shard:
         import run_qemu
         command = run_qemu.command(
             display='none', bundle=self.engine, ram_only=True, arch=self.arch, audio='none',
-            boot=[f'sos2.open={self.origin()}/sos2/next.py?start', 'sos2.test-host=10.0.2.2'])
+            boot=[f'sos2.open={self.home()}?start', 'sos2.test-host=10.0.2.2'])
         log = open(self.directory / f'qemu-{self.boots}.log', 'w')
         self.qemu = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
                                      start_new_session=True)
@@ -351,11 +374,27 @@ def run(args):
         run_shards(args)
 
 
+def test_engine(engine, arch):
+    """The engine's bundle with WPT's test CA among its roots, for the tests
+    over TLS: nothing a page or setting adds is trusted
+    (tools/build_native_webkit.py), so the run's copy carries it."""
+    from package_redmi2 import bundle_files
+    from runtime_bundle import bundle
+    files = bundle_files(Path(engine).read_bytes())
+    root = ssl.PEM_cert_to_DER_cert((SOURCE / 'tools/certs/cacert.pem').read_text())
+    if root[:2] != b'\x30\x82':
+        raise SystemExit("WPT's test CA is not in the roots' encoding")
+    files[b'/certs/roots.der'] += root
+    output = WPT / f'engine-{arch}.bundle'
+    bundle(output, {name.decode(): data for name, data in files.items()})
+    return output
+
+
 def run_shards(args):
     arch = args.arch
-    engine = engine_for(arch, args.engine)
     if not (SOURCE / '.git').is_dir():
         raise SystemExit(f'{SOURCE} is missing; run make wpt-fetch')
+    engine = test_engine(engine_for(arch, args.engine), arch)
     directory = run_directory(arch)
     parts = shards(arch) if args.resume else []
     resuming = bool(parts)
@@ -520,7 +559,7 @@ def report(args):
     out.mkdir(parents=True, exist_ok=True)
     name = f'{arch}-{stamp:%Y%m%d-%H%M%S-%f}'
     wptreport = {
-        'run_info': {'product': 'sos2', 'browser_version': 'WPE WebKit 2.54.3', 'os': 'sos2',
+        'run_info': {'product': 'sos2', 'browser_version': 'WPE WebKit 2.54.4', 'os': 'sos2',
                      'processor': arch, 'revision': commit},
         'time_start': int(min(started) * 1000),
         'time_end': int(max(ended) * 1000),

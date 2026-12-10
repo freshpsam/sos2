@@ -43,15 +43,19 @@ static bool token(std::string_view text) {
     return true;
 }
 
-std::string Response::header(std::string_view name) const {
+std::string combinedHeader(const Headers &headers, std::string_view name) {
     std::string value;
-    for (auto &h : headers)
-        if (h.first == name) {
-            if (!value.empty()) value += ", ";
-            value += h.second;
+    bool first = true;
+    for (auto &[field, text] : headers)
+        if (std::equal(field.begin(), field.end(), name.begin(), name.end(),
+                       [](char a, char b) { return (a >= 'A' && a <= 'Z' ? a + 32 : a) == b; })) {
+            if (!std::exchange(first, false)) value += ", ";
+            value += text;
         }
     return value;
 }
+
+std::string Response::header(std::string_view name) const { return combinedHeader(headers, name); }
 
 void Parser::fail(const char *why) {
     failure = why;
@@ -102,11 +106,12 @@ void Parser::headers() {
     bool continuable = false;
     for (size_t index = 1; index < lines.size(); ++index) {
         auto line = lines[index];
-        for (unsigned char c : line)
-            if ((c < 32 && c != '\t') || c == 127) {
-                fail("Invalid HTTP header");
-                return;
-            }
+        // Values may hold control characters, as other browsers take them
+        // (Fetch's header value), but not NUL or a CR inside a line.
+        if (line.find_first_of(std::string_view("\0\r", 2)) != std::string_view::npos) {
+            fail("Invalid HTTP header");
+            return;
+        }
         // An obs-fold line goes on with the last field's value after a space
         // (RFC 9112 5.2), or is skipped with the line it continues. Folded
         // framing would be ambiguous.
@@ -302,6 +307,14 @@ void Parser::feed(const uint8_t *data, size_t length) {
 }
 
 void Parser::eof() {
+    // Headers the server ended by closing the connection, without the empty
+    // line, end there with no body, as other browsers take them.
+    if (state == HeadersState && pending.find('\n') != std::string::npos) {
+        if (!pending.ends_with('\n')) pending += '\n';
+        pending += '\n';
+        headers();
+        pending.clear();
+    }
     if (state == UntilClose) state = Done;
     else if (state != Done && state != Failed) fail("Truncated HTTP response");
 }

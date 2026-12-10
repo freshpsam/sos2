@@ -2,7 +2,7 @@
 
 SOS2 is a web-first operating system. Its apps are web pages, plus native
 apps such as a calculator and the [Rabbit](docs/rabbit.md) interpreter.
-WebKit (WPE WebKit 2.54.3, built as the `SOS2` port) runs one process per
+WebKit (WPE WebKit 2.54.4, built as the `SOS2` port) runs one process per
 page on SOS2's own kernel, with no Linux.
 
 | System | Runs on | JavaScript |
@@ -30,7 +30,8 @@ page on SOS2's own kernel, with no Linux.
 - Each page or app is an isolated process. Its top bar has **Close**,
   **Home**, the title, the UTC time and the battery. Home shows the desktop
   (Alt+Home in QEMU). A web page also has a side bar on the left with
-  **Back** and **Refresh**. The power button toggles standby.
+  **Back**, **Refresh**, **Copy** and **Paste**; hold a finger on text to
+  select it. The power button toggles standby.
 - Pages get HTML, CSS, JavaScript, images, Latin text and emoji over
   verified HTTPS, with cookies and web storage. They draw on the CPU.
   WebGL 1 and 2 draw on the CPU or the phones' GPUs

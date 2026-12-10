@@ -9,6 +9,9 @@ struct PageConfiguration;
 
 namespace SOS2 {
 void configureInput(WebCore::PageConfiguration &);
+// The character a key types on the US layout, or none: Shift picks a key's
+// upper character, and Caps Lock shifts letters alone.
+char typedCharacter(const user_event &);
 
 class Input {
     WebCore::Page &page;
@@ -20,9 +23,13 @@ class Input {
     bool touching = false, touchHeld = false, touchCancelled = false;
     unsigned clicks = 0;
     double lastClick = 0;
+    // The press a held finger turns into a selection (Input::held), counted
+    // so that a press that ended or moved on drops its turn.
+    unsigned holdGeneration = 0;
     int viewportHeight; // the frame view's height: the view's, or above the keyboard
     WebCore::IntPoint lastPoint, pointerPoint, pressPoint, dragPoint, touchPoint;
     void cancelPointer();
+    void held();
     void resizeViewport(int width, int height);
     enum class Touch { Start, Move, End, Cancel };
     bool touch(Touch, WebCore::IntPoint);

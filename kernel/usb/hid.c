@@ -1,26 +1,39 @@
 #include "usb_host.h"
 #include "platform.h"
 
-/* USB keyboards and pointers, on any controller (include/usb_host.h): a
- * PC's xHCI, the phones' EHCI, the tablet's MUSB. A keyboard reports in the
- * boot protocol: eight bytes, the modifiers and up to six keys held, turned
- * into Linux key codes (the HID usage tables' keyboard page) with
- * kernel/input.c's modifiers, Caps Lock and repeat. Other HID interfaces
- * report as their report descriptors say, which a small parser reads: a
- * pointer (a mouse, or QEMU's tablet) for its first button, X, Y and
- * wheel, relative motion moving a position kept on the desktop's part of
- * the screen and absolute positions spanning the screen and stopping at
- * the desktop's edges; and a keyboard's consumer controls (its own
- * interface, or a wireless receiver's beside its mouse) for Volume Up and
- * Down, the Consumer page's 0xe9 and 0xea, as bits or among an array's
- * usages, which type as Linux's 115 and 114.
+/* USB keyboards, pointers and gamepads, on any controller
+ * (include/usb_host.h): a PC's xHCI, the phones' EHCI, the tablet's MUSB. A
+ * keyboard reports in the boot protocol: eight bytes, the modifiers and up
+ * to six keys held, turned into Linux key codes (the HID usage tables'
+ * keyboard page) with kernel/input.c's modifiers, Caps Lock and repeat.
+ * Other HID interfaces report as their report descriptors say, which a small
+ * parser reads: a pointer (a mouse, or QEMU's tablet) for its first button,
+ * X, Y and wheel, relative motion moving a position kept on the desktop's
+ * part of the screen and absolute positions spanning the screen and
+ * stopping at the desktop's edges; and a keyboard's consumer controls (its
+ * own interface, or a wireless receiver's beside its mouse) for Volume Up
+ * and Down, the Consumer page's 0xe9 and 0xea, as bits or among an array's
+ * usages, which type as Linux's 115 and 114. A Joystick or Game Pad
+ * application collection is a gamepad (SYS_GAMEPAD_READ), whose controls
+ * are none of a pointer's: its axes, X to Dial, its hat switch and its
+ * buttons, in the W3C standard layout for the pads known to number them as
+ * DirectInput does, and as numbered for others. An Xbox 360 pad's XInput
+ * interface reports in 20 fixed bytes instead, which the standard layout
+ * takes too. Rumble, a 360 pad's ring of lights and the Xbox One's pads
+ * (GIP) would need interrupt OUT transfers, which no controller driver
+ * makes.
  * https://www.usb.org/hid (Device Class Definition for HID 1.11: 6.2.2 and
- * appendix B; HID Usage Tables 1.4: 10, the keyboard page) */
+ * appendix B; HID Usage Tables 1.4: 4, 9 and 10, the generic desktop,
+ * button and keyboard pages); https://w3c.github.io/gamepad/ (the standard
+ * gamepad); XInput's report as Linux's xpad driver reads it */
 #define KEYBOARDS 4
 #define POINTERS  6
 #define KEY_QUEUE 64
 #define SAMPLES   64
 #define REPORT    64
+/* An analogue button counts as pressed past 30/255 of its travel, as an
+ * XInput trigger does (XINPUT_GAMEPAD_TRIGGER_THRESHOLD). */
+#define PRESSED (USER_GAMEPAD_VALUE_MAX * 30 / 255)
 
 struct keyboard {
     const struct usb_host *host;
@@ -57,8 +70,23 @@ struct pointer {
     bool ids, used, pointing, volume_held[2];
 };
 
+/* A gamepad: an XInput pad, or a HID one's controls in its report (id, where
+ * the interface numbers its reports): its axes by usage, X (0x30) to Dial
+ * (0x37), its hat switch and its buttons, 1 first. found: the descriptor
+ * has controls of a pad. */
+struct gamepad {
+    const struct usb_host *host;
+    struct usb_endpoint in;
+    uint8_t report[REPORT] __attribute__((aligned(REPORT)));
+    struct field axes[8], hat, buttons[USER_GAMEPAD_BUTTON_MAX];
+    uint8_t id;
+    bool ids, used, xinput, found;
+    struct user_gamepad state;
+};
+
 static struct keyboard keyboards[KEYBOARDS];
 static struct pointer pointers[POINTERS];
+static struct gamepad gamepads[USER_GAMEPAD_MAX];
 static uint8_t report_descriptor[512] __attribute__((aligned(512)));
 
 static struct {
@@ -219,12 +247,128 @@ static void pointer_report(struct pointer *p, const uint8_t *report, uint32_t le
     push_sample(wheel);
 }
 
+/* How far a control is across its logical range, from 0 to
+ * USER_GAMEPAD_VALUE_MAX. A bit, or a control whose range says nothing, is
+ * all the way at any value but 0, whatever range its descriptor gives. */
+static int32_t travel(const struct field *f, const uint8_t *report, uint32_t length) {
+    int64_t value = field_value(f, report, length), span = (int64_t)f->maximum - f->minimum;
+    if (span <= 0 || f->size == 1) return value ? USER_GAMEPAD_VALUE_MAX : 0;
+    value -= f->minimum;
+    return value <= 0      ? 0
+           : value >= span ? USER_GAMEPAD_VALUE_MAX
+                           : (int32_t)(value * USER_GAMEPAD_VALUE_MAX / span);
+}
+
+/* A hat switch's directions, up first and clockwise, then centred. */
+static const int8_t hat_x[9] = {0, 1, 1, 1, 0, -1, -1, -1, 0},
+                    hat_y[9] = {-1, -1, 0, 1, 1, 1, 0, -1, 0};
+
+/* The pads that number their buttons as DirectInput does (vendor << 16 |
+ * product): the DualShock 4, both models and its wireless adapter, the
+ * DualSense, and Logitech's F310, F510 and F710 in their D mode. Their
+ * sticks are X, Y, Z and Rz, the Sony pads' analogue triggers Rx and Ry. */
+static const uint32_t direct_input_pads[] = {0x054c05c4, 0x054c09cc, 0x054c0ba0, 0x054c0ce6,
+                                             0x046dc216, 0x046dc218, 0x046dc219};
+/* The standard layout's buttons from theirs (1 first): square or X, cross
+ * or A, circle or B, triangle or Y, the bumpers and triggers, select,
+ * start, the sticks, then PS or Home; 0 for the directions, the hat's. */
+static const uint8_t direct_input[17] = {2, 3, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 0, 0, 0, 13};
+
+static void hid_pad_values(const struct gamepad *g, struct user_gamepad *s, const uint8_t *report,
+                           uint32_t length) {
+    int32_t axes[8] = {0}, buttons[USER_GAMEPAD_BUTTON_MAX] = {0};
+    for (unsigned i = 0; i < 8; ++i)
+        if (g->axes[i].present) axes[i] = travel(&g->axes[i], report, length);
+    for (unsigned i = 0; i < USER_GAMEPAD_BUTTON_MAX; ++i)
+        if (g->buttons[i].present) buttons[i] = travel(&g->buttons[i], report, length);
+    unsigned direction = 8;
+    if (g->hat.present) {
+        /* Values outside the range (a null state) leave it centred. */
+        int64_t value = (int64_t)field_value(&g->hat, report, length) - g->hat.minimum,
+                positions = (int64_t)g->hat.maximum - g->hat.minimum + 1;
+        if (value >= 0 && value < positions) direction = (unsigned)(value * 8 / positions);
+    }
+    int8_t x = hat_x[direction], y = hat_y[direction];
+    if (s->flags & USER_GAMEPAD_STANDARD) {
+        static const uint8_t sticks[4] = {0, 1, 2, 5};
+        for (unsigned i = 0; i < 4; ++i)
+            s->axes[i] =
+                (int16_t)(g->axes[sticks[i]].present ? 2 * axes[sticks[i]] - USER_GAMEPAD_VALUE_MAX
+                                                     : 0);
+        for (unsigned i = 0; i < 17; ++i)
+            s->buttons[i] = (uint16_t)(direct_input[i] ? buttons[direct_input[i] - 1] : 0);
+        for (unsigned i = 0; i < 2; ++i)
+            if (g->axes[3 + i].present) s->buttons[6 + i] = (uint16_t)axes[3 + i];
+        s->buttons[12] = y < 0 ? USER_GAMEPAD_VALUE_MAX : 0;
+        s->buttons[13] = y > 0 ? USER_GAMEPAD_VALUE_MAX : 0;
+        s->buttons[14] = x < 0 ? USER_GAMEPAD_VALUE_MAX : 0;
+        s->buttons[15] = x > 0 ? USER_GAMEPAD_VALUE_MAX : 0;
+        return;
+    }
+    unsigned n = 0;
+    for (unsigned i = 0; i < 8; ++i)
+        if (g->axes[i].present) s->axes[n++] = (int16_t)(2 * axes[i] - USER_GAMEPAD_VALUE_MAX);
+    if (g->hat.present) {
+        s->axes[n++] = (int16_t)(x * USER_GAMEPAD_VALUE_MAX);
+        s->axes[n] = (int16_t)(y * USER_GAMEPAD_VALUE_MAX);
+    }
+    for (unsigned i = 0; i < USER_GAMEPAD_BUTTON_MAX; ++i) s->buttons[i] = (uint16_t)buttons[i];
+}
+
+/* An XInput report after its type (0, the input report) and length: the
+ * buttons' 16 bits (up, down, left, right, start, back, the sticks, the
+ * bumpers, guide, none, A, B, X, Y), the triggers' bytes, then the sticks'
+ * X and Y, signed 16-bit and up positive. */
+static void xinput_values(struct user_gamepad *s, const uint8_t *r) {
+    /* The standard layout's buttons' bits; the triggers' 16 is never set. */
+    static const uint8_t bits[17] = {12, 13, 14, 15, 8, 9, 16, 16, 5, 4, 6, 7, 0, 1, 2, 3, 10};
+    unsigned held = r[2] | r[3] << 8;
+    for (unsigned i = 0; i < 17; ++i)
+        s->buttons[i] = held >> bits[i] & 1 ? USER_GAMEPAD_VALUE_MAX : 0;
+    s->buttons[6] = (uint16_t)(r[4] * USER_GAMEPAD_VALUE_MAX / 255);
+    s->buttons[7] = (uint16_t)(r[5] * USER_GAMEPAD_VALUE_MAX / 255);
+    for (unsigned i = 0; i < 4; ++i) {
+        int32_t value = (int16_t)(r[6 + 2 * i] | r[7 + 2 * i] << 8);
+        if (i & 1) value = -value;
+        s->axes[i] = (int16_t)(value < -USER_GAMEPAD_VALUE_MAX  ? -USER_GAMEPAD_VALUE_MAX
+                               : value > USER_GAMEPAD_VALUE_MAX ? USER_GAMEPAD_VALUE_MAX
+                                                                : value);
+    }
+}
+
+static void gamepad_report(struct gamepad *g, const uint8_t *report, uint32_t length) {
+    struct user_gamepad next = g->state;
+    if (g->xinput) {
+        /* Other messages (the lights' and rumble's state) have other types. */
+        if (length < 14 || report[0]) return;
+        xinput_values(&next, report);
+    } else {
+        if (g->ids) {
+            if (!length || report[0] != g->id) return;
+            ++report;
+            --length;
+        }
+        hid_pad_values(g, &next, report, length);
+    }
+    next.pressed = 0;
+    for (unsigned i = 0; i < next.button_count; ++i)
+        if (next.buttons[i] > PRESSED) next.pressed |= 1u << i;
+    if (memcmp(&next, &g->state, sizeof(next))) {
+        next.changed_us = time_us();
+        g->state = next;
+    }
+}
+
 static bool keyboard_is(const struct keyboard *k, const struct usb_host *host, unsigned slot) {
     return k->used && k->host == host && k->in.slot == slot;
 }
 
 static bool pointer_is(const struct pointer *p, const struct usb_host *host, unsigned slot) {
     return p->used && p->host == host && p->in.slot == slot;
+}
+
+static bool gamepad_is(const struct gamepad *g, const struct usb_host *host, unsigned slot) {
+    return g->used && g->host == host && g->in.slot == slot;
 }
 
 void usb_hid_report(const struct usb_host *host, unsigned slot, uint8_t dci, const uint8_t *data,
@@ -235,6 +379,9 @@ void usb_hid_report(const struct usb_host *host, unsigned slot, uint8_t dci, con
     for (unsigned i = 0; i < POINTERS; ++i)
         if (pointer_is(&pointers[i], host, slot) && pointers[i].in.dci == dci)
             pointer_report(&pointers[i], data, length);
+    for (unsigned i = 0; i < USER_GAMEPAD_MAX; ++i)
+        if (gamepad_is(&gamepads[i], host, slot) && gamepads[i].in.dci == dci)
+            gamepad_report(&gamepads[i], data, length);
 }
 
 /* An Input item's array of Consumer-page usages, the first one found, in
@@ -273,15 +420,41 @@ static void consumer_array(struct pointer *p, unsigned id, unsigned offset, uint
     p->volume_id = (uint8_t)id;
 }
 
+/* A gamepad's control: the first of its usage, in the first report that has
+ * any. An axis's usage given again takes the next axis free, so that no
+ * stick is lost where a descriptor repeats one, as the cheap pads with
+ * DragonRise's chip repeat Z. */
+static void gamepad_field(struct gamepad *g, uint32_t usage, const struct field *field,
+                          unsigned id) {
+    if (g->found && id != g->id) return;
+    struct field *target = 0;
+    if (usage >= 0x00010030 && usage <= 0x00010037) {
+        unsigned axis = usage - 0x00010030;
+        while (axis < 7 && g->axes[axis].present) ++axis;
+        target = &g->axes[axis];
+    } else if (usage == 0x00010039) target = &g->hat;
+    else if (usage > 0x00090000 && usage <= 0x00090000 + USER_GAMEPAD_BUTTON_MAX)
+        target = &g->buttons[usage - 0x00090001];
+    if (!target || target->present) return;
+    *target = *field;
+    g->id = (uint8_t)id;
+    g->found = true;
+}
+
 /* First find a report with a matching pair of axes. Then read the fields
  * in that report, including buttons or wheels described before either axis.
- * Other reports may have unrelated fields at the same offsets. */
-static bool parse_report_fields(const uint8_t *d, unsigned n, struct pointer *p, uint8_t *axes) {
+ * Other reports may have unrelated fields at the same offsets. A gamepad's
+ * controls are none of a pointer's: with g, only they are read, into g. */
+static bool parse_report_fields(const uint8_t *d, unsigned n, struct pointer *p, uint8_t *axes,
+                                struct gamepad *g) {
     struct globals {
         uint32_t page, size, count, id;
         int32_t minimum, maximum;
     } global = {0}, stack[8];
     unsigned depth = 0;
+    /* The collections open, and the depth of the gamepad's among them (0:
+     * outside one). */
+    unsigned collections = 0, pad = 0;
     uint32_t usages[16], usage_minimum = 0, usage_maximum = 0;
     unsigned usage_count = 0;
     bool range = false;
@@ -310,7 +483,8 @@ static bool parse_report_fields(const uint8_t *d, unsigned n, struct pointer *p,
             else if (tag == 7) global.size = value;
             else if (tag == 8 && value < 256) {
                 global.id = value;
-                p->ids = true;
+                if (g) g->ids = true;
+                else p->ids = true;
             } else if (tag == 9) global.count = value;
             else if (tag == 10) { /* PUSH */
                 if (depth == sizeof(stack) / sizeof(*stack)) return false;
@@ -327,6 +501,15 @@ static bool parse_report_fields(const uint8_t *d, unsigned n, struct pointer *p,
                 range = true;
             } else if (tag == 2) usage_maximum = usage;
         } else if (type == 0) {
+            if (tag == 10) { /* Collection: a pad's is an application one */
+                ++collections;
+                if (!pad && value == 1 && usage_count &&
+                    (usages[0] == 0x00010004 || usages[0] == 0x00010005))
+                    pad = collections;
+            } else if (tag == 12 && collections) { /* End Collection */
+                if (pad == collections) pad = 0;
+                --collections;
+            }
             if (tag == 8 && global.size) {
                 unsigned start = offsets[global.id], room = REPORT * 8 - start;
                 unsigned fields = global.count < room / global.size ? global.count : room / global.size;
@@ -335,7 +518,7 @@ static bool parse_report_fields(const uint8_t *d, unsigned n, struct pointer *p,
                  * in the interrupt buffer. */
                 offsets[global.id] = global.count > room / global.size ? REPORT * 8 : start + fields * global.size;
                 bool constant = value & 1, variable = value & 2, relative = value & 4;
-                if (!axes && !constant && !variable)
+                if (!g && !pad && !axes && !constant && !variable)
                     consumer_array(p, global.id, start, global.size, fields, global.minimum, global.maximum, range,
                                    usage_minimum, usage_maximum, usages, usage_count);
                 for (unsigned f = 0; !constant && variable && global.size <= 32 && f < fields; ++f) {
@@ -343,6 +526,16 @@ static bool parse_report_fields(const uint8_t *d, unsigned n, struct pointer *p,
                                                                                  : usage_maximum)
                                      : usage_count ? usages[f < usage_count ? f : usage_count - 1]
                                                    : 0;
+                    struct field field = {(uint16_t)(start + f * global.size),
+                                          (uint8_t)global.size,
+                                          true,
+                                          relative,
+                                          global.minimum,
+                                          global.maximum};
+                    if (g || pad) {
+                        if (g && pad) gamepad_field(g, usage, &field, global.id);
+                        continue;
+                    }
                     if (axes) {
                         unsigned axis = usage == 0x00010030 ? 1 : usage == 0x00010031 ? 2 : 0;
                         unsigned shift = relative ? 2 : 0;
@@ -355,12 +548,6 @@ static bool parse_report_fields(const uint8_t *d, unsigned n, struct pointer *p,
                         }
                         continue;
                     }
-                    struct field field = {(uint16_t)(start + f * global.size),
-                                          (uint8_t)global.size,
-                                          true,
-                                          relative,
-                                          global.minimum,
-                                          global.maximum};
                     struct field *target = 0;
                     if (usage == 0x000c00e9 || usage == 0x000c00ea) {
                         struct field *v = &p->volume[usage == 0x000c00ea];
@@ -387,7 +574,7 @@ static bool parse_report_fields(const uint8_t *d, unsigned n, struct pointer *p,
 
 static bool parse_report(const uint8_t *d, unsigned n, struct pointer *p) {
     uint8_t axes[256] = {0};
-    return parse_report_fields(d, n, p, axes) && parse_report_fields(d, n, p, 0) &&
+    return parse_report_fields(d, n, p, axes, 0) && parse_report_fields(d, n, p, 0, 0) &&
            (p->pointing || has_volume(p));
 }
 
@@ -400,6 +587,9 @@ unsigned usb_hid_kinds(const struct usb_host *host, unsigned slot, uint8_t dci) 
         if (pointer_is(&pointers[i], host, slot) && pointers[i].in.dci == dci)
             kinds |= (pointers[i].pointing ? USB_HID_POINTER : 0) |
                      (has_volume(&pointers[i]) ? USB_HID_VOLUME : 0);
+    for (unsigned i = 0; i < USER_GAMEPAD_MAX; ++i)
+        if (gamepad_is(&gamepads[i], host, slot) && gamepads[i].in.dci == dci)
+            kinds |= USB_HID_GAMEPAD;
     return kinds;
 }
 
@@ -411,11 +601,80 @@ unsigned usb_hid_attached(void) {
         if (pointers[i].used)
             kinds |= (pointers[i].pointing ? USB_HID_POINTER : 0) |
                      (has_volume(&pointers[i]) ? USB_HID_VOLUME : 0);
+    for (unsigned i = 0; i < USER_GAMEPAD_MAX; ++i)
+        if (gamepads[i].used) kinds |= USB_HID_GAMEPAD;
     return kinds;
+}
+
+/* A pad's USB ids and its product string in US English, as UTF-8 (a
+ * surrogate pair's halves as '?'), into report_descriptor, which DMA
+ * reaches. */
+static void gamepad_identify(struct gamepad *g, unsigned slot) {
+    uint8_t *d = report_descriptor;
+    if (!g->host->control(slot, 0x80, 6, 0x0100, 0, d, 18, 200000) || d[1] != 1) return;
+    g->state.vendor = (uint16_t)(d[8] | d[9] << 8);
+    g->state.product = (uint16_t)(d[10] | d[11] << 8);
+    uint8_t index = d[15];
+    if (!index || !g->host->control(slot, 0x80, 6, 0x0300 | index, 0x0409, d, 255, 200000) ||
+        d[1] != 3)
+        return;
+    static const uint8_t lead[4] = {0, 0, 0xc0, 0xe0};
+    char *name = g->state.name;
+    for (unsigned at = 2, length = 0; at + 1 < d[0]; at += 2) {
+        unsigned c = d[at] | d[at + 1] << 8;
+        if (c >= 0xd800 && c < 0xe000) c = '?';
+        unsigned bytes = c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+        if (!c || length + bytes > USER_GAMEPAD_NAME_MAX) break;
+        name[length] = (char)(lead[bytes] | c >> 6 * (bytes - 1));
+        for (unsigned i = 1; i < bytes; ++i)
+            name[length + i] = (char)(0x80 | (c >> 6 * (bytes - 1 - i) & 0x3f));
+        length += bytes;
+    }
+}
+
+/* A report's transfer: the endpoint's packet, at most a report buffer. */
+static uint32_t transfer_length(const struct usb_endpoint *in) {
+    return in->max_packet && in->max_packet < REPORT ? in->max_packet : REPORT;
+}
+
+/* A pad found: its ids, its layout, how many controls it reports, and its
+ * reports. */
+static bool gamepad_start(struct gamepad *g, unsigned slot) {
+    struct user_gamepad *s = &g->state;
+    gamepad_identify(g, slot);
+    uint32_t id = (uint32_t)s->vendor << 16 | s->product;
+    bool standard = g->xinput;
+    for (unsigned i = 0; i < sizeof(direct_input_pads) / sizeof(*direct_input_pads); ++i)
+        standard |= id == direct_input_pads[i];
+    if (standard) {
+        s->axis_count = 4;
+        s->button_count = 17;
+    } else {
+        for (unsigned i = 0; i < 8; ++i) s->axis_count += g->axes[i].present;
+        s->axis_count += g->hat.present ? 2 : 0;
+        for (unsigned i = 0; i < USER_GAMEPAD_BUTTON_MAX; ++i)
+            if (g->buttons[i].present) s->button_count = (uint16_t)(i + 1);
+    }
+    s->flags = USER_GAMEPAD_CONNECTED | (standard ? USER_GAMEPAD_STANDARD : 0);
+    s->changed_us = time_us();
+    g->used = true;
+    return g->host->interrupt_in(&g->in, g->report, transfer_length(&g->in)) || (g->used = false);
 }
 
 bool usb_hid_attach(const struct usb_host *host, unsigned slot, unsigned interface,
                     uint8_t protocol, const struct usb_endpoint *in, uint16_t report_length) {
+    struct gamepad *g = 0;
+    for (unsigned i = 0; i < USER_GAMEPAD_MAX && !g; ++i)
+        if (!gamepads[i].used) g = &gamepads[i];
+    if (protocol == USB_HID_XINPUT) {
+        if (!g) return false;
+        *g = (struct gamepad){.host = host, .in = *in, .xinput = true};
+        /* No HID requests. Some other makers' pads report only after this
+         * request of Windows' driver, as Linux's xpad has found. */
+        (void)host->control(slot, 0xc1, 0x01, 0x0100, (uint16_t)interface, report_descriptor, 20,
+                            200000);
+        return gamepad_start(g, slot);
+    }
     /* No repeats while nothing changes (SET_IDLE 0), which some refuse. */
     (void)host->control(slot, 0x21, 0x0a, 0, (uint16_t)interface, 0, 0, 200000);
     if (protocol == 1) {
@@ -429,22 +688,32 @@ bool usb_hid_attach(const struct usb_host *host, unsigned slot, unsigned interfa
         }
         return false;
     }
-    if (!report_length || report_length > sizeof(report_descriptor)) return false;
-    for (unsigned i = 0; i < POINTERS; ++i) {
-        struct pointer *p = &pointers[i];
-        if (p->used) continue;
-        *p = (struct pointer){.host = host, .in = *in};
-        if (!host->control(slot, 0x81, 6, 0x2200, (uint16_t)interface, report_descriptor,
-                           report_length, 200000) ||
-            !parse_report(report_descriptor, report_length, p))
-            return false;
-        /* The report protocol, which the descriptor describes. */
-        (void)host->control(slot, 0x21, 0x0b, 1, (uint16_t)interface, 0, 0, 200000);
-        p->used = true;
-        uint32_t length = in->max_packet && in->max_packet < REPORT ? in->max_packet : REPORT;
-        return host->interrupt_in(&p->in, p->report, length) || (p->used = false);
+    if (!report_length || report_length > sizeof(report_descriptor) ||
+        !host->control(slot, 0x81, 6, 0x2200, (uint16_t)interface, report_descriptor, report_length,
+                       200000))
+        return false;
+    bool pad = false;
+    if (g) {
+        *g = (struct gamepad){.host = host, .in = *in};
+        pad = parse_report_fields(report_descriptor, report_length, 0, 0, g) && g->found;
     }
-    return false;
+    struct pointer *p = 0;
+    for (unsigned i = 0; i < POINTERS && !p; ++i)
+        if (!pointers[i].used) p = &pointers[i];
+    if (p) {
+        *p = (struct pointer){.host = host, .in = *in};
+        p->used = parse_report(report_descriptor, report_length, p);
+        /* The report protocol, which the descriptor describes. */
+        if (p->used) (void)host->control(slot, 0x21, 0x0b, 1, (uint16_t)interface, 0, 0, 200000);
+    }
+    if (pad) {
+        /* A pointer or volume keys in collections beside the pad's take their
+         * reports from its transfer. */
+        if (!gamepad_start(g, slot) && p) p->used = false;
+        return g->used;
+    }
+    if (!p || !p->used) return false;
+    return host->interrupt_in(&p->in, p->report, transfer_length(in)) || (p->used = false);
 }
 
 void usb_hid_detach(const struct usb_host *host, unsigned slot) {
@@ -464,6 +733,13 @@ void usb_hid_detach(const struct usb_host *host, unsigned slot) {
                 push_sample(0);
             }
         }
+    for (unsigned i = 0; i < USER_GAMEPAD_MAX; ++i)
+        if (gamepad_is(&gamepads[i], host, slot)) gamepads[i].used = false;
+}
+
+void usb_gamepad_read(struct user_gamepad *pads, unsigned count) {
+    for (unsigned i = 0; i < count && i < USER_GAMEPAD_MAX; ++i)
+        pads[i] = gamepads[i].used ? gamepads[i].state : (struct user_gamepad){0};
 }
 
 void usb_hid_key(uint8_t code, bool down) { queue_key(code, down); }

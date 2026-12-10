@@ -9,6 +9,9 @@ Painting, compositing and text on SOS2.
 - Filters: wide Gaussian blurs run on a reduced copy (YouTube's poster blur
   took 250 ms on the Nexus 5), and NEON blends never read or write past
   their pixel buffers.
+- Forms: a switch (<input type=checkbox switch>) is painted by the port's
+  SwitchAdwaita, a track and a thumb as GTK draws its switch, and sized as
+  one: WebKit's Adwaita theme paints none.
 - Animations: the cubic Bezier solver's bisection stops at a floor of
   precision, as in later WebKit: given none (a transition of infinite
   duration), it spun the page forever.
@@ -564,6 +567,36 @@ Painting, compositing and text on SOS2.
  
  bool convertWOFFToSfntIfNecessary(RefPtr<SharedBuffer>&)
  {
+--- a/Source/WebCore/platform/graphics/adwaita/ControlFactoryAdwaita.cpp
++++ b/Source/WebCore/platform/graphics/adwaita/ControlFactoryAdwaita.cpp
+@@ -40,6 +40,10 @@
+ #include "SliderThumbAdwaita.h"
+ #include "SliderThumbPart.h"
+ #include "SliderTrackAdwaita.h"
++#if PLATFORM(SOS2)
++#include "SwitchAdwaita.h"
++#include "SwitchPart.h"
++#endif
+ #include "TextAreaPart.h"
+ #include "TextFieldAdwaita.h"
+ #include "TextFieldPart.h"
+@@ -141,10 +145,15 @@ std::unique_ptr<PlatformControl> ControlFactoryAdwaita::createPlatformSliderTrac
+     return makeUnique<SliderTrackAdwaita>(part, *this);
+ }
+ 
+-std::unique_ptr<PlatformControl> ControlFactoryAdwaita::createPlatformSwitch(SwitchPart&)
++std::unique_ptr<PlatformControl> ControlFactoryAdwaita::createPlatformSwitch(SwitchPart& part)
+ {
++#if PLATFORM(SOS2)
++    return makeUnique<SwitchAdwaita>(part, *this);
++#else
++    UNUSED_PARAM(part);
+     notImplemented();
+     return nullptr;
++#endif
+ }
+ 
+ std::unique_ptr<PlatformControl> ControlFactoryAdwaita::createPlatformTextArea(TextAreaPart& part)
 --- a/Source/WebCore/platform/graphics/cpu/arm/filters/FEBlendNeonApplier.cpp
 +++ b/Source/WebCore/platform/graphics/cpu/arm/filters/FEBlendNeonApplier.cpp
 @@ -120,6 +120,7 @@ void FEBlendNeonApplier::applyPlatform(unsigned char* srcPixelArrayA, unsigned c
@@ -912,6 +945,46 @@ Painting, compositing and text on SOS2.
              if (auto* viewportConstrainedObjects = m_renderView.frameView().viewportConstrainedObjects()) {
                  for (auto& renderer : *viewportConstrainedObjects) {
                      if (auto* layer = renderer.layer())
+--- a/Source/WebCore/rendering/adwaita/RenderThemeAdwaita.cpp
++++ b/Source/WebCore/rendering/adwaita/RenderThemeAdwaita.cpp
+@@ -94,6 +94,9 @@ bool RenderThemeAdwaita::canCreateControlPartForRenderer(const RenderElement& re
+     case StyleAppearance::SliderHorizontal:
+     case StyleAppearance::SliderVertical:
+     case StyleAppearance::SquareButton:
++#if PLATFORM(SOS2)
++    case StyleAppearance::Switch:
++#endif
+         return true;
+     default:
+         break;
+@@ -132,6 +135,9 @@ bool RenderThemeAdwaita::supportsFocusRing(const RenderElement&, const Style::Co
+     case StyleAppearance::Checkbox:
+     case StyleAppearance::SliderHorizontal:
+     case StyleAppearance::SliderVertical:
++#if PLATFORM(SOS2)
++    case StyleAppearance::Switch:
++#endif
+         return true;
+     default:
+         break;
+@@ -429,6 +435,17 @@ Style::PreferredSizePair RenderThemeAdwaita::controlSize(StyleAppearance appeara
+             spinButtonSizeHeight = Style::PreferredSize::Fixed { fontCascade.size() };
+         return { WTF::move(spinButtonSizeWidth), WTF::move(spinButtonSizeHeight) };
+     }
++#if PLATFORM(SOS2)
++    case StyleAppearance::Switch: {
++        auto switchWidth = zoomedSize.width();
++        auto switchHeight = zoomedSize.height();
++        if (switchWidth.isSizingKeywordOrAuto())
++            switchWidth = 32_css_px * zoomFactor;
++        if (switchHeight.isSizingKeywordOrAuto())
++            switchHeight = 18_css_px * zoomFactor;
++        return { WTF::move(switchWidth), WTF::move(switchHeight) };
++    }
++#endif
+     default:
+         break;
+     }
 --- a/Source/WebCore/rendering/svg/SVGTextMetricsBuilder.cpp
 +++ b/Source/WebCore/rendering/svg/SVGTextMetricsBuilder.cpp
 @@ -104,7 +104,7 @@ void SVGTextMetricsBuilder::advanceIterator(ComplexTextController& complexTextCo

@@ -8,8 +8,9 @@
 // each object's port reaches it in a connect event. A worker ends when its last
 // object goes or when it closes itself.
 #include "web_workers.h"
+#include "web_cachestorage.h"
+#include "web_network.h"
 #include "web_storage.h"
-#include <WebCore/CacheStorageProvider.h>
 #include <WebCore/ClientOrigin.h>
 #include <WebCore/EmptyClients.h>
 #include <WebCore/Page.h>
@@ -34,7 +35,6 @@
 
 namespace SOS2 {
 void configureWorkerNavigation(WebCore::PageConfiguration &);
-void configureNetwork(WebCore::PageConfiguration &);
 
 using namespace WebCore;
 
@@ -188,23 +188,15 @@ private:
     // As WebKit's WebSharedWorkerContextManagerConnection::launchSharedWorker.
     void launch(const SharedWorkerKey &key, Worker &worker, WorkerFetchResult &&result,
                 WorkerInitializationData &&data) {
-        auto configuration = pageConfigurationWithEmptyClients(PageIdentifier::generate(),
-                                                               PAL::SessionID::defaultSessionID());
-        configureWorkerNavigation(configuration);
-        configureNetwork(configuration);
-        configureStorage(configuration);
-        Ref page = Page::create(WTF::move(configuration));
-        applySettings(page->settings());
+        Ref page = createWorkerPage();
         if (!data.clientIdentifier)
             data.clientIdentifier = ScriptExecutionContextIdentifier::generate();
         page->setupForRemoteWorker(result.responseURL, key.origin.topOrigin, result.referrerPolicy,
                                    data.advancedPrivacyProtections);
-        static NeverDestroyed<Ref<CacheStorageProvider>> cacheStorage(
-            CacheStorageProvider::create());
         SharedWorkerContextManager::singleton().registerSharedWorkerThread(
             SharedWorkerThreadProxy::create(WTF::move(page), worker.identifier, key.origin,
                                             WTF::move(result), WorkerOptions{worker.options},
-                                            WTF::move(data), cacheStorage->get()));
+                                            WTF::move(data), cacheStorageProvider()));
         worker.running = true;
         for (auto &[object, port] : worker.objects)
             context().postConnectEvent(worker.identifier, TransferredMessagePort{port},
@@ -231,6 +223,17 @@ class Provider final : public SharedWorkerProvider {
 };
 
 } // namespace
+
+Ref<Page> createWorkerPage() {
+    auto configuration = pageConfigurationWithEmptyClients(PageIdentifier::generate(),
+                                                           PAL::SessionID::defaultSessionID());
+    configureWorkerNavigation(configuration);
+    configureNetwork(configuration);
+    configureStorage(configuration);
+    Ref page = Page::create(WTF::move(configuration));
+    applySettings(page->settings());
+    return page;
+}
 
 void installSharedWorkers() {
     static NeverDestroyed<Provider> provider;

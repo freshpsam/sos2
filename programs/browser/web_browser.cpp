@@ -7,6 +7,8 @@
 #include <WebCore/FrameLoader.h>
 #include <WebCore/FrameLoadRequest.h>
 #include <WebCore/FrameDestructionObserverInlines.h>
+#include <WebCore/BackForwardController.h>
+#include <WebCore/HistoryItem.h>
 #include <WebCore/LocalFrame.h>
 #include <WebCore/LocalFrameInlines.h>
 #include <WebCore/Page.h>
@@ -18,12 +20,9 @@
 
 namespace SOS2 {
 using namespace WTF;
+// Back goes through the page's session history (SessionHistory in
+// web_navigation.cpp), which keeps no documents: the entry loads again.
 static String failedURL;
-// Addresses only: each renderer owns its history, with no saved documents or
-// page images. Back reloads the target through the normal navigation path.
-static Vector<URL> history;
-static String pendingBack;
-static URL firstURL;
 static bool forcePublish = false;
 static user_browser_state previous{};
 static bool backAvailable = false;
@@ -45,31 +44,15 @@ URL initialBrowserURL() {
             result = URL("about:blank"_s);
         }
     }
-    firstURL = result;
     return result;
 }
 
-void browserFailed(const URL &url) {
-    failedURL = url.string();
-    pendingBack = {};
-}
+void browserFailed(const URL &url) { failedURL = url.string(); }
 
 void browserCommitted(WebCore::Document &document) {
-    if (!firstURL.isValid()) return;
-    const auto &url = document.url();
     // An internal failure document must not replace the last requested address.
-    if (url.isAboutBlank() && !failedURL.isEmpty()) return;
+    if (document.url().isAboutBlank() && !failedURL.isEmpty()) return;
     failedURL = {};
-    if (!valid(url)) return;
-    if (firstURL.isValid() &&
-        (!history.isEmpty() || !url.isAboutBlank() || firstURL.isAboutBlank())) {
-        auto *loader = document.frame() ? document.frame()->loader().documentLoader() : nullptr;
-        if (!pendingBack.isEmpty() && loader && loader->originalURL().string() == pendingBack &&
-            !history.isEmpty())
-            history.last() = url; // A redirect while going back replaces that address.
-        else if (history.isEmpty() || history.last() != url) history.append(url);
-        pendingBack = {};
-    }
 }
 
 static URL displayedURL(WebCore::LocalFrame &frame) {
@@ -78,9 +61,16 @@ static URL displayedURL(WebCore::LocalFrame &frame) {
     return failedURL.isEmpty() ? frame.document()->url() : URL(failedURL);
 }
 
-static bool canGoBack(const URL &current) {
-    if (history.isEmpty()) return false;
-    return history.size() > 1 || (pendingBack.isEmpty() && current != history.last());
+// While an address loads, or after it failed, Back returns to the entry still
+// current, the page it left; else to the one before.
+static bool returnsToCurrent(WebCore::LocalFrame &frame) {
+    auto *provisional = frame.loader().provisionalDocumentLoader();
+    return !failedURL.isEmpty() || (provisional && !provisional->url().isAboutBlank());
+}
+
+static bool canGoBack(WebCore::Page &page, WebCore::LocalFrame &frame) {
+    if (returnsToCurrent(frame)) return page.backForward().currentItem();
+    return page.backForward().canGoBackOrForward(-1);
 }
 
 static void load(WebCore::LocalFrame &frame, URL &&target) {
@@ -91,17 +81,40 @@ static void load(WebCore::LocalFrame &frame, URL &&target) {
 
 bool browserCanGoBack() { return backAvailable; }
 
+bool browserNotice(const String &text) {
+    // At most the line's bytes, cut between characters.
+    auto encoded = text.simplifyWhiteSpace(isASCIIWhitespace<char16_t>).utf8();
+    size_t length = std::min<size_t>(encoded.length(), USER_BROWSER_TITLE_MAX);
+    while (length < encoded.length() && length && (encoded.data()[length] & 0xc0) == 0x80)
+        --length;
+    return length && !sos2_browser_notice(encoded.data(), length);
+}
+
+bool browserOpen(const URL &url) {
+    if (!valid(url) || url.isAboutBlank()) return false;
+    user_browser_command command{};
+    command.action = USER_BROWSER_NAVIGATE;
+    auto encoded = url.string().utf8();
+    memcpy(command.url, encoded.data(), encoded.length());
+    return !sos2_browser_open(&command);
+}
+
 void browserBack(WebCore::Page &page) {
     auto frame = page.localMainFrame();
     if (!frame || !frame->document()) return;
-    auto current = displayedURL(*frame);
-    if (!canGoBack(current)) return;
-    // An unfinished/failed new navigation has not entered the history yet.
-    // Return to its predecessor without discarding that predecessor too.
-    if (!pendingBack.isEmpty() || current == history.last()) history.removeLast();
-    URL target = history.last();
-    pendingBack = target.string();
-    load(*frame, WTF::move(target));
+    if (!returnsToCurrent(*frame)) {
+        page.backForward().goBack();
+        return;
+    }
+    // A load still under way leaves its page showing: stopping it is enough.
+    if (failedURL.isEmpty()) {
+        frame->loader().stopAllLoaders();
+        return;
+    }
+    // After a failure the entry is still the page before it (the failure page
+    // makes none). Its address loads again, as that same entry: going to the
+    // entry itself would only move within the failure page's document.
+    if (RefPtr item = page.backForward().currentItem()) load(*frame, URL(item->url()));
 }
 
 void browserReload(WebCore::Page &page) {
@@ -130,7 +143,6 @@ void handleBrowserCommands(WebCore::Page &page) {
     if (!frame || !frame->document() || command.action != USER_BROWSER_NAVIGATE) return;
     URL target(String::fromUTF8(command.url));
     if (!valid(target)) return;
-    pendingBack = {};
     load(*frame, WTF::move(target));
 }
 
@@ -139,7 +151,7 @@ void publishBrowserState(WebCore::Page &page) {
     if (!frame || !frame->document()) return;
     user_browser_state state{};
     URL url = displayedURL(*frame);
-    backAvailable = canGoBack(url);
+    backAvailable = canGoBack(page, *frame);
     auto encoded = url.string().utf8(), title = frame->document()->title().utf8();
     if (encoded.length() <= USER_BROWSER_URL_MAX)
         memcpy(state.url, encoded.data(), encoded.length());

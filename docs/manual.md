@@ -39,7 +39,7 @@ x86, 64 on arm64 and x64). `sdk/runtime/syscall.h` has the inline `call4`.
 - A result from -4095 to -1 is an error (below); anything else is a value
   or an address. An address may read as negative on x86, so a result that
   may be one is tested as `(unsigned)result >= (unsigned)-4095`.
-- There are 50 calls, numbered 0 to 49 without gaps. Any other number
+- There are 56 calls, numbered 0 to 55 without gaps. Any other number
   returns `USER_ENOSYS`.
 - The kernel checks every pointer: a bad one returns `USER_EFAULT`, never a
   fault. A structure's size is never passed beside it: `USER_ABI_VERSION`
@@ -58,9 +58,9 @@ One scheme names everything that crosses to the kernel:
 - A call is `SYS_<OBJECT>_<VERB>`, or `SYS_<OBJECT>_<NOUN>` where it only
   reads or sets that noun. The objects are PROCESS, CLOCK, RANDOM, THREAD,
   MEMORY, FILE (a handle), PATH (a name), VOLUME, NET, SURFACE, EVENT,
-  HAPTIC, AUDIO, GPU, UPDATE and BROWSER. `SYS_GPU` and `SYS_UPDATE`, which
-  Mesa and the updater alone call, take their verb as a first argument, an
-  operation.
+  HAPTIC, CLIPBOARD, GAMEPAD, AUDIO, GPU, UPDATE and BROWSER. `SYS_GPU` and
+  `SYS_UPDATE`, which Mesa and the updater alone call, take their verb as a
+  first argument, an operation.
 - What streams is opened, closed, read and written: OPEN, CLOSE, READ and
   WRITE mean the same for files, connections, events and sound.
 - INFO describes a thing; STATUS is the state of a stream the process
@@ -170,7 +170,7 @@ struct user_start {
 
 ## Threads
 
-A process has up to 64 threads (`USER_THREAD_MAX`). The first has id 1.
+A process has up to 128 threads (`USER_THREAD_MAX`). The first has id 1.
 
 | No. | Call | Arguments | Result |
 | --- | --- | --- | --- |
@@ -353,6 +353,10 @@ keeps its own copy of what was presented, and scales it to the screen.
 | 38 | `SYS_SURFACE_KEYBOARD` | 1 or 0 | 0 |
 | 39 | `SYS_EVENT_READ` | `struct user_event *`, count, timeout in µs | events stored |
 | 40 | `SYS_HAPTIC_TAP` | | 0 |
+| 50 | `SYS_SURFACE_MULTITOUCH` | 1 or 0 | 0 |
+| 53 | `SYS_CLIPBOARD_WRITE` | text, length | 0 |
+| 54 | `SYS_CLIPBOARD_READ` | buffer, size | the text's length |
+| 55 | `SYS_GAMEPAD_READ` | `struct user_gamepad *`, count | slots stored |
 
 - **`SYS_SURFACE_PRESENT`** shows a frame: `pixels`, always the address of
   a whole surface's buffer, and up to 12 rectangles of it
@@ -380,6 +384,16 @@ keeps its own copy of what was presented, and scales it to the screen.
 - **`SYS_HAPTIC_TAP`** buzzes a phone's vibrator, once for each press the
   program was sent (four at most wait), until 250 ms after the latest.
   `USER_EAGAIN`: no press waits.
+- **`SYS_CLIPBOARD_WRITE`** sets the system's one clipboard, UTF-8 text
+  that every page and app shares, to `length` bytes (`USER_CLIPBOARD_MAX`,
+  a megabyte, at most; 0 empties it). **`SYS_CLIPBOARD_READ`** copies up to
+  `size` bytes of it and returns its whole length, which may be more: a
+  program that gets more than it asked for asks again with room for all.
+- **`SYS_GAMEPAD_READ`** stores the first `count` of the USB gamepads'
+  slots (`USER_GAMEPAD_MAX`, 4) and returns how many: none while the
+  program is not on screen, as browsers keep pads from hidden pages. There
+  is no event: a program reads as often as it draws. A pad takes the first
+  free slot when it comes and keeps it until it goes.
 
 `struct user_event` is `type`, `flags`, `modifiers`, `code`, `x`, `y`,
 `delta_x`, `delta_y`:
@@ -397,6 +411,26 @@ keeps its own copy of what was presented, and scales it to the screen.
 
 `modifiers` holds `USER_KEY_SHIFT` (1), `USER_KEY_CTRL` (2), `USER_KEY_ALT`
 (4), `USER_KEY_META` (8) and `USER_KEY_CAPS_LOCK` (16).
+
+`struct user_gamepad` is `changed_us`, `flags`, `pressed`, `vendor`,
+`product`, `axis_count`, `button_count`, `axes`, `buttons` and `name`, all
+zeros for an empty slot. `flags` has `USER_GAMEPAD_CONNECTED`, and
+`USER_GAMEPAD_STANDARD` when the controls are in the order of the
+[W3C standard gamepad](https://w3c.github.io/gamepad/#remapping): 4 axes,
+the left stick's X and Y and the right's, and 17 buttons, A, B, X, Y, the
+bumpers, the triggers, back, start, the sticks, up, down, left, right and
+home. Xbox 360-style (XInput) pads, the DualShock 4, the DualSense and
+Logitech's F310, F510 and F710 in D mode are standard. Another pad has its
+axes in the order of their HID usages (X, Y, Z, Rx, Ry, Rz, Slider, Dial),
+then its hat switch as two, and its buttons as the HID Button page numbers
+them (`USER_GAMEPAD_AXIS_MAX` and `USER_GAMEPAD_BUTTON_MAX` at most). An
+axis runs from -`USER_GAMEPAD_VALUE_MAX` (left, up) to
+`USER_GAMEPAD_VALUE_MAX` (32767), a button from 0 to it, and `pressed` has
+a bit for each button pressed, an analogue one past 30/255 of its travel.
+`changed_us` is when a value last changed, or the pad came
+(`USER_CLOCK_MONOTONIC`); `vendor` and `product` are its USB ids, and
+`name` its product string, UTF-8 and NUL-terminated, or empty. Rumble and
+lights are not driven.
 
 ## Audio
 
@@ -449,6 +483,8 @@ Mesa, in the system's GL library, which programs use through
 | 47 | `SYS_UPDATE` | operation, address, size | by operation |
 | 48 | `SYS_BROWSER_COMMAND` | `struct user_browser_command *` | 1, or 0 for none |
 | 49 | `SYS_BROWSER_STATE` | `struct user_browser_state *` | 0 |
+| 51 | `SYS_BROWSER_OPEN` | `struct user_browser_command *` | 0 |
+| 52 | `SYS_BROWSER_NOTICE` | text, length | 0 |
 
 - **`SYS_UPDATE`** installs system updates and app packages, lists and
   removes apps, and restarts the device. Only the system's updater may call
@@ -458,7 +494,13 @@ Mesa, in the system's GL library, which programs use through
   `USER_BROWSER_NAVIGATE` with an address. A command event says when one
   waits. **`SYS_BROWSER_STATE`** tells the desktop the page's address and
   title for the top bar and its card. An app's title is its name, whatever
-  it reports.
+  it reports. **`SYS_BROWSER_OPEN`** opens an `http` or `https` address in a
+  new page, shown, for a link to a new window or a script's window; only the
+  page in view may (`USER_EBUSY` for another). **`SYS_BROWSER_NOTICE`** shows
+  a line of text, `USER_BROWSER_TITLE_MAX` bytes at most, in green in the top
+  bar's title place for five seconds, over whichever page is in view or the
+  desktop: a finished download or a web notification. A tap on it shows the
+  page that sent it.
 
 # Part 2: writing an app
 
@@ -672,7 +714,9 @@ rules.
 | `int sos2_path_absolute(const char *path, char out[USER_PATH_MAX + 1])` | A path made absolute and canonical, as the C library does before every file call. |
 | `int sos2_gpu(unsigned operation, uintptr_t argument)` | [`SYS_GPU`](#gpu). |
 | `int sos2_update(unsigned operation, void *data, uint32_t size)` | [`SYS_UPDATE`](#system-programs), the updater's. |
-| `int sos2_browser_command(struct user_browser_command *)`, `int sos2_browser_state(const struct user_browser_state *)` | The engine's; they do nothing for an app. |
+| `int sos2_browser_command(struct user_browser_command *)`, `int sos2_browser_state(const struct user_browser_state *)`, `int sos2_browser_open(const struct user_browser_command *)`, `int sos2_browser_notice(const char *, size_t)` | The engine's, [above](#system-programs); an app gets no commands and keeps its name for a title, but may open pages and show notices. |
+| `int sos2_clipboard_write(const char *text, size_t length)`, `int sos2_clipboard_read(char *buffer, size_t size)` | The system's clipboard, [`SYS_CLIPBOARD_WRITE` and `SYS_CLIPBOARD_READ`](#surface-and-events). |
+| `int sos2_gamepad_read(struct user_gamepad *pads, unsigned count)` | The USB gamepads, [`SYS_GAMEPAD_READ`](#surface-and-events). |
 
 `struct sos2_device` with `sos2_device_register` lets a library serve a
 device path such as
@@ -693,7 +737,7 @@ system's GL library is the one shared library, and `libgles` reaches it.
 | Paths | `mkdir`, `rmdir`, `unlink`, `rename`, `access`, `realpath`, `chdir`, `getcwd`, `statvfs`, `opendir`, `readdir`, `closedir` | Relative paths and `.`/`..` are resolved by the library; a path is at most 127 bytes once absolute. No links, owners or modes: `link` and `readlink` fail. |
 | Time | `clock_gettime` and `clock_getres` (`CLOCK_MONOTONIC`, `CLOCK_REALTIME`, `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`), `gettimeofday`, `time`, `nanosleep`, `usleep`, `sleep`, `times`, `getrusage` | The wall clock is UTC, with no time zones, and fails with `ENODEV` until the device has learned the time. Microsecond resolution. |
 | Memory | `malloc` and family, `posix_memalign`, `mmap`, `munmap`, `mprotect`, `madvise(MADV_DONTNEED)`, `msync`, `mincore` | `mmap` is private only: anonymous memory (`MAP_ALIGNED(n)` aligns it to 2^n bytes), or a file read into memory. No `MAP_SHARED`, no `MAP_FIXED`; an address is a hint. `malloc`'s own area is 48 MiB on the 32-bit systems, 512 MiB on the others, and never shrinks. |
-| Threads | `pthread_create`, `join`, `detach`, `exit`, `self`, `once`, attributes (stack, stack size, detach state), keys (64), mutexes (recursive or not; `timedlock`), condition variables (with `pthread_condattr_setclock`), read-write locks, barriers; `<semaphore.h>`; `sched_yield`; C11 `_Thread_local` | A stack is 512 KiB unless set, 4 MiB at most, with guard pages. 64 threads at once. No cancellation, and `pthread_sigmask` does nothing. |
+| Threads | `pthread_create`, `join`, `detach`, `exit`, `self`, `once`, attributes (stack, stack size, detach state), keys (64), mutexes (recursive or not; `timedlock`), condition variables (with `pthread_condattr_setclock`), read-write locks, barriers; `<semaphore.h>`; `sched_yield`; C11 `_Thread_local` | A stack is 512 KiB unless set, 4 MiB at most, with guard pages. 128 threads at once. No cancellation, and `pthread_sigmask` does nothing. |
 | Other | `getentropy` (256 bytes a call), `sysconf` (page size, CPUs, open files, threads, memory), `getpid`, `poll`, `isatty`, `abort`, `exit` and `atexit` | `poll` reports every open descriptor ready and otherwise only sleeps. `syslog` discards. `getuid` and its kin return 0. |
 
 C++ (libstdc++ with exceptions, threads and thread-local storage) is part
@@ -711,6 +755,7 @@ app builder compiles C sources only.
 | Surface | 640-1152 × 432 pixels; 218 rows above the touch keyboard |
 | Rectangles a frame | 12 |
 | Queued events | 128 |
+| Gamepads | 4, USB |
 | Memory | 544 MiB (32-bit), 1 GiB (64-bit), within free RAM |
 | Threads | 64 |
 | Open files and directories | 64 |

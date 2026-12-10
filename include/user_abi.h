@@ -120,6 +120,11 @@
 #define SYS_BROWSER_COMMAND  48 /* struct user_browser_command *: 1, or 0 for none */
 #define SYS_BROWSER_STATE    49 /* const struct user_browser_state * */
 #define SYS_SURFACE_MULTITOUCH 50 /* 1 or 0, native apps */
+#define SYS_BROWSER_OPEN     51 /* const struct user_browser_command *: a new page */
+#define SYS_BROWSER_NOTICE   52 /* text, length (USER_BROWSER_TITLE_MAX at most) */
+#define SYS_CLIPBOARD_WRITE  53 /* text, length (USER_CLIPBOARD_MAX at most) */
+#define SYS_CLIPBOARD_READ   54 /* buffer, size: the text's whole length */
+#define SYS_GAMEPAD_READ     55 /* struct user_gamepad *, count: how many stored */
 
 /* Errors: the C library's errno values, negated (the same in the four
  * builds; sdk/runtime/system.c checks them against <errno.h>). */
@@ -161,11 +166,11 @@
 #define USER_CLOCK_PROCESS   2u
 #define USER_CLOCK_THREAD    3u
 
-/* Threads per process: a page's GC markers, compiler threads, image decoders
- * and its sites' workers. A thread that exits is gone at once: its completion
- * word, which SYS_THREAD_CREATE set to its id, becomes 0 and its waiters
- * wake. */
-#define USER_THREAD_MAX 64u
+/* Threads per process: a page's GC markers, compiler threads, image decoders,
+ * audio and media threads and its sites' workers, of which some pages start
+ * dozens. A thread that exits is gone at once: its completion word, which
+ * SYS_THREAD_CREATE set to its id, becomes 0 and its waiters wake. */
+#define USER_THREAD_MAX 128u
 /* A thread's stack pointer and stack size alignment. */
 #if defined(__LP64__) || defined(__i386__)
 #define USER_STACK_ALIGN 16u
@@ -278,6 +283,24 @@
 #define USER_AUDIO_RATE     48000u
 #define USER_AUDIO_CHANNELS 2u
 #define USER_AUDIO_DEVICE   1u /* user_audio_status.flags: a device plays the streams */
+
+/* The system's clipboard: UTF-8 text that every page and app shares. */
+#define USER_CLIPBOARD_MAX (1u << 20)
+
+/* USB gamepads (struct user_gamepad), each in the slot it took when it came,
+ * the first free one, until it goes. An axis runs from
+ * -USER_GAMEPAD_VALUE_MAX (left, up) to USER_GAMEPAD_VALUE_MAX, a button from
+ * 0 to it. A pad with USER_GAMEPAD_STANDARD has the W3C standard gamepad's 4
+ * axes and 17 buttons in its order; another has its axes in the order of
+ * their HID usages (X, Y, Z, Rx, Ry, Rz, Slider, Dial), then its hat switch
+ * as two axes, and its buttons as the HID Button page numbers them. */
+#define USER_GAMEPAD_MAX        4u
+#define USER_GAMEPAD_AXIS_MAX   10u
+#define USER_GAMEPAD_BUTTON_MAX 32u
+#define USER_GAMEPAD_NAME_MAX   51u
+#define USER_GAMEPAD_VALUE_MAX  32767
+#define USER_GAMEPAD_CONNECTED  1u /* user_gamepad.flags */
+#define USER_GAMEPAD_STANDARD   2u
 
 #define USER_BROWSER_URL_MAX   2047u
 #define USER_BROWSER_TITLE_MAX 127u
@@ -426,6 +449,20 @@ struct user_audio_status {
     /* 0: the 64-bit field's alignment would otherwise end the structure in
      * padding, which the kernel copies out without writing. */
     uint32_t reserved;
+};
+
+/* A gamepad's slot, all zeros while none is in it. pressed has a bit for each
+ * button pressed, an analogue one past 30/255 of its travel; changed_us is
+ * when a value last changed, or the pad came (USER_CLOCK_MONOTONIC). vendor
+ * and product are its USB ids, name its product string, UTF-8 and
+ * NUL-terminated, or empty. */
+struct user_gamepad {
+    uint64_t changed_us;
+    uint32_t flags, pressed;
+    uint16_t vendor, product, axis_count, button_count;
+    int16_t axes[USER_GAMEPAD_AXIS_MAX];
+    uint16_t buttons[USER_GAMEPAD_BUTTON_MAX];
+    char name[USER_GAMEPAD_NAME_MAX + 1];
 };
 
 /* The desktop issues commands to a web page, which reads its own; what a page

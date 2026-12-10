@@ -55,10 +55,24 @@ int sos2_gpu(unsigned operation, uintptr_t argument);
  * USER_UPDATE_FINISH has more to do. */
 int sos2_update(unsigned operation, void *data, uint32_t size);
 /* The engine's: 1 with the desktop's waiting command (a command event told
- * of it), 0 without one; and the page's address, title and progress for the
- * desktop. */
+ * of it), 0 without one; the page's address, title and progress for the
+ * desktop; an address the page in view opens in a new page
+ * (USER_BROWSER_NAVIGATE); and a line of text, length bytes
+ * (USER_BROWSER_TITLE_MAX at most), the top bar shows for a few seconds
+ * whichever page is in view, a tap on it showing this page. */
 int sos2_browser_command(struct user_browser_command *command);
 int sos2_browser_state(const struct user_browser_state *state);
+int sos2_browser_open(const struct user_browser_command *command);
+int sos2_browser_notice(const char *text, size_t length);
+/* The system's clipboard, UTF-8 text that any program may set (length
+ * bytes, USER_CLIPBOARD_MAX at most; 0 empties it) or read: up to size bytes
+ * into buffer, the result the text's whole length, which may be more. */
+int sos2_clipboard_write(const char *text, size_t length);
+int sos2_clipboard_read(char *buffer, size_t size);
+/* The USB gamepads' first count slots (USER_GAMEPAD_MAX at most) into pads,
+ * and how many it filled: none while the process is not on screen. There is
+ * no event: a program polls, as often as it draws. */
+int sos2_gamepad_read(struct user_gamepad *pads, unsigned count);
 
 /* Devices served in user space. A library registers a path such as
  * /dev/dri/renderD128, normally from a constructor. open() of that path calls

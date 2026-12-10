@@ -12,7 +12,9 @@ public:
 
     ResourceResponse(ResourceResponseBase &&base) : ResourceResponseBase(WTF::move(base)) { }
 
-    String platformSuggestedFilename() const { return {}; }
+    // Content-Disposition's filename, which a link's download attribute is
+    // checked against (HTMLAnchorElement) and a download is named from.
+    String platformSuggestedFilename() const;
 
 private:
     friend class ResourceResponseBase;

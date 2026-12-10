@@ -86,12 +86,14 @@ enum {
     APP_PITCH = APP_BUTTON + DESKTOP_GAP,
     TAP_WINDOW_US = 250000,
     TAP_CREDITS = 4,
-    VOLUME_SHOWN_US = 2000000
+    VOLUME_SHOWN_US = 2000000,
+    NOTICE_SHOWN_US = 5000000
 };
 
 static unsigned list_bottom(void), list_rows(void), title_left(void), title_right(void),
     status_left(void);
 static void title_render(struct framebuffer *, unsigned, unsigned);
+static void title_damage(void);
 static int list_drag_y;
 static unsigned list_drag_offset;
 static bool list_dragging;
@@ -292,6 +294,12 @@ static unsigned volume_level, volume_steps;
 static bool volume_headphones;
 static uint64_t volume_until;
 
+/* SYS_BROWSER_NOTICE: a page's line in the top bar, in the title's place,
+ * until notice_until (0: none); a tap on it shows notice_slot's page. */
+static char notice[USER_BROWSER_TITLE_MAX + 1];
+static unsigned notice_slot;
+static uint64_t notice_until;
+
 enum {
     ACTION_ADDRESS = 100,
     ACTION_OPEN,
@@ -299,7 +307,8 @@ enum {
     ACTION_WIFI,
     ACTION_UPDATER,
     ACTION_FILER,
-    ACTION_HOME
+    ACTION_HOME,
+    ACTION_NOTICE
 };
 
 /* The top bar's two places, a button's size and spacing from the left
@@ -324,6 +333,8 @@ static bool in_button(unsigned x, unsigned left) { return x >= left && x < left 
 
 /* The top bar's button at a point. */
 static int header_hit(unsigned x, unsigned y) {
+    if (notice_until && y < SURFACE_TOP && x >= title_left() && x < title_right())
+        return ACTION_NOTICE;
     if (y < HEADER_Y || y >= HEADER_Y + CONTROL_HEIGHT) return -1;
     if (panel && !desktop_wifi_visible())
         return in_button(x, WIFI_X) ? ACTION_WIFI : -1;
@@ -1051,6 +1062,11 @@ static unsigned surface_rows(const struct page *p) {
     return display && screen_active && p->slot == selected && !panel ? p->viewport : 0;
 }
 
+bool page_host_on_screen(unsigned slot) {
+    const struct page *p = page(slot);
+    return p && surface_rows(p);
+}
+
 static bool surface_changed(const struct page *p) {
     return !p->surface_told || p->surface_rows != surface_rows(p);
 }
@@ -1197,6 +1213,7 @@ void page_host_closed(unsigned slot) {
         boot_url_due = true;
     }
     if (focused == (int)slot) set_focus(-1);
+    if (notice_slot == slot) notice_until = 0;
     forget_touches((int)slot);
     struct page *p = *link;
     *link = p->next;
@@ -1380,23 +1397,76 @@ bool page_host_browser_command(unsigned slot, struct user_browser_command *out) 
     return true;
 }
 
+static bool is_control(char c) { return (unsigned char)c < 32 || c == 127; }
+
+static bool has_controls(const char *text) {
+    for (; *text; ++text)
+        if (is_control(*text)) return true;
+    return false;
+}
+
+/* Text for the top bar: control characters show as spaces. */
+static void blank_controls(char *text) {
+    for (; *text; ++text)
+        if (is_control(*text)) *text = ' ';
+}
+
 int32_t page_host_browser_state(unsigned slot, const struct user_browser_state *state) {
     struct page *p = page(slot);
     if (!display || !p) return USER_ENODEV;
     if (!state || !memchr(state->url, 0, sizeof(state->url)) ||
         !memchr(state->title, 0, sizeof(state->title)))
         return USER_EINVAL;
-    for (const char *p = state->url; *p; ++p)
-        if ((unsigned char)*p < 32 || *p == 127) return USER_EINVAL;
+    if (has_controls(state->url)) return USER_EINVAL;
     if (memcmp(&p->browser, state, sizeof(*state))) {
         p->browser = *state;
-        for (char *text = p->browser.title; *text; ++text)
-            if ((unsigned char)*text < 32 || *text == 127) *text = ' ';
+        blank_controls(p->browser.title);
         if (panel) dirty = true;
-        else if (slot == selected && status_left() > title_left() + 8)
-            page_host_redraw_region(title_left(), 0, title_right() - title_left(), SURFACE_TOP,
-                                    title_render);
+        else if (slot == selected) title_damage();
     }
+    return 0;
+}
+
+/* The system's one clipboard, as the last process set it, in pages of its
+ * own. */
+static char *clipboard;
+static size_t clipboard_length;
+
+static unsigned clipboard_pages(size_t length) {
+    return (unsigned)((length + PAGE_SIZE - 1) / PAGE_SIZE);
+}
+
+int32_t page_host_clipboard_write(const struct vm_space *space, user_ptr text, size_t length) {
+    if (length > USER_CLIPBOARD_MAX) return USER_EINVAL;
+    char *copy = 0;
+    if (length) {
+        if (!(copy = vm_cpu_alloc(clipboard_pages(length)))) return USER_ENOMEM;
+        if (!vm_copy_from_user(space, copy, text, length)) {
+            vm_cpu_free(copy, clipboard_pages(length));
+            return USER_EFAULT;
+        }
+    }
+    if (clipboard) vm_cpu_free(clipboard, clipboard_pages(clipboard_length));
+    clipboard = copy;
+    clipboard_length = length;
+    return 0;
+}
+
+int32_t page_host_clipboard_read(const struct vm_space *space, user_ptr buffer, size_t size) {
+    size_t count = size < clipboard_length ? size : clipboard_length;
+    if (count && !vm_copy_to_user(space, buffer, clipboard, count)) return USER_EFAULT;
+    return (int32_t)clipboard_length;
+}
+
+int32_t page_host_browser_notice(unsigned slot, const char *text, size_t length) {
+    if (!display || !page(slot)) return USER_ENODEV;
+    if (!length || length > USER_BROWSER_TITLE_MAX) return USER_EINVAL;
+    memcpy(notice, text, length);
+    notice[length] = 0;
+    blank_controls(notice);
+    notice_slot = slot;
+    notice_until = time_us() + NOTICE_SHOWN_US;
+    title_damage();
     return 0;
 }
 
@@ -1435,7 +1505,7 @@ static bool navigate_address(const char *text, char out[USER_BROWSER_URL_MAX + 1
     unsigned prefix = absolute ? 0 : 8;
     if (length + prefix > USER_BROWSER_URL_MAX) return false;
     for (size_t i = 0; i < length; ++i)
-        if ((unsigned char)start[i] <= 32 || start[i] == 127) return false;
+        if (is_control(start[i]) || start[i] == ' ') return false;
     if (!absolute) {
         /* An unsupported explicit scheme must never become executable content. */
         for (size_t i = 0; i + 2 < length; ++i)
@@ -1492,6 +1562,11 @@ static void launch_app(unsigned index) {
 }
 
 static void browser_action(unsigned action) {
+    if (action == ACTION_NOTICE) {
+        notice_until = 0;
+        if (!page_host_select(notice_slot)) title_damage();
+        return;
+    }
     if (action >= ACTION_PAGE) {
         page_host_select(action - ACTION_PAGE);
         return;
@@ -1557,6 +1632,20 @@ static int32_t open_url(const char *url) {
     p->browser.title[0] = 0;
     page_host_select((unsigned)slot);
     return slot;
+}
+
+/* A link to a new window, or a script's window: only the page in view opens
+ * one, so that pages out of sight can't fill the desktop. */
+int32_t page_host_browser_open(unsigned slot, const struct user_browser_command *command) {
+    if (!display || !page(slot)) return USER_ENODEV;
+    if (command->action != USER_BROWSER_NAVIGATE ||
+        !memchr(command->url, 0, sizeof(command->url)) ||
+        (memcmp(command->url, "http://", 7) && memcmp(command->url, "https://", 8)))
+        return USER_EINVAL;
+    if (has_controls(command->url)) return USER_EINVAL;
+    if (panel || slot != selected) return USER_EBUSY;
+    int32_t opened = open_url(command->url);
+    return opened < 0 ? opened : 0;
 }
 
 static void address_key(const struct user_event *event, char text) {
@@ -1728,22 +1817,37 @@ enum { STATUS_WIDTH = 128, CLOCK_X = 2, BATTERY_X = 66, BATTERY_Y = 12, BATTERY_
 
 static unsigned status_left(void) { return screen_width - STATUS_WIDTH; }
 
-/* A page's title in its top bar, between the buttons and the clock: the
- * page's title, else its address, or the app's name. */
+/* The top bar's place between the buttons and the clock: a page's notice
+ * while it lasts, in green; else over a page its title, else its address,
+ * or the app's name, and on the desktop its status lines. */
 static unsigned title_left(void) { return HOME_X + BUTTON_WIDTH + DESKTOP_SPACE; }
 
 static unsigned title_right(void) { return status_left() - 8; }
+
+static void desktop_status_render(struct framebuffer *);
 
 static void title_render(struct framebuffer *screen, unsigned x, unsigned y) {
     (void)x;
     (void)y;
     unsigned left = title_left(), right = title_right();
     struct page *p = page(selected);
-    if (panel || right <= left || !p) return;
+    if (right <= left) return;
     gfx_rect(screen, (int)left, 0, (int)(right - left), SURFACE_TOP, 0x17232c);
-    const char *text = p->app ? p->app->name : p->browser.title[0] ? p->browser.title
-                                                                   : p->browser.url;
-    gfx_text_within(screen, (int)left, 17, text, 2, 0xb9c9d0, right - left);
+    if (notice_until) gfx_text_within(screen, (int)left, 17, notice, 2, 0x61e0bd, right - left);
+    else if (panel) {
+        if (!desktop_wifi_visible()) desktop_status_render(screen);
+    } else if (p) {
+        const char *text = p->app                ? p->app->name
+                           : p->browser.title[0] ? p->browser.title
+                                                 : p->browser.url;
+        gfx_text_within(screen, (int)left, 17, text, 2, 0xb9c9d0, right - left);
+    }
+}
+
+static void title_damage(void) {
+    if (title_right() > title_left())
+        page_host_redraw_region(title_left(), 0, title_right() - title_left(), SURFACE_TOP,
+                                title_render);
 }
 
 /* The desktop's status lines, in the title's place in small type: the
@@ -1785,7 +1889,7 @@ static void page_header_render(struct framebuffer *screen, unsigned x, unsigned 
                  HEADER_Y + (CONTROL_HEIGHT - 16) / 2, "SOS2", 2, 0xf1f5f6);
         if (!desktop_wifi_visible()) {
             header_button(screen, WIFI_X, "WI-FI");
-            desktop_status_render(screen);
+            title_render(screen, 0, 0);
             return;
         }
     } else header_button(screen, CLOSE_X, "CLOSE");
@@ -1860,6 +1964,10 @@ static void status_tick(void) {
     if (volume_until && now >= volume_until) {
         volume_until = 0;
         page_host_redraw_region(status_left(), 0, STATUS_WIDTH, SURFACE_TOP, status_render);
+    }
+    if (notice_until && now >= notice_until) {
+        notice_until = 0;
+        title_damage();
     }
     if (now < status_next) return;
     status_next = now + STATUS_PERIOD_US;

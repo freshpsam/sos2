@@ -2,7 +2,7 @@
 # links statically (tools/build_native_mesa.py): freedreno on the Nexus 5's
 # Adreno, else the software device, softpipe. ANGLE's sources take SOS2 for
 # Linux without a loader, futexes or uname
-# (tools/browser/patches/wpe-2.54.3-graphics.patch).
+# (tools/browser/patches/wpe-2.54.4-graphics.patch).
 list(APPEND ANGLE_DEFINITIONS
     ANGLE_PLATFORM_LINUX
     EGL_NO_PLATFORM_SPECIFIC_TYPES

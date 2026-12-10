@@ -12,7 +12,7 @@ text editor, `/bin/sos2-filer`.
 ## Processes and CPUs
 
 - Each page or app is a static ELF process in its own address space, with up
-  to 544 MiB (1 GiB on 64-bit systems) and 64 threads, within free RAM. The
+  to 544 MiB (1 GiB on 64-bit systems) and 128 threads, within free RAM. The
   kernel preempts user code every 5 ms. A fault ends only that process, and
   **Close** reclaims even a hung page.
 - Up to four CPUs run on ARM32, eight on the others. CPU 0 owns the desktop,
@@ -104,7 +104,11 @@ text editor, `/bin/sos2-filer`.
 | `/data`, `/tmp` | The process's profile: its files and temporary files |
 | `/data/www` | The browser's local website, `https://www.sos2.local/` |
 | `/data/saved/` | The browser's last saved cookies and web storage (packs and a manifest) |
-| `/tmp/state.sqlite3` | The browser's live cookie and web storage database |
+| `/tmp/state.sqlite3` | The browser's live database: cookies, web storage, and the Cache API's and private file systems' indexes |
+| `/data/caches/` | The Cache API's records, a file each |
+| `/data/opfs/` | Each site's private file system |
+| `/data/temporary/` | Each page process's scratch files, removed when its process is gone |
+| `/data/serviceworkers/` | Service worker registrations and their scripts, a file each |
 
 All web pages share the profile `/profiles/browser`. The updater has
 `/profiles/updater`, and each app `/profiles/apps/<id>`, deleted with the app.
@@ -126,8 +130,9 @@ every profile and the kernel's settings, and all the boot files.
   (`third_party/littlefs/upstream.json`) copies that tail 512 bytes at a time
   and programs whole 4 KiB blocks. The kernel caches the volume's last-read
   blocks (`kernel/protection/fs.c`).
-- Cookies and web storage live in one SQLite database in `/tmp`, since SQLite
-  changes its first page at every commit. Pages share it through kernel file
+- Cookies, web storage and the Cache API's list of caches and records live in
+  one SQLite database in `/tmp`, since SQLite changes its first page at every
+  commit. Pages share it through kernel file
   locks (`sdk/runtime/sqlite_vfs.c`), seeing each other's changes within
   250 ms. The first page after boot restores it from `/data/saved`.
 - Changes are saved 3 s after the last one, or 30 s after the first unsaved
@@ -144,8 +149,32 @@ every profile and the kernel's settings, and all the boot files.
 - IndexedDB keeps each page's databases in that page's memory, as a private
   window does, through WebCore's own database server in the page's process
   (`programs/browser/web_indexeddb.cpp`): they last while the page's process
-  does, and other pages do not see them. Values holding a Blob or File are
-  refused.
+  does, and other pages do not see them. A Blob or File value keeps its bytes
+  in a file in the process's folder in `/data/temporary`.
+- The Cache API keeps each response in a file of its own in `/data/caches`,
+  written aside and renamed into place within the database's transaction, so
+  that every page finds the caches the others fill
+  (`programs/browser/web_cachestorage.cpp`). Files without a record, or
+  records without a file, which a power loss between a commit and the next
+  save can leave, are removed once per boot.
+- A site's private file system (`navigator.storage.getDirectory()`) is a
+  folder of plain files in `/data/opfs`. A writable stream writes a copy that
+  replaces the file when it closes; a sync access handle writes the file in
+  place and keeps others out. Pages share these locks through the database
+  (`programs/browser/web_filesystem.cpp`).
+- Each site may use a quarter of the data volume for cached responses and
+  its private file system together, and 1/16 of the volume (8 MiB at least)
+  stays free for everything else; a write beyond either is refused with a
+  QuotaExceededError. A file stops at 32 MiB. `navigator.storage.estimate()`
+  counts web storage, cached responses, the private file system and
+  IndexedDB's space; `persist()` answers yes, since SOS2 removes no site's
+  data to make room.
+- A response's `Clear-Site-Data` header, from a secure origin, clears what
+  it names before the page sees the response, as WebKit's network process
+  does (`programs/browser/web_network.cpp`): "cookies" removes its site's
+  cookies; "storage" its web storage, IndexedDB databases, caches, private
+  file system and service workers, in the partition of the page that asked;
+  "cache" what the HTTP and memory caches keep for that partition.
 
 ## Updates
 
@@ -176,32 +205,73 @@ updates but install none.
   (`include/wifi_station.h`; [details](nexus5.md#loader-and-hardware)).
 - HTTPS uses Mbed TLS 1.2/1.3, checking hostname, chain and date against the
   Mozilla roots (`/certs/roots.der`), with no fallback to HTTP. WebKit
-  enforces CORS, CSP, mixed content and credentials.
-- HTTP/1.1 and HTTP/2 carry bodies up to 32 MiB decoded, compressed with
-  gzip, deflate or brotli (`br`). As in other browsers, brotli is asked for
-  only over HTTPS, an HTTP/1.1 line may end at a bare LF, and a status may be
-  any three digits from 100, past 599 too. HTTP/2 offers each stream a 1 MiB
-  window and the connection 3 MiB (`programs/browser/http2_session.h`). Each
-  page reads, decrypts and decodes on a network thread of its own
-  (`programs/browser/http_client.cpp`), holding up to 4 MiB of a response for
-  the main thread, so sockets are read even during a long script.
+  enforces CORS, CSP, mixed content and credentials, and checks each
+  response and redirect against its Cross-Origin-Resource-Policy, as
+  WebKit's network process does (a page patch): a nested page against its
+  parent's embedder policy, a no-cors load against its own.
+- HTTP/1.1 and HTTP/2 carry bodies up to 32 MiB decoded, compressed with gzip,
+  deflate or brotli (`br`). As in other browsers, brotli is asked for only
+  over HTTPS, an HTTP/1.1 line may end at a bare LF, and a status may be any
+  three digits from 100, past 599 too. A TLS connection the server closes
+  without TLS's close_notify, as many do, ends a body its close delimits; one
+  shorter than its length or chunks say still fails. HTTP/2 offers each stream
+  a 1 MiB window and the connection 3 MiB
+  (`programs/browser/http2_session.h`). Each page reads, decrypts and decodes
+  on a network thread of its own (`programs/browser/http_client.cpp`), holding
+  up to 4 MiB of a response for the main thread, so sockets are read even
+  during a long script.
 - A response with no type, or an unknown one, takes the type its first 1445
   bytes show (the MIME Sniffing standard's rules), for pages and their
   subresources; XMLHttpRequest and `fetch()` do not sniff. A synchronous
   XMLHttpRequest holds the page's main thread until it ends, with no timeout
   of its own, as the standard has it: up to the two minutes any load may take.
-  Redirects end after 20, as fetch's do. Request bodies may hold Blobs and
-  Files made by scripts (`programs/browser/web_network.cpp`).
+  Redirects end after 20, as fetch's do, and one from HTTPS to HTTP is
+  followed, as in other browsers, under WebCore's mixed-content and CORS
+  rules. Request bodies may hold Blobs, and
+  files a script made or a file control chose
+  (`programs/browser/web_network.cpp`). A beacon, a ping or a `fetch()`
+  with `keepalive` still goes out when it is cancelled before its response
+  comes (its document or worker gone, or a script's abort), as WebKit's
+  network process keeps it, while the page lasts, beside the page's six
+  loads rather than among them. Its response's cookies and Clear-Site-Data
+  apply and its body is dropped. It follows the redirects WebCore's loader
+  would, one waiting for approval included, and its cookies go no further
+  than its origin unless its credentials mode is `include`. A beacon or ping to
+  another site that is not a simple request goes after a CORS preflight for
+  the headers the page set. A user name and password
+  in an address, where XMLHttpRequest's `open()` puts its own, go as Basic
+  authentication from the first request. Requests say they take English
+  (`Accept-Language: en-US,en;q=0.9`).
+- Each page keeps an HTTP cache in memory: up to 4 MiB of responses, 1 MiB
+  each, the least recently used dropped first. It decides as WebKit's own
+  cache does: a response is used while fresh (`Cache-Control`, `Expires`, or
+  a tenth of its age since `Last-Modified`), revalidated with its `ETag` or
+  date once stale, kept per `Vary` and per site, and redirects are kept too.
+  A page's document is always kept, so Back shows it without the network.
+  fetch()'s cache modes (`no-store`, `reload`, `no-cache`, `force-cache`,
+  `only-if-cached`) choose how a load uses it. Media is not kept.
+- WebSockets (`ws:` and `wss:`, `programs/browser/web_websocket.cpp`) run on
+  the same network thread: RFC 6455 with `permessage-deflate` (messages
+  received compressed are inflated; those sent go uncompressed, which the
+  extension allows), up to 4 a page and 32 MiB a message. TLS offers them
+  HTTP/1.1 alone, as an upgrade starts in it. WebCore's handshake and frame
+  code does the protocol; cookies go with the handshake and come back from
+  its response. A page whose sockets keep failing to connect hears of each
+  failure later than of the one before, up to 30 s, so one that reconnects
+  from `onclose` does not spin.
 
 ## Web platform
 
-SOS2 pins WPE WebKit 2.54.3, with four patches in `tools/browser/patches/`:
+SOS2 pins WPE WebKit 2.54.4, with four patches in `tools/browser/patches/`:
 `platform` (the port), `javascriptcore` (its memory), `graphics` and `page`.
 Each opens with what it changes.
 
 - **JavaScript:** the baseline and DFG JIT on 64-bit systems; the interpreter
-  on ARM32 (WebKit 2.54 turned its ARMv7 JIT off) and x86. The boot argument
-  `sos2.jsc=` passes JavaScriptCore options to every page (in QEMU,
+  on ARM32 (WebKit 2.54 turned its ARMv7 JIT off) and x86. WebAssembly runs
+  on the 64-bit systems alone, in its in-place interpreter: its compilers
+  need FTL's B3 backend, which is not built. It checks each memory access,
+  as SOS2 sends no fault to a signal handler. The boot argument `sos2.jsc=`
+  passes JavaScriptCore options to every page (in QEMU,
   `RUN_ARGS='--jsc ...'`; `REDMI2_JSC` and the like on the devices).
 - **First paint:** the `page` patch has a visible main frame's parser wait up
   to 100 ms for a rendering update before each of its first three external or
@@ -215,26 +285,97 @@ Each opens with what it changes.
   page's process (`programs/browser/web_workers.cpp`). Frames of any origin
   run in their page's process (`programs/browser/web_navigation.cpp`). WebCore
   keeps origins apart; a cross-origin frame gets its own in-memory storage.
-- **Features:** what WPE WebKit enables is on (`programs/browser/web_main.cpp`),
-  and some WebCore leaves off: lazy loading, the Navigation, Permissions,
-  User Activation, Compression Streams, Beacon, Media Capabilities and
-  Fullscreen APIs, and the cross-origin opener and embedder policies. So are
-  scoped custom element registries, which Safari ships and WebKit enables on
-  Apple's systems alone. Fullscreen fills the page's view between the bars. A
-  form with invalid fields does not submit; the first takes the focus, with
-  no message.
+- **Service workers** (`programs/browser/web_serviceworkers.cpp`): each page
+  process runs WebCore's service worker server, which WebKit keeps in its
+  network process, and runs each worker on a thread of its own. A
+  registration is a file in `/data/serviceworkers`, written when its worker
+  installs, so a worker one page installs controls the next page, in another
+  process, which runs a copy of its own. Navigations and the requests of the
+  pages and workers a worker controls go to it as fetch events; what it does
+  not answer loads from the network. Synchronous XMLHttpRequests bypass it,
+  and a navigation that the network redirects is not matched to a
+  registration again. Push, background fetch, notification events,
+  navigation preload and static routes are not offered.
+- **History and windows** (`programs/browser/web_navigation.cpp`): a page
+  keeps up to 50 history entries for Back, `history` and the Navigation API,
+  each with all its frames, so going back from an iframe's navigation goes
+  back in that iframe alone. A frame's navigation away from its initial
+  blank document replaces that entry instead of adding one, as in HTML. A
+  sandboxed iframe may still traverse its parent's entries, as in WebKit.
+  WebKit's back-forward cache keeps the page last left, scripts' state and
+  all, where WebCore's rules allow (one page, dropped under memory
+  pressure), so Back shows it as it was. A link or script that opens a new
+  window opens a new page on the desktop and shows it; as each page is its
+  own process, `window.open()` returns `null`, as when a popup is blocked,
+  and a form posting to a new window loads in its own page.
+- **Features:** what WPE WebKit or Safari enables is on
+  (`programs/browser/web_main.cpp`), where WebCore's defaults leave it off
+  too: lazy loading, images turned as their EXIF data says, OffscreenCanvas
+  (in workers too), canvas colour spaces, CSS `d`, `moveBefore()`,
+  `currentCSSZoom`, a pen's altitude and azimuth, `<datalist>`, the download
+  attribute, the cross-origin opener and embedder policies, and the
+  Navigation, Permissions, User Activation, Compression Streams, Beacon, Media
+  Capabilities, Media Session, Fullscreen, Web Audio, WebCodecs, Gamepad and
+  Async Clipboard APIs. So are scoped custom element registries, which Safari
+  ships and WebKit enables on Apple's systems alone, and Observables, which
+  WebKit marks as testable (it has no `EventTarget.when()` yet).
+  `moveBefore()` keeps a node's state (an iframe's page, a playing video, the
+  focus) within one tree scope, for text, comments and elements that track
+  nothing else, such as iframes, media, canvases and plain containers; other
+  moves remove and insert the node, as `insertBefore()` does, since WebKit's
+  move left forms, selects, image maps and pictures behind. Screen Orientation
+  reports landscape-primary, which a lock may ask for and no other. A switch
+  (`<input type=checkbox switch>`, as in Safari) is painted by the port in the
+  Adwaita theme (`platform/graphics/adwaita/SwitchAdwaita.cpp` in the WebKit
+  port), which paints none. Compression streams take brotli too, as WebKit's
+  do on Apple's systems alone: DecompressionStream with the decoder the
+  browser links for `br` responses, CompressionStream with brotli's encoder on
+  the 64-bit systems (ARM32 leaves it out, for the phones' boot partitions).
+  Fullscreen fills the page's view between the bars. A form with invalid
+  fields does not submit; the first takes the focus, with no message.
 - **Date, time and colour controls:** a date, time, date-and-time, month or
   week control is a row of fields, as on a Mac; the week control, which
   WebKit lacks, follows Chrome's. Digits from the keyboard fill the field in
   focus, and `/`, `-`, `:` or an arrow moves to the next. A colour control
   opens the browser's own panel over the page's view, the control's
-  suggestions and 72 swatches (`programs/browser/web_picker.cpp`).
-- **Not available:** IPv6, WebSocket, choosing a file to upload, service
-  workers, Web Audio, WebAssembly, `crypto.subtle` and WebGPU. A WebSocket
-  fails as if its server could not be reached
-  (`programs/browser/web_network.cpp`). Video plays only through Media Source
-  Extensions ([Video](#video)).
-- **Tests:** `make wpt` runs about 13,000 [web-platform-tests](wpt.md) in
+  suggestions and 72 swatches (`programs/browser/web_picker.cpp`). A tap on
+  a text field in focus, or on its arrow, lists the field's `<datalist>`
+  suggestions that match what is typed, in a panel of its own. A `<select>`
+  opens WebKit's menu in the page, its rows tall enough for a finger.
+- **Dialogs, files and downloads** (`programs/browser/web_picker.h`,
+  `web_downloads.h`): `alert()`, `confirm()`, `prompt()` and the question
+  before a page with unsaved changes goes are the browser's own panels over
+  the page's view; the script waits for the answer, and nothing else of the
+  page runs meanwhile, as in WebKit. A file control's chooser lists the file
+  system as the page sees it, from `/data`, the browser's own folder
+  (`/data/profiles/browser` in Filer); `webkitdirectory` takes a folder's
+  files. What a page saves rather than shows (a link's download attribute,
+  an attachment, a type the browser cannot show) is written to
+  `/data/downloads` as it arrives, up to 32 MiB; the top bar says when it
+  ends or fails.
+- **Notifications** (`programs/browser/web_notifications.h`): a page asks
+  once an origin, with the browser's Allow and Block question; the answers
+  are kept in `/data/notifications`. A notification shows as the page's line
+  in the top bar, which a tap turns into the page.
+- **Web Crypto** (`crypto.subtle`, in
+  `tools/browser/native-port/Source/WebCore/crypto/sos2`): the algorithms of
+  WebKit's other free ports, on Mbed TLS, which the browser links for TLS:
+  SHA-1 and SHA-2, HMAC, HKDF, PBKDF2, AES-CBC, -CTR, -GCM and -KW, RSA
+  (PKCS #1 v1.5 signatures, PSS and OAEP), and ECDSA and ECDH on P-256,
+  P-384 and P-521. Ed25519 and X25519 use a small implementation of their
+  own, after TweetNaCl. Keys pass through `postMessage()` and IndexedDB.
+- **Gamepads:** the Gamepad API reads the USB pads the kernel keeps
+  ([Desktop and input](#desktop-and-input)), every 8 ms while the page uses it
+  and is on screen
+  (`tools/browser/native-port/Source/WebCore/platform/gamepad/sos2`). Pads
+  plugged in before the page looks show after a button press, as in Chrome.
+  XInput pads and a few known ones have the standard layout; others list their
+  axes and buttons in their report's order. Nothing rumbles: a pad's
+  `vibrationActuator` lists no effects.
+- **Not available:** IPv6, WebRTC and the camera and microphone, speech,
+  WebGPU, XSLT, AVIF images, video and audio encoders, and WebAssembly on
+  ARM32 and x86.
+- **Tests:** `make wpt` runs about 18,500 [web-platform-tests](wpt.md) in
   QEMU against a baseline in the repository.
 - **Identity** (`programs/browser/web_navigation.cpp`): sites see Safari on
   an iPhone, so they send mobile pages; some offer HLS video, which the engine
@@ -252,12 +393,17 @@ Each opens with what it changes.
   (`tools/build_native_runtime.py`), DejaVu keeps upright Latin, Greek and
   common symbols (WebKit slants them for italics), and the emoji font drops
   flags (`tools/browser_fonts.py`). Other scripts draw only in a page's own
-  fonts. Chinese, Japanese and Korean legacy encodings still decode.
+  fonts. Chinese, Japanese and Korean legacy encodings still decode, and
+  ISO-8859-16, which ICU's data lacks, decodes from WebKit's own table.
 - **Size:** these cuts let the system, engine included, fit each device's
   boot partition; the Nexus 5's 22 MiB is the smallest. The engine is built at
   -O2 and position-dependent, and branch filters make its and the GL
   library's call targets absolute before compression
-  (`include/boot_bundle.h`).
+  (`include/boot_bundle.h`). ARM32 builds the code pages run least at -Os:
+  the JavaScript bindings, SVG, MathML, editing, accessibility, the
+  inspector's backend, workers and the Modules (Web Audio, WebCodecs,
+  IndexedDB and the other APIs' glue), among others
+  (`tools/browser/native-port/Source/WebCore/PlatformSOS2.cmake`).
 
 ### Rendering
 
@@ -305,30 +451,45 @@ Each opens with what it changes.
   (`include/page_host.h`): 16-pixel margins, buttons 104 by 36 pixels, text
   fields as tall, 6 pixels between the buttons or cards of a group and 12
   between groups.
-- A web page has a side bar on the left, 48 pixels wide, with two square
-  buttons: Back, dim when there is nowhere to go back to, and Refresh. The
-  browser program draws the bar into its surface and takes its taps
+- A web page has a side bar on the left, 48 pixels wide, with four square
+  buttons: Back, dim when there is nowhere to go back to, Refresh, Copy, dim
+  while nothing is selected, and Paste, dim outside a field. The browser
+  program draws the bar into its surface and takes its taps
   (`programs/browser/web_bar.h`); the kernel knows nothing of it, and of a
   page's history only the address shown. The page lays out to the bar's
   right. Apps have the whole surface.
+- A page's notification or a finished download shows its line in the top
+  bar for five seconds, in green, in place of the title or the desktop's
+  status lines; a tap on it shows that page (`SYS_BROWSER_NOTICE`).
 - **Home**, or a Home key (Alt+Home in QEMU), shows the desktop. Nothing
   handles a Back key: Back is a button where there is somewhere to go back
   to, in a web page's side bar and on a Wi-Fi network's page.
 - The touch keyboard leaves 218 rows of the surface in view.
-- Dragging scrolls; a move of up to six pixels is a tap. On the phones,
-  buttons and keys give a 15 ms buzz (`kernel/protection/haptics.c`).
+- Dragging scrolls; a move of up to six pixels is a tap. A finger held still
+  on a page for half a second selects the word under it, and moving it then
+  extends the selection by words; its release clicks nothing. A double tap
+  selects a word, a triple tap its paragraph. On the phones, buttons and keys
+  give a 15 ms buzz (`kernel/protection/haptics.c`).
+- Copy and Paste, in the side bar or as Ctrl+C and Ctrl+V, use the system's
+  clipboard: UTF-8 text that pages and apps share (`SYS_CLIPBOARD_WRITE` and
+  `SYS_CLIPBOARD_READ`); other types stay in the page. A page's script may
+  write it (the Async Clipboard API) but not read it, as when Safari's paste
+  prompt is dismissed.
 - Pages get touchstart, touchmove and touchend as from a phone's browser,
   then a tap's mouse events and click (`programs/browser/web_input.cpp`).
   Cancelling touchstart, or touchmove before the drag scrolls, keeps it from
   scrolling; cancelling touchstart or touchend drops the click.
 - Top bar, keyboard and desktop input, Wi-Fi passwords included, never
   reaches a page.
-- USB keyboards and mice work on every device (`kernel/usb/hid.c`): on a PC's
-  xHCI ports, on the phones through a micro-USB OTG adapter (their ChipIdea
-  controllers as EHCI hosts, `kernel/usb/ehci.c`), and in the tablet's USB-C
-  port. The mouse acts as a finger and its wheel scrolls, with an arrow drawn
-  over the screen (`kernel/cursor.c`). A port takes one device, without
-  hubs; why one fails shows in the status lines.
+- USB keyboards, mice and gamepads work on every device
+  (`kernel/usb/hid.c`): on a PC's xHCI ports, on the phones through a
+  micro-USB OTG adapter (their ChipIdea controllers as EHCI hosts,
+  `kernel/usb/ehci.c`), and in the tablet's USB-C port. The mouse acts as a
+  finger and its wheel scrolls, with an arrow drawn over the screen
+  (`kernel/cursor.c`). Up to four gamepads, HID ones and Xbox 360 pads
+  (XInput), go to the page or app on screen (`SYS_GAMEPAD_READ`); Xbox One
+  and later pads, which need transfers to the pad, do not work. A port
+  takes one device, without hubs; why one fails shows in the status lines.
 
 ## Remote desktop
 
@@ -395,23 +556,32 @@ name: `ftp://ADDRESS/` in a client such as FileZilla, or
 
 ## Video
 
-- Pages play video only through Media Source Extensions: fragmented MP4 with
+- Pages play video through Media Source Extensions: fragmented MP4 with
   H.264 (8-bit Baseline, Main or High) and AAC (LC or HE), at a rate of 1.
   Pages are told that video above 1280×720 (854×480 on ARM32) or 30 frames
   per second is unsupported, so YouTube picks what the device decodes. Each
   source buffer keeps at most 64 MiB (24 MiB on ARM32).
-- The media engine decodes each track on its own thread with FFmpeg's H.264
-  and AAC decoders, the only parts of FFmpeg built
+- A media file as a video or audio element's source plays too: MP4, WebM,
+  Ogg, MP3, AAC, FLAC or WAV, with H.264, VP8 or VP9 video and AAC, MP3,
+  Opus, Vorbis, FLAC or PCM sound. ARM32 decodes no VP8 or VP9, which the
+  phones' boot partitions have no room for. FFmpeg's demuxers read a file
+  from a cache of 64 KiB blocks that WebCore's loader fills ahead of them,
+  with range requests where playback jumps, so that a long file is never
+  held whole (`MediaFileSOS2.cpp`).
+- The media engine decodes each track on its own thread with FFmpeg
   (`tools/build_native_render.py`, LGPL 2.1); H.264 uses up to four more
-  threads. Decoders hold about three seconds of samples (four of AAC). Source:
+  threads. Decoders hold about three seconds of samples (four of AAC).
+  WebCodecs' decoders are the same; it has no encoders. Source:
   `tools/browser/native-port/Source/WebCore/platform/graphics/sos2`.
 - Decoder threads scale each frame to its shown size and convert it to RGB,
   so the compositor copies it unscaled. Frames shown above 1280×720 keep
   their size and are scaled on the page's main thread.
-- A page has one [audio stream](#audio), taken by its first video with sound;
-  playback may start, with sound, without a tap. Frames follow that stream as
-  heard, or monotonic time without sound, taken `display_us` early so that
-  picture and sound match.
+- A page has one [audio stream](#audio). The first of its media elements to
+  load audio takes it until the element goes, paused or not, since its
+  queued sound waits in the stream; an audio context takes it while it makes
+  sound and no element holds it. The others play unheard, on monotonic time. Playback may start, with sound, without a tap.
+  Frames follow that stream as heard, or monotonic time without sound, taken
+  `display_us` early so that picture and sound match.
 
 ## Audio
 
@@ -423,6 +593,14 @@ name: `ftp://ADDRESS/` in a client such as FileZilla, or
 - `played - latency` counts the frames heard: the clock video follows.
   `display_us` is the average time from a page's present to the display
   showing it.
+- Web Audio renders on a thread of its own, about 11 ms at a time, keeping
+  the page's stream about 64 ms ahead
+  (`tools/browser/native-port/Source/WebCore/platform/audio/sos2`). A
+  context takes the stream only while it is heard and keeps time without
+  it. `decodeAudioData()` reads what media files carry, and the analyser's
+  and convolver's transforms are FFmpeg's. ARM32 leaves out the HRTF
+  panner's impulse responses, for the Nexus 5's room: there an HRTF panner
+  is silent.
 
 | Machine | Output | Driver |
 | --- | --- | --- |

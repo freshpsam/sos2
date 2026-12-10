@@ -2,6 +2,9 @@
 #include "web_content.h"
 #include "web_browser.h"
 #include "web_bar.h"
+#include "web_downloads.h"
+#include <WebCore/BackForwardCache.h>
+#include <WebCore/BackForwardClient.h>
 #include <WebCore/Document.h>
 #include <WebCore/DocumentView.h>
 #include <WebCore/DocumentLoader.h>
@@ -14,10 +17,13 @@
 #include <WebCore/FrameTree.h>
 #include <WebCore/FrameTreeSyncData.h>
 #include <WebCore/HTMLFrameOwnerElement.h>
+#include <WebCore/HistoryController.h>
+#include <WebCore/HistoryItem.h>
 #include <WebCore/LocalFrame.h>
 #include <WebCore/LocalFrameInlines.h>
 #include <WebCore/LocalFrameView.h>
 #include <WebCore/MIMETypeRegistry.h>
+#include <WebCore/NavigationAction.h>
 #include <WebCore/Page.h>
 #include <WebCore/PageConfiguration.h>
 #include <WebCore/SharedBuffer.h>
@@ -73,6 +79,25 @@ public:
 
     bool hasWebView() const final { return true; }
 
+    // A page Back or Forward can show again as it was (the back-forward
+    // cache, web_main.cpp), as WebCore's rules allow.
+    bool canCachePage() const final { return true; }
+
+    // A load's session history entry (SessionHistory below), made from the
+    // main frame, as WebKit's UI process completes a frame's item into one:
+    // Back from an iframe's entry goes back in that frame alone.
+    RefPtr<HistoryItem> createHistoryItemTree(bool clipAtTarget,
+                                              BackForwardItemIdentifier item) const final {
+        return frame.rootFrame().loader().history().createItemTree(frame, clipAtTarget, item);
+    }
+
+    // Back, Forward, history.go() and the Navigation API's traversals go to
+    // the session history's entry, as WebKit's UI process lets them go to
+    // one of its list: the empty client's answer stopped every one.
+    ShouldGoToHistoryItem shouldGoToHistoryItem(HistoryItem &, IsSameDocumentNavigation) const final {
+        return ShouldGoToHistoryItem::Yes;
+    }
+
     bool canHandleRequest(const ResourceRequest &request) const final {
         // blob: documents are loaded by BlobRegistryImpl's ResourceHandle,
         // about:srcdoc is an iframe's srcdoc.
@@ -107,33 +132,73 @@ public:
         return subframe;
     }
 
+    // What a frame shows rather than saves, as WebKit's web process
+    // answers: media, scripts, JSON and text of any kind among them.
     bool canShowMIMEType(const String &type) const final {
-        return MIMETypeRegistry::isSupportedNonImageMIMEType(type) ||
-               MIMETypeRegistry::isSupportedImageMIMEType(type);
+        return MIMETypeRegistry::canShowMIMEType(type);
     }
 
     bool canShowMIMETypeAsHTML(const String &type) const final { return type == "text/html"_s; }
 
     String userAgent(const URL &url) const final { return browserUserAgent(url); }
 
+    // A link with a download attribute saves its target (startDownload); a
+    // frame's sandbox may forbid it (PolicyChecker).
     void dispatchDecidePolicyForNavigationAction(
-        const NavigationAction &, const ResourceRequest &request, const ResourceResponse &,
+        const NavigationAction &action, const ResourceRequest &request, const ResourceResponse &,
         FormState *, const String &, std::optional<NavigationIdentifier>,
         std::optional<HitTestResult> &&, bool, NavigationUpgradeToHTTPSBehavior, SandboxFlags,
         PolicyDecisionMode, FramePolicyFunction &&callback) final {
-        callback(canHandleRequest(request) ? PolicyAction::Use : PolicyAction::Ignore);
+        if (!canHandleRequest(request)) callback(PolicyAction::Ignore);
+        else if (!action.downloadAttribute().isNull()) callback(PolicyAction::Download);
+        else callback(PolicyAction::Use);
     }
 
-    void dispatchDecidePolicyForNewWindowAction(const NavigationAction &, const ResourceRequest &,
-                                                FormState *, const String &,
-                                                std::optional<HitTestResult> &&,
+    // A link or form to a new window: a new page of the desktop's for an
+    // address it can open (a GET of http or https), else the page's own
+    // frame, as a browser without windows would (a form's data, a blob's
+    // address). One a script followed without a tap opens nothing, as
+    // blocked popups don't.
+    void dispatchDecidePolicyForNewWindowAction(const NavigationAction &action,
+                                                const ResourceRequest &request, FormState *,
+                                                const String &, std::optional<HitTestResult> &&,
                                                 FramePolicyFunction &&callback) final {
         callback(PolicyAction::Ignore);
+        if (!action.processingUserGesture() || !canHandleRequest(request)) return;
+        if (request.httpMethod() == "GET"_s && browserOpen(request.url())) return;
+        RefPtr main = dynamicDowncast<LocalFrame>(frame.mainFrame());
+        if (!main) return;
+        RunLoop::mainSingleton().dispatch([main = main.releaseNonNull(),
+                                           request = ResourceRequest(request)]() mutable {
+            main->loader().load(FrameLoadRequest(main.get(), WTF::move(request)));
+        });
     }
 
+    // An attachment, or a type no frame shows, is saved
+    // (convertMainResourceLoadToDownload). A 204 or 205 leaves the frame as
+    // it was, as HTML's navigation does, and so does an error the frame
+    // cannot show: that is no file.
     void dispatchDecidePolicyForResponse(const ResourceResponse &response, const ResourceRequest &,
                                          const String &, FramePolicyFunction &&callback) final {
-        callback(canShowMIMEType(response.mimeType()) ? PolicyAction::Use : PolicyAction::Ignore);
+        int status = response.httpStatusCode();
+        bool shown = canShowMIMEType(response.mimeType());
+        if (status == 204 || status == 205) callback(PolicyAction::Ignore);
+        else if (status < 400 && (response.isAttachment() || !shown))
+            callback(PolicyAction::Download);
+        else callback(shown ? PolicyAction::Use : PolicyAction::Ignore);
+    }
+
+    // A frame's download (web_downloads.h): a link's download attribute, or
+    // a data: address the response policy saves.
+    void startDownload(const ResourceRequest &request, const String &suggestedName,
+                       FromDownloadAttribute) final {
+        SOS2::startDownload(request, suggestedName);
+    }
+
+    // A response the policy above saves: its load goes on into the file.
+    void convertMainResourceLoadToDownload(DocumentLoader *loader, const ResourceRequest &request,
+                                           const ResourceResponse &response) final {
+        if (loader) SOS2::convertToDownload(*loader, request, response);
     }
 
     void transitionToCommittedForNewPage(InitializingIframe) final {
@@ -211,7 +276,77 @@ void configureWorkerNavigation(PageConfiguration &configuration) {
     parameters.effectiveSandboxFlags = {};
 }
 
+// The page's session history: the entries WebCore adds, each its main frame's
+// history item with its frames' items below it, as WebKit's UI process keeps
+// them, but here the very items the frames use (one process: no copies to
+// keep in step). Entries past the current one go when a new one comes, and the
+// oldest beyond 50, as in Chrome and Firefox (WebKit keeps 100), with what the
+// back-forward cache keeps for them.
+class SessionHistory final : public BackForwardClient {
+    Vector<Ref<HistoryItem>> entries;
+    size_t current = 0; // 0 while entries is empty
+
+    static HistoryItem *find(HistoryItem &item, FrameIdentifier frame) {
+        if (item.frameID() == frame) return &item;
+        for (auto &child : item.children())
+            if (auto *found = find(child.get(), frame)) return found;
+        return nullptr;
+    }
+
+    void addItem(Ref<HistoryItem> &&item) final {
+        auto drop = [&](size_t from, size_t count) {
+            for (size_t i = from; i < from + count; ++i)
+                BackForwardCache::singleton().remove(entries[i]);
+            entries.removeAt(from, count);
+        };
+        if (!entries.isEmpty()) drop(current + 1, entries.size() - current - 1);
+        entries.append(WTF::move(item));
+        if (entries.size() > 50) drop(0, 1);
+        current = entries.size() - 1;
+    }
+
+public:
+    // WebCore has already put the frame's new item under its parent's.
+    void setChildItem(BackForwardFrameItemIdentifier, Ref<HistoryItem> &&) final { }
+
+    void goToItem(HistoryItem &item) final {
+        auto index = entries.findIf([&](auto &entry) { return entry.get() == item; });
+        if (index != notFound) current = index;
+    }
+
+    Vector<Ref<HistoryItem>> allItems(FrameIdentifier frame) final {
+        Vector<Ref<HistoryItem>> items;
+        for (auto &entry : entries)
+            if (auto *item = find(entry.get(), frame)) items.append(*item);
+        return items;
+    }
+
+    RefPtr<HistoryItem> itemAtIndex(int distance, FrameIdentifier frame) final {
+        auto index = static_cast<long>(current) + distance;
+        if (index < 0 || index >= static_cast<long>(entries.size())) return nullptr;
+        auto &entry = entries[index].get();
+        if (auto *item = find(entry, frame)) return item;
+        return &entry;
+    }
+
+    unsigned backListCount() const final { return current; }
+
+    unsigned forwardListCount() const final {
+        return entries.isEmpty() ? 0 : entries.size() - current - 1;
+    }
+
+    bool containsItem(const HistoryItem &item) const final {
+        return entries.containsIf([&](auto &entry) { return entry.get() == item; });
+    }
+
+    void close() final {
+        entries.clear();
+        current = 0;
+    }
+};
+
 void configureNavigation(PageConfiguration &configuration) {
+    configuration.backForwardClient = adoptRef(*new SessionHistory);
     std::get<PageConfiguration::LocalMainFrameCreationParameters>(
         configuration.mainFrameCreationParameters)
         .clientCreator = [](LocalFrame &frame,

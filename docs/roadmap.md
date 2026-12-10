@@ -10,19 +10,22 @@ Open work; the other documents describe what exists.
 3. **Compositing.** Composited fixed and overflow-scrolling elements, masks
    and blend modes.
 4. **The tablet and 64-bit.** The tablet's chip asleep in standby, through
-   MediaTek's power manager. WebAssembly and, with it, JavaScriptCore's FTL
-   tier, whose B3 backend WebKit builds only with WebAssembly.
+   MediaTek's power manager. WebAssembly's compilers and JavaScriptCore's
+   FTL tier, which share the B3 backend: WebAssembly runs in its interpreter
+   now.
 5. **Updates and time.** A way back when a release fails to start (now that
    takes lk2nd's fastboot). Authenticated time and time zones.
 6. **Web platform.** Fix what [web-platform-tests](wpt.md) show failing,
-   area by area, and run the tests skipped now: HTTPS (SOS2 trusting WPT's
-   test authority in test runs), reftests (screenshots compared) and
-   testdriver tests (input through QMP). Add WebSocket (live chat, scores
-   and feeds fail to connect), service workers, Cache Storage, downloads,
-   media files outside Media Source Extensions, more codecs (VP9, Opus), Web
-   Audio and other web APIs. Keep IndexedDB's databases on disk, one copy
-   for all of a site's pages, with Blob values: each page now keeps its own
-   in memory. Draw WebGL on the tablet's GPU, as the phones do on theirs. Add
+   area by area, and run the tests skipped now: reftests (screenshots
+   compared) and testdriver tests (input through QMP). Keep IndexedDB's
+   databases on disk, one copy for all of a site's pages: each page now
+   keeps its own in memory. Service workers that see another process's
+   updates, and navigations the network redirects matched to registrations
+   again. AVIF images; on ARM32, VP8 and VP9 video and brotli's encoder,
+   which the phones' boot partitions have no room for. Draw WebGL on the
+   tablet's GPU, as the phones do on theirs. Popups in their opener's
+   process, so that `window.open()` returns a window the opener can script:
+   each opens as a page of its own now, and the call returns null. Add
    website-data controls and per-site process isolation: every page shares
    the browser profile.
 7. **Sound.** Headphones on the Redmi 2 (jack detection through the

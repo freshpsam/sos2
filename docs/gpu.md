@@ -78,7 +78,7 @@ context. On the phones ANGLE uses freedreno (OpenGL ES 3.0), or softpipe if
 that fails. Everywhere else it uses softpipe (OpenGL ES 3.1), a CPU
 interpreter that generates no code. SOS2's WebKit files are in
 `tools/browser/native-port/Source`, its graphics changes to WebKit in
-`tools/browser/patches/wpe-2.54.3-graphics.patch`.
+`tools/browser/patches/wpe-2.54.4-graphics.patch`.
 
 - `GraphicsContextGLSOS2` (`WebCore/platform/graphics/sos2`) keeps one
   ANGLE display per page. The canvas paints into its layer from the frame

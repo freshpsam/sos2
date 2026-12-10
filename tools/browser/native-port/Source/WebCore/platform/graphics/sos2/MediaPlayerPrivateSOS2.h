@@ -2,6 +2,7 @@
 
 #if ENABLE(MEDIA_SOURCE)
 
+#include "MediaFileSOS2.h"
 #include "MediaPlayerPrivate.h"
 #include "MediaRendererSOS2.h"
 #include "PlatformTimeRanges.h"
@@ -15,7 +16,8 @@ class MediaSourcePrivateSOS2;
 
 // SOS2's media engine: Media Source Extensions with fragmented MP4, H.264
 // video and AAC audio (what YouTube and most streaming sites send a browser
-// without VP9), decoded with FFmpeg (MediaRendererSOS2).
+// without VP9), and media files (MediaFileSOS2: MP4, WebM, Ogg, MP3, WAV,
+// FLAC and AAC), decoded with FFmpeg (MediaRendererSOS2).
 class MediaPlayerPrivateSOS2 final
     : public MediaPlayerPrivateInterface
     , public RefCounted<MediaPlayerPrivateSOS2>
@@ -43,8 +45,10 @@ public:
 #endif
 
 private:
-    void load(const String&) final;
+    void load(const URL&, const LoadOptions&) final;
     void load(const URL&, const LoadOptions&, MediaSourcePrivateClient&) final;
+    void setPreload(MediaPlayer::Preload) final;
+    void prepareToPlay() final;
 #if ENABLE(MEDIA_STREAM)
     void load(MediaStreamPrivate&) final { }
 #endif
@@ -67,7 +71,7 @@ private:
     void readyStateFromMediaSourceChanged() final;
     void characteristicsFromMediaSourceChanged() final;
     void mediaSourceHasRetrievedAllData() final;
-    MediaTime maxTimeSeekable() const final { return duration(); }
+    MediaTime maxTimeSeekable() const final;
     const PlatformTimeRanges& buffered() const final;
     bool didLoadingProgress() const final;
     void setPresentationSize(const IntSize&) final;
@@ -75,17 +79,33 @@ private:
     bool supportsAcceleratedRendering() const final;
     RefPtr<NativeImage> nativeImageForCurrentTime() final { return m_renderer->currentFrame(); }
     bool hasAvailableVideoFrame() const final { return !!m_renderer->currentFrame(); }
+    RefPtr<VideoFrame> videoFrameForCurrentTime() final;
+    std::optional<VideoFrameMetadata> videoFrameMetadata() final;
+    void startVideoFrameMetadataGathering() final { m_metadataFrames = m_renderer->shownFrames(); }
+    bool didPassCORSAccessCheck() const final { return m_fileState.passedAccessControlCheck; }
     DestinationColorSpace colorSpace() final;
     std::optional<VideoPlaybackQualityMetrics> videoPlaybackQualityMetrics() final;
 
     void tick();
     bool reachedEnd() const;
+    bool allEnqueued() const;
+    void startFile();
+    void stopFile();
+    void fileChanged();
+    MediaPlayer::ReadyState fileReadyState() const;
     void updateRendererClock();
     void setNetworkState(MediaPlayer::NetworkState);
 
     ThreadSafeWeakPtr<MediaPlayer> m_player;
     const Ref<MediaRendererSOS2> m_renderer;
     RefPtr<MediaSourcePrivateSOS2> m_mediaSource;
+    RefPtr<MediaFileSOS2> m_file;
+    URL m_url; // the file's, kept while preload is none
+    MediaFileSOS2::State m_fileState; // as fileChanged() last read it
+    MediaPlayer::ReadyState m_fileReadyState { MediaPlayer::ReadyState::HaveNothing };
+    MediaPlayer::Preload m_preload { MediaPlayer::Preload::Auto };
+    bool m_delayingLoad { false };
+    mutable uint64_t m_receivedBytes { 0 }; // as didLoadingProgress() last saw
     RunLoop::Timer m_timer;
     std::optional<SeekTarget> m_pendingSeek;
     std::optional<MediaTimePromise::AutoRejectProducer> m_seekPromise; // m_pendingSeek's
@@ -100,6 +120,7 @@ private:
     bool m_rendererRunning { false }; // as updateRendererClock last set it
     bool m_waitingForFrame { true }; // no frame shown since loading or seeking
     unsigned m_shownFrames { 0 }; // the renderer's count as tick() last saw it
+    unsigned m_metadataFrames { 0 }; // ... as videoFrameMetadata() last reported
 };
 
 } // namespace WebCore

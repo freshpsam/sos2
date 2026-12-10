@@ -26,12 +26,17 @@ unsigned usb_parse_configuration(const uint8_t *c, unsigned size, unsigned slot,
         const uint8_t *d = c + at;
         if (d[1] == 4 && d[0] >= 9) {
             current = 0;
-            bool hid = d[5] == USB_CLASS_HID,
+            /* An Xbox 360 pad's XInput interface reads as a HID boot interface
+             * of its own protocol, which kernel/usb/hid.c takes as a gamepad. */
+            bool xinput = d[5] == 0xff && d[6] == USB_HID_XINPUT && d[7] == 1,
+                 hid = d[5] == USB_CLASS_HID || xinput,
                  stick = storage && d[5] == USB_CLASS_STORAGE && d[6] == 6 && d[7] == 0x50;
             if (!d[3] && (hid || stick) && count < limit) {
                 current = &out[count++];
-                *current = (struct usb_interface){
-                    .number = d[2], .class = d[5], .subclass = d[6], .protocol = d[7]};
+                *current = (struct usb_interface){.number = d[2],
+                                                  .class = hid ? USB_CLASS_HID : d[5],
+                                                  .subclass = xinput ? 1 : d[6],
+                                                  .protocol = xinput ? USB_HID_XINPUT : d[7]};
             }
         } else if (d[1] == 0x21 && d[0] >= 9 && current && current->class == USB_CLASS_HID) {
             if (d[6] == 0x22) current->report_length = (uint16_t)(d[7] | d[8] << 8);
@@ -84,7 +89,7 @@ const char *usb_enumerate(const struct usb_host *host, unsigned slot, uint8_t ad
     struct usb_interface interfaces[INTERFACES];
     unsigned found =
         usb_parse_configuration(descriptor, total, slot, interfaces, INTERFACES, false);
-    if (!found) return "it is not a keyboard or mouse";
+    if (!found) return "it is not a keyboard, mouse or gamepad";
     if (!host->control(slot, 0x00, 9, descriptor[5], 0, 0, 0, REQUEST_US))
         return "it refused its configuration";
     unsigned attached = 0;
@@ -97,5 +102,5 @@ const char *usb_enumerate(const struct usb_host *host, unsigned slot, uint8_t ad
         else
             host->close_in(slot, f->in.dci);
     }
-    return attached ? 0 : "its keyboard or mouse did not start";
+    return attached ? 0 : "its keyboard, mouse or gamepad did not start";
 }

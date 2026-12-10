@@ -5,14 +5,19 @@
 // no JavaScript state, so another thread would only add copies of every
 // request and result. Requests and results each pass a run loop turn later,
 // as messages to and from WebKit's storage process would, so that no result
-// arrives inside the call that asked for it. With no directory the server
-// keeps every database in an SQLite database in memory (the page patch picks
+// arrives inside the call that asked for it. The server keeps every database
+// in an SQLite database in memory (the page patch picks
 // SQLiteMemoryIDBBackingStore), as a private window in WebKit does: a page's
 // databases last while its process does, and pages, each in a process of its
-// own, do not share them. Space is not counted: a page's memory quota bounds
-// what its databases hold. Blob values are refused, as
-// writeBlobsToTemporaryFilesForIndexedDB writes no files (web_platform.cpp).
+// own, do not share them. The files of Blob values, which the blob registry
+// writes (writeBlobsToTemporaryFilesForIndexedDB), go to a directory for each
+// database under the server's, in this process's temporary directory on /data
+// (web_filesystem.cpp): the database removes them with its records, or with
+// itself, and another process once this one ended. Space is counted for
+// navigator.storage.estimate() but never refused: a page's memory quota
+// bounds what its databases hold.
 #include "config.h"
+#include "web_filesystem.h"
 #include "web_storage.h"
 #include <WebCore/ClientOrigin.h>
 #include <WebCore/DatabaseProvider.h>
@@ -41,6 +46,7 @@
 #include <WebCore/ProcessIdentifier.h>
 #include <WebCore/UniqueIDBDatabaseConnection.h>
 #include <pal/SessionID.h>
+#include <wtf/HashMap.h>
 #include <wtf/MainThread.h>
 
 namespace SOS2 {
@@ -323,6 +329,17 @@ class Results final : public IDBServer::IDBConnectionToClientDelegate {
     }
 };
 
+// The bytes the server's writes asked for, by origin: deletions do not count
+// down, so this overstates what is kept.
+HashMap<ClientOrigin, uint64_t> requested;
+
+// Made when a database stores its first Blob (SQLiteIDBTransaction), so that a
+// page that stores none writes nothing to /data.
+String blobDirectory() {
+    auto directory = OriginStorage::temporaryPath();
+    return directory.empty() ? String() : String::fromUTF8((directory + "/idb").c_str());
+}
+
 // The process's one server and the connections to it, for every page in the
 // process (a shared worker's included).
 struct Databases {
@@ -331,7 +348,10 @@ struct Databases {
         IDBConnectionToServer::create(requests, PAL::SessionID::defaultSessionID());
     Results results;
     Ref<IDBConnectionToClient> connection = IDBConnectionToClient::create(results);
-    IDBServer::IDBServer server{String(), [](const ClientOrigin &, uint64_t) { return true; }};
+    IDBServer::IDBServer server{blobDirectory(), [](const ClientOrigin &origin, uint64_t bytes) {
+                                    requested.add(origin, 0).iterator->value += bytes;
+                                    return true;
+                                }};
 
     Databases() { server.registerConnection(connection); }
 };
@@ -354,5 +374,15 @@ class Provider final : public DatabaseProvider {
 
 void configureDatabases(PageConfiguration &configuration) {
     configuration.databaseProvider = adoptRef(*new Provider);
+}
+
+uint64_t indexedDBBytes(const ClientOrigin &origin) { return requested.get(origin); }
+
+// The databases are in memory: closed, they are gone.
+void clearIndexedDB(const ClientOrigin &origin) {
+    server().closeDatabasesForOrigins(
+        {origin.clientOrigin},
+        [&](auto &, const ClientOrigin &database) { return database == origin; });
+    requested.remove(origin);
 }
 } // namespace SOS2

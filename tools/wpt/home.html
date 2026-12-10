@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>web-platform-tests runner</title>
+<script>
+// The runner's first page in an SOS2 run of web-platform-tests (docs/wpt.md),
+// the first entry of the session history, which back.py returns to after
+// each test. Shown, it moves on to next.py, which drops the entries after
+// it, once its load has ended: WebKit makes a script's move before that
+// replace the entry. Only SOS2's opening carries ?start, which the entry
+// keeps no copy of.
+addEventListener("pageshow", function() {
+  setTimeout(function() {
+    var query = location.search;
+    if (query) history.replaceState(null, "", location.pathname);
+    location.href = "next.py" + query;
+  });
+});
+</script>
