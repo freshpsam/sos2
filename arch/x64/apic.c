@@ -5,10 +5,11 @@
 /* The TSC as the kernel's clock and the local APIC's timer as each CPU's
  * scheduler timer: TSC-deadline where CPUID offers it, else one-shot counts
  * calibrated against the TSC (QEMU without KVM). The only interrupts are
- * that timer, the wake an idle CPU halts for and the APIC's spurious one;
- * the 8259 and every IOAPIC input stay masked, since the drivers poll, as on
- * ARM (arch/arm32/timer.c). The TSC's frequency comes from the hypervisor's
- * leaf (QEMU's with invtsc), CPUID 0x15, or the PIT.
+ * that timer, the wake an idle CPU halts for and the spurious one, which the
+ * APIC and the 8259 share (pic_mask); the 8259 and every IOAPIC input stay
+ * masked, since the drivers poll, as on ARM (arch/arm32/timer.c). The TSC's
+ * frequency comes from the hypervisor's leaf (QEMU's with invtsc), CPUID
+ * 0x15, or the PIT.
  * https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html */
 enum {
     MSR_APIC_BASE = 0x1b,
@@ -62,9 +63,11 @@ static uint16_t pit_count(void) {
 /* The TSC's ticks per second against at least 10 ms of the PIT's channel 0
  * (1.193182 MHz), counting down from 0xffff: channel 2 would need the PC
  * speaker's gate (port 0x61), which QEMU's microvm lacks. The least of three
- * tries, since a late read only ever adds ticks. Channel 0's interrupt goes
- * nowhere: the 8259 and the IOAPIC's inputs stay masked. A PIT that does
- * not count (PCs that gate it off) is given up on within a second or so. */
+ * tries, since a late read only ever adds ticks. Channel 0 raises IRQ 0 when
+ * its count runs out, after the last try: the 8259 as firmware left it may
+ * pass that on before timer_init masks it, to arrive as a spurious IRQ 7
+ * (pic_mask). A PIT that does not count (PCs that gate it off) is given up
+ * on within a second or so. */
 static uint64_t pit_measure(void) {
     enum { SPAN = 11932 };
 
@@ -156,11 +159,17 @@ static void local_setup(void) {
     apic_write(APIC_SVR, 0x100 | X86_SPURIOUS_VECTOR);
 }
 
-/* The 8259s remapped to vectors 0xe0-0xef, away from the exceptions, and
- * masked: nothing reaches the CPU through them either way, as LINT0 is
- * masked. */
+/* The 8259s moved away from the exceptions and masked. Their setup unmasks
+ * every input until its last write, so it runs with LINT0 and the IOAPIC's
+ * inputs masked already. An interrupt they raised before (pit_measure's, or
+ * firmware's) and LINT0 took still reaches the CPU when it first enables
+ * interrupts; the masked 8259 then answers with a spurious IRQ 7, which
+ * needs no EOI. So the leader's vectors end at the APIC's spurious one,
+ * which entry.S returns from at once. */
+_Static_assert((X86_SPURIOUS_VECTOR & 7) == 7, "the 8259 leader's IRQ 7 is the spurious vector");
 static void pic_mask(void) {
-    static const uint8_t init[] = {0x11, 0xe0, 4, 1}, follower[] = {0x11, 0xe8, 2, 1};
+    static const uint8_t init[] = {0x11, X86_SPURIOUS_VECTOR - 7, 4, 1},
+                         follower[] = {0x11, 0xe8, 2, 1};
     for (unsigned i = 0; i < 4; ++i) {
         x86_outb(i ? 0x21 : 0x20, init[i]);
         x86_outb(i ? 0xa1 : 0xa0, follower[i]);
@@ -188,10 +197,10 @@ bool timer_init(const struct timer_route *configuration) {
     if (!x86_tsc_frequency) return fail("TSC frequency unknown");
     if (!route.x2apic && !route.lapic) return fail("no local APIC");
     deadline = x86_features.tsc_deadline;
-    pic_mask();
-    ioapic_mask();
     apic_enable();
     local_setup();
+    ioapic_mask();
+    pic_mask();
     if (!deadline) {
         /* One-shot counts per millisecond, against the TSC. */
         apic_write(APIC_TIMER_INITIAL, 0xffffffffu);

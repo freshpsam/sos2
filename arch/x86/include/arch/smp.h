@@ -18,8 +18,8 @@
 #define ARCH_CPU_TRAP 608
 
 /* Interrupt vectors: the scheduler's timer, the wake an idle CPU halts for
- * (smp.c), the system call gate and the local APIC's spurious one. The kernel
- * takes no other. */
+ * (smp.c), the system call gate and the spurious one, the local APIC's and
+ * the masked 8259s' (arch/x64/apic.c). The kernel takes no other. */
 #define X86_TIMER_VECTOR    0x20
 #define X86_SYSCALL_VECTOR  0x80
 #define X86_WAKE_VECTOR     0xf0

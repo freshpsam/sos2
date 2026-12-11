@@ -161,16 +161,18 @@ struct x86_fault {
     uint32_t vector, error, eip, cs, eflags;
 };
 
-/* A kernel-mode exception: fatal. A secondary CPU leaves it to CPU 0, as on
- * x64; on CPU 0 the boot error screen shows the vector, where it happened
- * and, for a page fault, the address (locate it in kernel.elf). esp is the
- * stack it hit. entry.S has loaded the kernel's segments. */
+/* A kernel-mode exception, or an interrupt the kernel does not take: fatal.
+ * A secondary CPU leaves it to CPU 0, as on x64; on CPU 0 the boot error
+ * screen shows the vector, where it happened and, for a page fault, the
+ * address (locate it in kernel.elf). esp is the stack it hit. entry.S has
+ * loaded the kernel's segments. */
 static _Noreturn void fault(const struct x86_fault *f, uint32_t esp) {
     struct cpu_record *cpu = arch_cpu_local();
     uint32_t address;
     __asm__ volatile("movl %%cr2, %0" : "=r"(address));
     static char text[160];
-    char *p = stpcpy(text, "exception in protected kernel: vector ");
+    char *p = stpcpy(text, f->vector < 32 ? "exception in protected kernel: vector "
+                                          : "unexpected interrupt in protected kernel: vector ");
     p = decimal(p, (unsigned)f->vector);
     p = hex(stpcpy(p, " at EIP "), f->eip);
     p = hex(stpcpy(p, ", error "), f->error);

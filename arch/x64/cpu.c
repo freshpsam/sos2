@@ -128,9 +128,10 @@ struct x86_fault {
     uint64_t vector, error, rip, cs, rflags, rsp, ss;
 };
 
-/* A kernel-mode exception: fatal. A secondary CPU leaves it to CPU 0, as on
- * ARM; on CPU 0 the boot error screen shows the vector, where it happened
- * and, for a page fault, the address (locate it in kernel.elf). */
+/* A kernel-mode exception, or an interrupt the kernel does not take: fatal.
+ * A secondary CPU leaves it to CPU 0, as on ARM; on CPU 0 the boot error
+ * screen shows the vector, where it happened and, for a page fault, the
+ * address (locate it in kernel.elf). */
 _Noreturn void x86_kernel_fault(const struct x86_fault *f) {
     /* The fault may have hit cpu_user_run after its SWAPGS. */
     uintptr_t gs = (uintptr_t)x86_rdmsr(MSR_GS_BASE);
@@ -140,7 +141,8 @@ _Noreturn void x86_kernel_fault(const struct x86_fault *f) {
     uint64_t address;
     __asm__ volatile("movq %%cr2, %0" : "=r"(address));
     static char text[160];
-    char *p = stpcpy(text, "exception in protected kernel: vector ");
+    char *p = stpcpy(text, f->vector < 32 ? "exception in protected kernel: vector "
+                                          : "unexpected interrupt in protected kernel: vector ");
     p = decimal(p, (unsigned)f->vector);
     p = hex(stpcpy(p, " at RIP "), f->rip);
     p = hex(stpcpy(p, ", error "), f->error);
