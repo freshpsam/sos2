@@ -574,6 +574,8 @@ void applySettings(Settings &settings) {
     settings.setFileSystemEnabled(true);
     settings.setAccessHandleEnabled(true);
     settings.setFileSystemWritableStreamEnabled(true);
+    // Handles cloned through postMessage() and kept in IndexedDB.
+    settings.setFileSystemHandleSerializationEnabled(true);
     settings.setUserActivationAPIEnabled(true);
     settings.setVisualViewportAPIEnabled(true);
     settings.setCompressionStreamEnabled(true);
@@ -600,8 +602,9 @@ void applySettings(Settings &settings) {
     // In this process, each on a page of its own; the registrations are files
     // that every page process reads (web_serviceworkers.cpp).
     settings.setServiceWorkersEnabled(true);
-    // Not offered (web_serviceworkers.cpp); WebCore turns it on by default.
-    settings.setServiceWorkerNavigationPreloadEnabled(false);
+    // Static routes (InstallEvent.addRoutes), as on Apple's systems; WebCore
+    // turns navigation preload on itself.
+    settings.setServiceWorkerInstallEventEnabled(true);
     // In the page's view (NativeChromeClient).
     settings.setFullScreenEnabled(true);
     settings.setCrossOriginOpenerPolicyEnabled(true);
@@ -615,10 +618,29 @@ void applySettings(Settings &settings) {
     // attachShadow() or createElement()): shipped in Safari, though WebKit
     // turns them on for Apple's ports alone.
     settings.setScopedCustomElementRegistryEnabled(true);
-    // Observables (new Observable(), subscribe() and its operators): WebKit's
-    // implementation is marked testable and off by default; it has no
-    // EventTarget.when() yet.
+    // Observables (new Observable(), subscribe(), its operators and
+    // EventTarget.when()): WebKit's implementation is marked testable and off
+    // by default.
     settings.setObservableEnabled(true);
+    // Features WebKit has written and keeps off by default (UnifiedWebPreferences.yaml
+    // marks them developer, testable or preview): reflection of the ARIA
+    // attributes that take keywords (ariaChecked and the like, limited to
+    // their keywords), color-layers(), ident(), random-item(), the canvas's
+    // beginLayer(), a shadow root's referenceTarget, @font-face's metric
+    // overrides, overflow-clip-margin and popover="hint".
+    settings.setEnumeratedARIAAttributeReflectionEnabled(true);
+    settings.setCSSColorLayersEnabled(true);
+    settings.setCSSIdentFunctionEnabled(true);
+    settings.setCSSRandomItemFunctionEnabled(true);
+    settings.setCanvasLayersEnabled(true);
+    settings.setShadowRootReferenceTargetEnabled(true);
+    settings.setCSSFontFaceMetricOverrideDescriptorsEnabled(true);
+    settings.setCSSOverflowClipMarginEnabled(true);
+    settings.setPopoverHintEnabled(true);
+#if ENABLE(WEBASSEMBLY)
+    // import source from a .wasm file.
+    settings.setWebAssemblyESMIntegrationEnabled(true);
+#endif
     // The date, time and colour controls Safari on an iPhone has. A date or
     // time control is a row of fields, as on a Mac: digits from the keyboard
     // (web_input.cpp) fill the field in focus, and '/', '-', ':' or an arrow
@@ -662,6 +684,11 @@ int main() {
         // signal handler, which unchecked "fast" memories rely on.
         JSC::Options::useWasmFaultSignalHandler() = false;
 #endif
+        // JavaScriptCore features WebKit keeps behind testable settings:
+        // import defer, and WebAssembly's JS types (WebAssembly.Function,
+        // the type() of a memory, table or global).
+        JSC::Options::useImportDefer() = true;
+        JSC::Options::useWasmJSTypes() = true;
         // The sos2.jsc= boot argument, such as useDFGJIT=false (LLInt and the
         // baseline JIT) or useJIT=false (LLInt alone); a bad one stops here.
         if (auto options = sos2_start()->options)

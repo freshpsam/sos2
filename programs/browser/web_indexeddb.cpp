@@ -132,6 +132,7 @@ private:
     void putOrAdd(const IDBRequestData &request, const IDBKeyData &key, const IDBValue &value,
                   const IndexIDToIndexKeyMap &indexKeys,
                   const IndexedDB::ObjectStoreOverwriteMode mode) final {
+        keepFileHandles(value);
         callOnMainRunLoop([=] { server().putOrAdd(request, key, value, indexKeys, mode); });
     }
 

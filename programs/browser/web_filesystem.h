@@ -4,16 +4,18 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <wtf/MainThread.h>
+#include <wtf/WorkQueue.h>
 
 struct sqlite3;
 
 namespace WTF {
-class WorkQueue;
 template <typename> class UniqueRef;
 }
 
 namespace WebCore {
 struct ClientOrigin;
+class IDBValue;
 class StorageProvider;
 }
 
@@ -44,6 +46,9 @@ template <typename Decoder, typename T> bool next(Decoder &decoder, T &value) {
 WTF::UniqueRef<WebCore::StorageProvider> createStorageProvider();
 // Clear-Site-Data's "storage": the partition's origin private file system.
 void clearFileSystem(const WebCore::ClientOrigin &);
+// The file system handles an IndexedDB value holds: their entries stay known
+// for as long as this process, which its databases do not outlive.
+void keepFileHandles(const WebCore::IDBValue &);
 
 // What the stores that keep an origin's files on /data share: the Cache API's
 // (web_cachestorage.cpp), the origin private file system's and IndexedDB's
@@ -51,6 +56,13 @@ void clearFileSystem(const WebCore::ClientOrigin &);
 namespace OriginStorage {
 // The thread their work runs on, so that no page thread waits for the disk.
 WTF::WorkQueue &queue();
+// Runs work on the queue, then done with its result on the main thread.
+template <typename Work, typename Done> void run(Work &&work, Done &&done) {
+    queue().dispatch([work = std::forward<Work>(work), done = std::forward<Done>(done)]() mutable {
+        WTF::callOnMainThread(
+            [done = WTF::move(done), result = work()]() mutable { done(WTF::move(result)); });
+    });
+}
 // On the queue: its own connection to the profile's database (web_state),
 // null until a page set the database up.
 sqlite3 *database();

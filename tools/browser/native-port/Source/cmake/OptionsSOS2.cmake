@@ -75,3 +75,7 @@ foreach (feature USE_GLIB USE_SOUP USE_CURL USE_CAIRO USE_FREETYPE USE_LIBEPOXY 
                  ENABLE_ACCESSIBILITY USE_UNIX_DOMAIN_SOCKETS)
     SET_AND_EXPOSE_TO_BUILD(${feature} FALSE)
 endforeach ()
+# A service worker registration's notifications (showNotification(),
+# getNotifications(), NotificationEvent), as WPE's PlatformEnableGlib.h has
+# them; programs/browser/web_serviceworkers.cpp keeps them.
+SET_AND_EXPOSE_TO_BUILD(ENABLE_NOTIFICATION_EVENT TRUE)

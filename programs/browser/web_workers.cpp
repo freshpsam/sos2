@@ -10,6 +10,7 @@
 #include "web_workers.h"
 #include "web_cachestorage.h"
 #include "web_network.h"
+#include "web_notifications.h"
 #include "web_storage.h"
 #include <WebCore/ClientOrigin.h>
 #include <WebCore/EmptyClients.h>
@@ -232,6 +233,8 @@ Ref<Page> createWorkerPage() {
     configureStorage(configuration);
     Ref page = Page::create(WTF::move(configuration));
     applySettings(page->settings());
+    // A shared worker's notifications go through its page's document.
+    provideNotifications(page.get());
     return page;
 }
 

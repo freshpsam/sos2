@@ -140,6 +140,23 @@ public:
 
     bool canShowMIMETypeAsHTML(const String &type) const final { return type == "text/html"_s; }
 
+    // What an <object> or <embed> shows, as WebKit's web process answers:
+    // an image, or a frame for any other type a frame shows (or for an
+    // address with no type to go by). SOS2 has no plug-ins.
+    ObjectContentType objectContentType(const URL &url, const String &mimeType) final {
+        String type = mimeType;
+        if (type.isEmpty()) {
+            auto path = url.path();
+            auto dot = path.reverseFind('.');
+            if (dot == notFound) return ObjectContentType::Frame;
+            type = MIMETypeRegistry::mimeTypeForExtension(path.substring(dot + 1));
+            if (type.isEmpty()) return ObjectContentType::Frame;
+        }
+        if (MIMETypeRegistry::isSupportedImageMIMEType(type)) return ObjectContentType::Image;
+        if (MIMETypeRegistry::isSupportedNonImageMIMEType(type)) return ObjectContentType::Frame;
+        return ObjectContentType::None;
+    }
+
     String userAgent(const URL &url) const final { return browserUserAgent(url); }
 
     // A link with a download attribute saves its target (startDownload); a

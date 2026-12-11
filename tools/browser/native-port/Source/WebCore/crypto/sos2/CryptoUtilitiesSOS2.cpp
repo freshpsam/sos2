@@ -7,7 +7,6 @@
 
 namespace WebCore::CryptoSOS2 {
 
-using AESContext = Scoped<mbedtls_aes_context, mbedtls_aes_init, mbedtls_aes_free>;
 using DigestContext = Scoped<mbedtls_md_context_t, mbedtls_md_init, mbedtls_md_free>;
 
 int randomBytes(void*, unsigned char* output, size_t length)
@@ -214,7 +213,7 @@ void prepareAES()
     UNUSED_VARIABLE(prepared);
 }
 
-static bool setKey(AESContext& context, std::span<const uint8_t> key, bool encrypt)
+bool setAESKey(AESContext& context, std::span<const uint8_t> key, bool encrypt)
 {
     prepareAES();
     unsigned bits = key.size() * 8;
@@ -224,7 +223,7 @@ static bool setKey(AESContext& context, std::span<const uint8_t> key, bool encry
 std::optional<Vector<uint8_t>> aesCBC(std::span<const uint8_t> key, std::span<const uint8_t> iv, std::span<const uint8_t> input, bool encrypt, bool padding)
 {
     AESContext context;
-    if (iv.size() != 16 || !setKey(context, key, encrypt))
+    if (iv.size() != 16 || !setAESKey(context, key, encrypt))
         return std::nullopt;
     Vector<uint8_t> data(input);
     if (encrypt && padding) {
@@ -267,7 +266,7 @@ std::optional<Vector<uint8_t>> aesCBC(std::span<const uint8_t> key, std::span<co
 std::optional<Vector<uint8_t>> aesCTR(std::span<const uint8_t> key, std::span<const uint8_t> counterBlock, size_t counterBits, std::span<const uint8_t> input)
 {
     AESContext context;
-    if (counterBlock.size() != 16 || !counterBits || counterBits > 128 || !setKey(context, key, true))
+    if (counterBlock.size() != 16 || !counterBits || counterBits > 128 || !setAESKey(context, key, true))
         return std::nullopt;
     // Like GCrypt, refuse more blocks than the counter can count without repeating.
     size_t blocks = (input.size() + 15) / 16;
@@ -300,7 +299,7 @@ std::optional<Vector<uint8_t>> aesKeyWrap(std::span<const uint8_t> key, std::spa
     static constexpr uint8_t initialValue[8] = { 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6 };
     // The data in 64-bit blocks after the integrity block A, at least two of them.
     AESContext context;
-    if (input.size() % 8 || input.size() < (wrap ? 16u : 24u) || !setKey(context, key, wrap))
+    if (input.size() % 8 || input.size() < (wrap ? 16u : 24u) || !setAESKey(context, key, wrap))
         return std::nullopt;
     size_t blocks = input.size() / 8 - !wrap;
     Vector<uint8_t> buffer;

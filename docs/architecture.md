@@ -160,8 +160,11 @@ every profile and the kernel's settings, and all the boot files.
 - A site's private file system (`navigator.storage.getDirectory()`) is a
   folder of plain files in `/data/opfs`. A writable stream writes a copy that
   replaces the file when it closes; a sync access handle writes the file in
-  place and keeps others out. Pages share these locks through the database
-  (`programs/browser/web_filesystem.cpp`).
+  place. A lock keeps others out, or shares the file with locks of its own
+  mode (siloed streams, read-only or readwrite-unsafe access handles); pages
+  share these locks through the database
+  (`programs/browser/web_filesystem.cpp`). Handles move and remove their
+  entries, and pass through `postMessage()` and IndexedDB.
 - Each site may use a quarter of the data volume for cached responses and
   its private file system together, and 1/16 of the volume (8 MiB at least)
   stays free for everything else; a write beyond either is refused with a
@@ -258,7 +261,8 @@ updates but install none.
   code does the protocol; cookies go with the handshake and come back from
   its response. A page whose sockets keep failing to connect hears of each
   failure later than of the one before, up to 30 s, so one that reconnects
-  from `onclose` does not spin.
+  from `onclose` does not spin. `WebSocketStream` puts the same connections
+  behind a readable and a writable stream.
 
 ## Web platform
 
@@ -292,10 +296,15 @@ Each opens with what it changes.
   installs, so a worker one page installs controls the next page, in another
   process, which runs a copy of its own. Navigations and the requests of the
   pages and workers a worker controls go to it as fetch events; what it does
-  not answer loads from the network. Synchronous XMLHttpRequests bypass it,
-  and a navigation that the network redirects is not matched to a
-  registration again. Push, background fetch, notification events,
-  navigation preload and static routes are not offered.
+  not answer loads from the network. Synchronous XMLHttpRequests bypass it.
+  A navigation's preload, and the network's side of a static route's race,
+  load beside the fetch event, and a route to the caches reads them; routes
+  that test a URL pattern do not match yet. A navigation that the network
+  redirects is matched to a registration again.
+  A registration's notifications (`showNotification()`) stay listed for
+  `getNotifications()` in the page's process until a script closes one,
+  which fires `notificationclose` in its worker. Push and background fetch
+  are not offered.
 - **History and windows** (`programs/browser/web_navigation.cpp`): a page
   keeps up to 50 history entries for Back, `history` and the Navigation API,
   each with all its frames, so going back from an iframe's navigation goes
@@ -317,8 +326,13 @@ Each opens with what it changes.
   Navigation, Permissions, User Activation, Compression Streams, Beacon, Media
   Capabilities, Media Session, Fullscreen, Web Audio, WebCodecs, Gamepad and
   Async Clipboard APIs. So are scoped custom element registries, which Safari
-  ships and WebKit enables on Apple's systems alone, and Observables, which
-  WebKit marks as testable (it has no `EventTarget.when()` yet).
+  ships and WebKit enables on Apple's systems alone, Observables, which
+  WebKit marks as testable, and other features WebKit has written and keeps
+  off: reflection of ARIA's keyword attributes, `color-layers()`, `ident()`,
+  `random-item()`, the canvas's `beginLayer()`, a shadow root's
+  `referenceTarget`, `@font-face`'s metric overrides, `overflow-clip-margin`,
+  `popover="hint"`, `import defer`, WebAssembly's ES module integration and
+  its JS types.
   `moveBefore()` keeps a node's state (an iframe's page, a playing video, the
   focus) within one tree scope, for text, comments and elements that track
   nothing else, such as iframes, media, canvases and plain containers; other
@@ -355,15 +369,19 @@ Each opens with what it changes.
   ends or fails.
 - **Notifications** (`programs/browser/web_notifications.h`): a page asks
   once an origin, with the browser's Allow and Block question; the answers
-  are kept in `/data/notifications`. A notification shows as the page's line
-  in the top bar, which a tap turns into the page.
+  are kept in `/data/notifications`. A notification, a page's, a worker's or
+  a service worker registration's, shows as the page's line in the top bar,
+  which a tap turns into the page; `notificationclick` never fires.
 - **Web Crypto** (`crypto.subtle`, in
   `tools/browser/native-port/Source/WebCore/crypto/sos2`): the algorithms of
   WebKit's other free ports, on Mbed TLS, which the browser links for TLS:
   SHA-1 and SHA-2, HMAC, HKDF, PBKDF2, AES-CBC, -CTR, -GCM and -KW, RSA
   (PKCS #1 v1.5 signatures, PSS and OAEP), and ECDSA and ECDH on P-256,
   P-384 and P-521. Ed25519 and X25519 use a small implementation of their
-  own, after TweetNaCl. Keys pass through `postMessage()` and IndexedDB.
+  own, after TweetNaCl. So do the secure curves' Ed448 and X448 and most of
+  the modern algorithms: SHA-3, cSHAKE, TurboSHAKE, KangarooTwelve, KMAC,
+  Argon2, and AES-OCB on Mbed TLS's AES; ChaCha20-Poly1305 is Mbed TLS's.
+  Keys pass through `postMessage()` and IndexedDB.
 - **Gamepads:** the Gamepad API reads the USB pads the kernel keeps
   ([Desktop and input](#desktop-and-input)), every 8 ms while the page uses it
   and is on screen

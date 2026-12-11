@@ -3,6 +3,7 @@
 #include "web_browser.h"
 #include "web_filesystem.h"
 #include "web_picker.h"
+#include "web_serviceworkers.h"
 #include <WebCore/ClientOrigin.h>
 #include <WebCore/Notification.h>
 #include <WebCore/NotificationClient.h>
@@ -17,6 +18,7 @@
 #include <WebCore/SecurityOriginData.h>
 #include <wtf/FileSystem.h>
 #include <wtf/HashMap.h>
+#include <wtf/MainThread.h>
 #include <wtf/RunLoop.h>
 #include <wtf/WeakHashSet.h>
 #include <wtf/text/MakeString.h>
@@ -134,18 +136,32 @@ void decide(const SecurityOriginData &origin, bool allowed) {
     permissions().decided(origin);
 }
 
+// Whether the desktop took its notice: its title and body.
+bool notice(const NotificationData &data) {
+    return browserNotice(data.title.isEmpty() || data.body.isEmpty()
+                             ? makeString(data.title, data.body)
+                             : makeString(data.title, ": "_s, data.body));
+}
+
+// A registration's (showNotification()): listed whether the desktop took it
+// or not.
+void showPersistent(NotificationData &&data) {
+    notice(data);
+    serviceWorkerNotificationShown(WTF::move(data));
+}
+
 // One for every page of the process: notifications are the browser's.
 class Notifications final : public NotificationClient {
 public:
     bool show(ScriptExecutionContext &, NotificationData &&data, RefPtr<NotificationResources> &&,
               CompletionHandler<void()> &&shown) final {
         CompletionHandlerCallingScope scope(WTF::move(shown));
-        auto line = data.title.isEmpty() || data.body.isEmpty()
-                        ? makeString(data.title, data.body)
-                        : makeString(data.title, ": "_s, data.body);
-        bool posted = browserNotice(line);
-        // A service worker's has no events here.
-        if (data.isPersistent() || !data.contextIdentifier) return posted;
+        if (data.isPersistent()) {
+            showPersistent(WTF::move(data));
+            return true;
+        }
+        bool posted = notice(data);
+        if (!data.contextIdentifier) return posted;
         if (!posted) {
             Notification::ensureOnNotificationThread(data, [](Notification *notification) {
                 if (notification) notification->dispatchErrorEvent();
@@ -161,7 +177,10 @@ public:
         return true;
     }
 
-    void cancel(NotificationData &&data) final { close(data.notificationID); }
+    void cancel(NotificationData &&data) final {
+        if (data.isPersistent()) serviceWorkerNotificationClosed(data);
+        else close(data.notificationID);
+    }
 
     void notificationObjectDestroyed(NotificationData &&data) final {
         m_shown.remove(data.notificationID);
@@ -202,11 +221,62 @@ private:
     // The notifications shown and not yet closed, and where each was made.
     HashMap<WTF::UUID, ScriptExecutionContextIdentifier> m_shown;
 };
+
+// A service worker's, called on its thread: the page's answers, from the main
+// thread. Its notifications are its registration's.
+class WorkerNotifications final : public NotificationClient {
+public:
+    bool show(ScriptExecutionContext &context, NotificationData &&data,
+              RefPtr<NotificationResources> &&, CompletionHandler<void()> &&shown) final {
+        auto callback = context.addNotificationCallback(WTF::move(shown));
+        callOnMainThread([worker = context.identifier(), callback,
+                          data = WTF::move(data).isolatedCopy()]() mutable {
+            showPersistent(WTF::move(data));
+            ScriptExecutionContext::postTaskTo(worker, [callback](auto &scope) {
+                if (auto done = scope.takeNotificationCallback(callback)) done();
+            });
+        });
+        return true;
+    }
+
+    void cancel(NotificationData &&data) final {
+        callOnMainThread([data = WTF::move(data).isolatedCopy()] {
+            serviceWorkerNotificationClosed(data);
+        });
+    }
+
+    void notificationObjectDestroyed(NotificationData &&) final { }
+
+    void notificationControllerDestroyed() final { }
+
+    // Only a window asks.
+    void requestPermission(ScriptExecutionContext &, PermissionHandler &&answered) final {
+        answered(Permission::Default);
+    }
+
+    Permission checkPermission(ScriptExecutionContext *context) final {
+        RefPtr origin = context ? context->securityOrigin() : nullptr;
+        if (!origin) return Permission::Default;
+        std::optional<bool> allowed;
+        callOnMainThreadAndWait(
+            [&allowed, origin = origin->data().isolatedCopy()] { allowed = decision(origin); });
+        return notificationPermission(allowed);
+    }
+};
 }
 
 void provideNotifications(Page &page) {
-    static auto *client = new Notifications;
+    static auto *client = [] {
+        // WebCore keeps a registration's notification open 30 s against
+        // silent push, which SOS2 lacks: its script may close it at once.
+        Notification::setOverridePersistentNotificationMinimumLifetime(0_s);
+        return new Notifications;
+    }();
     provideNotification(&page, client);
+}
+
+std::unique_ptr<NotificationClient> workerNotificationClient() {
+    return std::make_unique<WorkerNotifications>();
 }
 
 Ref<PermissionController> permissionController() { return permissions(); }

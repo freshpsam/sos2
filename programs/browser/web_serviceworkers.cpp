@@ -21,13 +21,17 @@
 // becomes its active worker's client, and its request goes to the worker as
 // a fetch event, as do the requests of the documents and workers it
 // controls. What the worker answers reaches the request's loader as the
-// network's answer would; what it does not, loads as usual. Push, background
-// fetch, notifications and navigation preload are not offered.
+// network's answer would; what it does not, loads as usual. A navigation's
+// preload, and the network's side of a static route's race, load here beside
+// the fetch event; a static route to the caches reads them here. A
+// registration's notifications are kept here too, for this process's pages
+// and workers. Push and background fetch are not offered.
 #include "web_serviceworkers.h"
 #include "web_browser.h"
 #include "web_cachestorage.h"
 #include "web_content.h"
 #include "web_filesystem.h"
+#include "web_notifications.h"
 #include "web_storage.h"
 #include "web_workers.h"
 #include <WebCore/BackgroundFetchInformation.h>
@@ -39,6 +43,7 @@
 #include <WebCore/CookieChangeSubscription.h>
 #include <WebCore/CrossOriginAccessControl.h>
 #include <WebCore/CrossOriginEmbedderPolicy.h>
+#include <WebCore/DOMCacheEngine.h>
 #include <WebCore/Document.h>
 #include <WebCore/DocumentLoader.h>
 #include <WebCore/DocumentPage.h>
@@ -50,12 +55,15 @@
 #include <WebCore/FormData.h>
 #include <WebCore/FrameDestructionObserverInlines.h>
 #include <WebCore/FrameLoader.h>
+#include <WebCore/HTTPHeaderNames.h>
 #include <WebCore/LocalFrame.h>
 #include <WebCore/LocalFrameInlines.h>
 #include <WebCore/MessageWithMessagePorts.h>
 #include <WebCore/NavigationScheduler.h>
 #include <WebCore/NetworkLoadMetrics.h>
+#include <WebCore/NotificationClient.h>
 #include <WebCore/NotificationData.h>
+#include <WebCore/NotificationEventType.h>
 #include <WebCore/NotificationPayload.h>
 #include <WebCore/Page.h>
 #include <WebCore/PageConfiguration.h>
@@ -142,6 +150,13 @@ void answer(Callback &&callback, Values &&...values) {
          ... values = std::forward<Values>(values)]() mutable { callback(WTF::move(values)...); });
 }
 
+// The registrations' notifications shown and not closed, oldest first, as
+// getNotifications() lists them: this process's only.
+Vector<NotificationData> &notifications() {
+    static NeverDestroyed<Vector<NotificationData>> shown;
+    return shown;
+}
+
 // The registrations' files (see above).
 constexpr const char *registrationRoot = "/data/serviceworkers";
 
@@ -221,11 +236,24 @@ private:
     void updateRegistration(const ServiceWorkerContextData &data) final {
         auto &key = data.registration.key;
         auto path = recordPath(key);
+        // A worker read from its file whose scripts this process has not read
+        // yet (a navigation preload change) keeps those of the file, or, if
+        // another process replaced or removed it, leaves it as it is.
+        std::optional<ServiceWorkerScripts> kept;
+        if (auto known = versions.getOptional(data.serviceWorkerIdentifier)) {
+            uint64_t version = 0;
+            ServiceWorkerScripts scripts{data.serviceWorkerIdentifier, {}, {}};
+            auto bytes = readFile(path);
+            if (!bytes || !decode(*bytes, key.topOrigin(), version, &scripts) || version != *known)
+                return;
+            kept = WTF::move(scripts);
+        }
         seen.insert(path);
         ::mkdir(registrationRoot, 0700);
         ::mkdir(originDirectory(key.topOrigin()).c_str(), 0700);
+        auto version = cryptographicallyRandomNumber<uint64_t>();
         WTF::Persistence::Encoder encoder;
-        encoder << cryptographicallyRandomNumber<uint64_t>() << key.toDatabaseKey()
+        encoder << version << key.toDatabaseKey()
                 << data.registration.scopeURL << data.registration.lastUpdateTime
                 << uint8_t(data.registration.updateViaCache) << data.scriptURL
                 << uint8_t(data.workerType) << data.contentSecurityPolicy
@@ -235,14 +263,17 @@ private:
         for (auto &[url, imported] : data.scriptResourceMap)
             encoder << url << imported.responseURL << imported.mimeType;
         encoder.encodeChecksum();
-        encoder << scriptBytes(data.script);
+        encoder << scriptBytes(kept ? kept->mainScript : data.script);
         for (auto &[url, imported] : data.scriptResourceMap)
-            encoder << scriptBytes(imported.script);
+            encoder << scriptBytes(kept ? kept->importedScripts.get(url) : imported.script);
         encoder.encodeChecksum();
         replaceFile(path, encoder.span());
+        if (kept) versions.set(data.serviceWorkerIdentifier, version);
     }
 
     void removeRegistration(const ServiceWorkerRegistrationKey &key) final {
+        notifications().removeAllMatching(
+            [&](auto &shown) { return shown.serviceWorkerRegistrationURL == key.scope(); });
         auto path = recordPath(key);
         seen.erase(path);
         ::unlink(path.c_str());
@@ -690,13 +721,18 @@ private:
     }
 
 #if ENABLE(NOTIFICATION_EVENT)
-    void getNotifications(const URL &, const String &, GetNotificationsCallback &&done) final {
-        answer(WTF::move(done), Vector<NotificationData>{});
+    void getNotifications(const URL &scope, const String &tag,
+                          GetNotificationsCallback &&done) final {
+        Vector<NotificationData> found;
+        for (auto &shown : notifications())
+            if (shown.serviceWorkerRegistrationURL == scope && (tag.isEmpty() || shown.tag == tag))
+                found.append(shown);
+        answer(WTF::move(done), WTF::move(found));
     }
 #endif
 
-    // Navigation preload stays off (applySettings), so these go unasked;
-    // they answer as WebKit's network process does.
+    // Navigation preload's state, which the registration's file keeps
+    // (updateRegistration); answered as WebKit's network process does.
     static ExceptionOr<void> preloadResult(std::optional<ExceptionData> &&error) {
         if (error) return error->toException();
         return {};
@@ -1196,7 +1232,8 @@ private:
         auto appInitiated = data.lastNavigationWasAppInitiated;
         Ref proxy = ServiceWorkerThreadProxy::create(WTF::move(page), data.copy(),
                                                      ServiceWorkerData{worker}, WTF::move(agent),
-                                                     mode, cacheStorageProvider(), nullptr);
+                                                     mode, cacheStorageProvider(),
+                                                     workerNotificationClient());
         if (appInitiated)
             proxy->setLastNavigationWasAppInitiated(*appInitiated ==
                                                     LastNavigationWasAppInitiated::Yes);
@@ -1227,17 +1264,21 @@ private:
     void didSaveScriptsToDisk(ServiceWorkerIdentifier, const ScriptBuffer &,
                               const MemoryCompactRobinHoodHashMap<URL, ScriptBuffer> &) final { }
 
-    // Push, notifications and background fetch are not offered.
+    // A notification closed by a script (serviceWorkerNotificationClosed): the
+    // desktop's notices tell no click.
+    void fireNotificationEvent(ServiceWorkerIdentifier worker, const NotificationData &data,
+                               NotificationEventType type,
+                               CompletionHandler<void(bool)> &&done) final {
+        SWContextManager::singleton().fireNotificationEvent(worker, NotificationData{data}, type,
+                                                            WTF::move(done));
+    }
+
+    // Push and background fetch are not offered.
     void firePushEvent(
         ServiceWorkerIdentifier, const std::optional<Vector<uint8_t>> &,
         std::optional<NotificationPayload> &&payload,
         CompletionHandler<void(bool, std::optional<NotificationPayload> &&)> &&done) final {
         done(false, WTF::move(payload));
-    }
-
-    void fireNotificationEvent(ServiceWorkerIdentifier, const NotificationData &,
-                               NotificationEventType, CompletionHandler<void(bool)> &&done) final {
-        done(false);
     }
 
     void fireBackgroundFetchEvent(ServiceWorkerIdentifier, const BackgroundFetchInformation &,
@@ -1551,13 +1592,15 @@ private:
 };
 
 // A request that a worker's fetch event answers, from the event to the
-// loader's end (WebKit's ServiceWorkerFetchTask).
+// loader's end (WebKit's ServiceWorkerFetchTask), or that a preload or a
+// static route's cache answers.
 struct Fetch {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(Fetch);
 
     RefPtr<SubresourceLoader> loader;
     // Loads the request as if no worker had taken it.
     Function<void()> otherwise;
+    // The worker that answers; none once a preload or a cache does.
     std::optional<ServiceWorkerIdentifier> worker;
     std::optional<ServiceWorkerRegistrationIdentifier> registration;
     bool navigation = false;
@@ -1588,6 +1631,144 @@ Fetch *findFetch(FetchIdentifier identifier) {
     return entry == fetches().end() ? nullptr : entry->value.get();
 }
 
+class Preload;
+void arrived(Preload &);
+void passOn(Preload &);
+
+// A navigation's preload (WebKit's ServiceWorkerNavigationPreloader), or the
+// network's side of a request that a static route races against the fetch
+// handler: its request goes to the network beside the fetch event. One fetch
+// reads its response and body (passOn): the request it was made for, when
+// the worker answers with it or the race goes to the network, or the
+// worker's own fetch of event.preloadResponse's body.
+class Preload final : public ResourceHandleClient {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(Preload);
+
+public:
+    Preload(FetchIdentifier fetch, bool race) : fetch(fetch), race(race) { }
+
+    void start(ResourceRequest &&request) {
+        handle = ResourceHandle::create(nullptr, request, this, false, true,
+                                        ContentEncodingSniffingPolicy::Default, nullptr, false);
+        if (!handle) didFail(nullptr, ResourceError{ResourceError::Type::General});
+    }
+
+    void stop() {
+        if (handle) handle->cancel();
+    }
+
+    // The race's network side, or the preload a fetch may read, while none reads it.
+    bool unreadRace() const { return race && !reader; }
+    bool unreadPreload() const { return !race && !reader; }
+
+    // The fetch it was made for, which names it.
+    const FetchIdentifier fetch;
+    const bool race;
+    // The fetch event has its response or failure (tellWorker).
+    bool told = false;
+    std::optional<FetchIdentifier> reader;
+    ResourceResponse response;
+    ResourceError error;
+    // The body that came before the reader took it, and the load's end.
+    Vector<Ref<SharedBuffer>> body;
+    std::optional<NetworkLoadMetrics> metrics;
+    // What went to the reader: its response, and its end.
+    bool forwarded = false;
+    bool ended = false;
+
+private:
+    // A redirect is its response, an opaque one with no body.
+    void willSendRequestAsync(ResourceHandle *, ResourceRequest &&, ResourceResponse &&redirect,
+                              CompletionHandler<void(ResourceRequest &&)> &&next) final {
+        next({});
+        metrics = NetworkLoadMetrics{};
+        received(WTF::move(redirect));
+    }
+
+    void didReceiveResponseAsync(ResourceHandle *, ResourceResponse &&value,
+                                 CompletionHandler<void()> &&next) final {
+        next();
+        received(WTF::move(value));
+    }
+
+    void didReceiveBuffer(ResourceHandle *, const FragmentedSharedBuffer &buffer, int) final {
+        body.append(buffer.makeContiguous());
+        passOn(*this);
+    }
+
+    void didFinishLoading(ResourceHandle *, const NetworkLoadMetrics &value) final {
+        metrics = value;
+        passOn(*this);
+    }
+
+    void didFail(ResourceHandle *, const ResourceError &value) final {
+        error = value;
+        if (response.isNull()) return arrived(*this);
+        passOn(*this);
+    }
+
+    void wasBlocked(ResourceHandle *) final {
+        didFail(nullptr, ResourceError{ResourceError::Type::AccessControl});
+    }
+
+    void cannotShowURL(ResourceHandle *) final {
+        didFail(nullptr, ResourceError{ResourceError::Type::General});
+    }
+
+    // As WebKit's preloader takes it.
+    void received(ResourceResponse &&value) {
+        if (value.isRedirection()) value.setTainting(ResourceResponse::Tainting::Opaqueredirect);
+        value.setRedirected(false);
+        response = WTF::move(value);
+        arrived(*this);
+    }
+
+    RefPtr<ResourceHandle> handle;
+};
+
+// By the fetch each was made for.
+HashMap<FetchIdentifier, std::unique_ptr<Preload>> &preloads() {
+    static NeverDestroyed<HashMap<FetchIdentifier, std::unique_ptr<Preload>>> preloads;
+    return preloads;
+}
+
+Preload *findPreload(FetchIdentifier fetch) {
+    auto entry = preloads().find(fetch);
+    return entry == preloads().end() ? nullptr : entry->value.get();
+}
+
+// Its load stops now; it goes on the event loop's next turn, as its handle
+// may be calling it.
+void dropPreload(FetchIdentifier fetch) {
+    auto preload = preloads().take(fetch);
+    if (!preload) return;
+    preload->stop();
+    later([preload = WTF::move(preload)] { });
+}
+
+// A fetch ended: so do the preload made for it, unless another fetch reads
+// it, and the one it read.
+void endPreloadsOf(FetchIdentifier identifier) {
+    Vector<FetchIdentifier> ended;
+    for (auto &[fetch, preload] : preloads())
+        if (preload->reader ? *preload->reader == identifier : fetch == identifier)
+            ended.append(fetch);
+    for (auto fetch : ended) dropPreload(fetch);
+}
+
+// The fetch, out of the table, at its end.
+std::unique_ptr<Fetch> takeFetch(FetchIdentifier identifier) {
+    auto fetch = fetches().take(identifier);
+    if (fetch) endPreloadsOf(identifier);
+    return fetch;
+}
+
+// A race that the worker answered first: the network's side stops.
+void endRace(FetchIdentifier identifier) {
+    if (auto *preload = findPreload(identifier); preload && preload->unreadRace())
+        dropPreload(identifier);
+}
+
 // Kept while it takes a step: the step may end the fetch, and the fetch its
 // loader.
 Ref<ResourceLoader> loaderOf(Fetch &fetch) { return *fetch.loader; }
@@ -1599,6 +1780,32 @@ void scheduleSoftUpdate(Fetch &fetch) {
             fetch.loader->request().isAppInitiated() ? IsAppInitiated::Yes : IsAppInitiated::No);
 }
 
+// The requests matched to a registration again after a redirect (WebKit's
+// shouldTryToMatchRegistrationOnRedirection): a navigation's, and a worker
+// script's when a worker answered with the redirect.
+bool rematches(const FetchOptions &options, bool redirectedByWorker) {
+    if (options.mode == FetchOptions::Mode::Navigate) return true;
+    return redirectedByWorker && (options.destination == FetchOptions::Destination::Worker ||
+                                  options.destination == FetchOptions::Destination::Sharedworker);
+}
+
+// The navigations that went to the network, matched again when it redirects
+// them (serviceWorkerMayTakeRedirect). Other requests stay with the network
+// once they fell back to it, as the standard says
+// (https://github.com/w3c/ServiceWorker/issues/1289).
+Vector<WeakPtr<ResourceLoader>> &networkLoads() {
+    static NeverDestroyed<Vector<WeakPtr<ResourceLoader>>> loads;
+    return loads;
+}
+
+// The loads that ended go.
+void remember(SubresourceLoader &loader) {
+    if (!rematches(loader.options(), false)) return;
+    auto &loads = networkLoads();
+    loads.removeAllMatching([](auto &load) { return !load || load->reachedTerminalState(); });
+    loads.append(WeakPtr<ResourceLoader>{loader});
+}
+
 // The loader as if no worker had taken its request; in Only mode, which
 // DocumentThreadableLoader uses to try a worker before a CORS preflight, a
 // cancellation, after which it sends the preflight.
@@ -1608,6 +1815,7 @@ void fallBack(SubresourceLoader &loader, Function<void()> &&otherwise) {
         return static_cast<ResourceLoader &>(loader).didFail(
             ResourceError{"SOS2"_s, 3, loader.request().url(), "No service worker answered"_s,
                           ResourceError::Type::Cancellation});
+    remember(loader);
     otherwise();
 }
 
@@ -1616,7 +1824,7 @@ void resume(FetchIdentifier identifier) {
     while (auto *fetch = findFetch(identifier)) {
         if (fetch->waiting || fetch->loader->defersLoading()) return;
         if (fetch->unhandled) {
-            auto taken = fetches().take(identifier);
+            auto taken = takeFetch(identifier);
             return fallBack(*taken->loader, WTF::move(taken->otherwise));
         }
         if (fetch->steps.isEmpty()) return;
@@ -1638,17 +1846,30 @@ void notHandled(FetchIdentifier identifier) {
     if (!fetch) return;
     scheduleSoftUpdate(*fetch);
     fetch->worker = std::nullopt;
+    // A raced request takes the network's answer (WebKit's didNotHandle).
+    if (auto *preload = findPreload(identifier); preload && preload->unreadRace()) {
+        preload->reader = identifier;
+        return passOn(*preload);
+    }
     fetch->unhandled = true;
     resume(identifier);
 }
 
+// The worker's own answer: it ends a race with the network, and the page sees
+// where the response came from.
+ResourceResponse fromWorker(FetchIdentifier identifier, ResourceResponse &&response) {
+    endRace(identifier);
+    response.setSource(ResourceResponse::Source::ServiceWorker);
+    return WTF::move(response);
+}
+
+// The worker's answer, or the network's or a cache's in its stead.
 void respond(FetchIdentifier identifier, ResourceResponse &&response) {
     auto *fetch = findFetch(identifier);
     if (!fetch) return;
     scheduleSoftUpdate(*fetch);
     fetch->responded = true;
     fetch->waiting = true;
-    response.setSource(ResourceResponse::Source::ServiceWorker);
     loaderOf(*fetch)->didReceiveResponse(WTF::move(response), [identifier] {
         if (auto *fetch = findFetch(identifier)) {
             fetch->waiting = false;
@@ -1670,14 +1891,14 @@ void endBlobRead(FetchIdentifier identifier, Fetch &fetch) {
 }
 
 void finished(FetchIdentifier identifier, const NetworkLoadMetrics &metrics) {
-    auto fetch = fetches().take(identifier);
+    auto fetch = takeFetch(identifier);
     if (!fetch) return;
     endBlobRead(identifier, *fetch);
     loaderOf(*fetch)->didFinishLoading(metrics);
 }
 
 void failed(FetchIdentifier identifier, const ResourceError &error) {
-    auto fetch = fetches().take(identifier);
+    auto fetch = takeFetch(identifier);
     if (!fetch) return;
     scheduleSoftUpdate(*fetch);
     endBlobRead(identifier, *fetch);
@@ -1686,40 +1907,37 @@ void failed(FetchIdentifier identifier, const ResourceError &error) {
 
 bool startFetch(SubresourceLoader &, Function<void()> &otherwise);
 void begin(SubresourceLoader &, SWServerWorker &, SWServerRegistration &, bool softUpdate,
-           Function<void()> &&otherwise);
+           bool race, Function<void()> &&otherwise);
 
-// After a redirect the worker answered with: a navigation's or a worker
-// script's new request is matched again (WebKit's
+// After a redirect the worker (or a preload) answered with: a navigation's
+// or a worker script's new request is matched again (WebKit's
 // shouldTryToMatchRegistrationOnRedirection), now that the document loader
 // has given up the client it reserved; a subresource's goes to the same
 // worker (WebKit's ServiceWorkerFetchTask::continueFetchTaskWith).
-void redirectedOn(FetchIdentifier identifier, ServiceWorkerIdentifier workerIdentifier) {
-    auto fetch = fetches().take(identifier);
+void redirectedOn(FetchIdentifier identifier,
+                  std::optional<ServiceWorkerIdentifier> workerIdentifier) {
+    auto fetch = takeFetch(identifier);
     if (!fetch || fetch->loader->reachedTerminalState()) return;
     Ref loader = *fetch->loader;
-    auto &options = loader->options();
-    if (options.mode == FetchOptions::Mode::Navigate ||
-        options.destination == FetchOptions::Destination::Worker ||
-        options.destination == FetchOptions::Destination::Sharedworker) {
+    if (rematches(loader->options(), true)) {
         if (!startFetch(loader, fetch->otherwise)) fallBack(loader, WTF::move(fetch->otherwise));
         return;
     }
-    RefPtr worker = swServer->workerByID(workerIdentifier);
+    RefPtr worker = workerIdentifier ? swServer->workerByID(*workerIdentifier) : nullptr;
     RefPtr registration =
         fetch->registration ? swServer->getRegistration(*fetch->registration) : nullptr;
     if (!worker || !registration) return fallBack(loader, WTF::move(fetch->otherwise));
-    begin(loader, *worker, *registration, false, WTF::move(fetch->otherwise));
+    begin(loader, *worker, *registration, false, false, WTF::move(fetch->otherwise));
 }
 
-// The worker answered with a redirect: the loader follows it as it follows
-// the network's.
+// The worker (or a preload) answered with a redirect: the loader follows it
+// as it follows the network's.
 void redirected(FetchIdentifier identifier, ResourceResponse &&response) {
     auto *fetch = findFetch(identifier);
-    if (!fetch || !fetch->worker) return;
+    if (!fetch) return;
     scheduleSoftUpdate(*fetch);
     fetch->waiting = true;
-    auto worker = *fetch->worker;
-    response.setSource(ResourceResponse::Source::ServiceWorker);
+    auto worker = fetch->worker;
     auto request = fetch->loader->request().redirectedRequest(response, true,
                                                               ResourceRequest::ShouldSetHash::Yes);
     loaderOf(*fetch)->willSendRequest(
@@ -1730,30 +1948,122 @@ void redirected(FetchIdentifier identifier, ResourceResponse &&response) {
         });
 }
 
+// The fetch event learns of the preload's response, or of its failure, once
+// it is dispatched with it (WebKit's sendNavigationPreloadUpdate).
+void tellWorker(Preload &preload) {
+    auto *fetch = findFetch(preload.fetch);
+    if (preload.told || preload.race || !fetch || !fetch->dispatched || !fetch->worker) return;
+    auto *proxy = SWContextManager::singleton().serviceWorkerThreadProxy(*fetch->worker);
+    if (!proxy || (preload.response.isNull() && preload.error.isNull())) return;
+    preload.told = true;
+    if (!preload.response.isNull())
+        proxy->navigationPreloadIsReady(serverConnection->identifier(), preload.fetch,
+                                        ResourceResponse{preload.response});
+    else
+        proxy->navigationPreloadFailed(serverConnection->identifier(), preload.fetch,
+                                       ResourceError{preload.error});
+}
+
+// The preload's response, or its failure before one. Raced, an OK response
+// that comes before the worker's answers the request in its stead; any other
+// leaves it to the worker (WebKit's preloadResponseIsReady).
+void arrived(Preload &preload) {
+    auto *fetch = findFetch(preload.fetch);
+    if (!preload.unreadRace() || !fetch) {
+        tellWorker(preload);
+        return passOn(preload);
+    }
+    // The worker's answer may wait in steps for a loader that defers.
+    if (fetch->responded || !fetch->steps.isEmpty() || !preload.error.isNull() ||
+        !preload.response.isSuccessful())
+        return dropPreload(preload.fetch);
+    if (fetch->worker && fetch->dispatched) {
+        if (auto *proxy = SWContextManager::singleton().serviceWorkerThreadProxy(*fetch->worker))
+            proxy->cancelFetch(serverConnection->identifier(), preload.fetch);
+    }
+    fetch->worker = std::nullopt;
+    preload.reader = preload.fetch;
+    passOn(preload);
+}
+
+// What the preload has goes on to its reader, as the network's answer would;
+// a redirect is followed by the request it was made for, and is a response
+// to the worker (WebKit's processPreloadResponse and fromNavigationPreloader).
+void passOn(Preload &preload) {
+    if (!preload.reader || preload.ended || findPreload(preload.fetch) != &preload) return;
+    auto reader = *preload.reader;
+    auto &response = preload.response;
+    if (!preload.forwarded && !response.isNull()) {
+        preload.forwarded = true;
+        if (reader == preload.fetch && response.isRedirection() &&
+            response.httpHeaderFields().contains(HTTPHeaderName::Location)) {
+            preload.ended = true;
+            return deliver(reader, [reader, response = ResourceResponse{response}]() mutable {
+                redirected(reader, WTF::move(response));
+            });
+        }
+        deliver(reader, [reader, response = ResourceResponse{response}]() mutable {
+            respond(reader, WTF::move(response));
+        });
+    }
+    if (preload.forwarded) {
+        for (auto &chunk : std::exchange(preload.body, {}))
+            deliver(reader, [reader, chunk = WTF::move(chunk)] { receive(reader, chunk); });
+    }
+    if (preload.forwarded && preload.metrics) {
+        preload.ended = true;
+        deliver(reader, [reader, metrics = *preload.metrics] { finished(reader, metrics); });
+    } else if (!preload.error.isNull()) {
+        preload.ended = true;
+        deliver(reader, [reader, error = preload.error] { failed(reader, error); });
+    }
+}
+
+// The worker answered with event.preloadResponse: the request reads the
+// preload (WebKit's loadResponseFromPreloader), or, with none, loads as
+// usual.
+void readPreload(FetchIdentifier identifier) {
+    auto *fetch = findFetch(identifier);
+    auto *preload = findPreload(identifier);
+    if (!fetch) return;
+    if (!preload || !preload->unreadPreload()) return notHandled(identifier);
+    fetch->worker = std::nullopt;
+    preload->reader = identifier;
+    passOn(*preload);
+}
+
 // Each runs on the worker's thread and passes copies to the page's thread,
 // as WebKit's WebServiceWorkerFetchTaskClient sends them to its network
 // process.
 class FetchClient final : public ServiceWorkerFetch::Client {
 public:
+    // type: the navigation's (FrameLoader::loadType), Standard for others.
     static Ref<FetchClient> create(FetchIdentifier fetch, ServiceWorkerIdentifier worker,
-                                   bool navigation) {
-        return adoptRef(*new FetchClient(fetch, worker, navigation));
+                                   bool navigation, FrameLoadType type) {
+        return adoptRef(*new FetchClient(fetch, worker, navigation, type));
     }
 
 private:
-    FetchClient(FetchIdentifier fetch, ServiceWorkerIdentifier worker, bool navigation)
-        : fetch(fetch), worker(worker), navigation(navigation) { }
+    FetchClient(FetchIdentifier fetch, ServiceWorkerIdentifier worker, bool navigation,
+                FrameLoadType type)
+        : fetch(fetch), worker(worker), navigation(navigation), type(type) { }
+
+    bool isReloadNavigation() const final { return isReload(type); }
+
+    bool isHistoryNavigation() const final { return isBackForwardLoadType(type); }
 
     void didReceiveRedirection(const ResourceResponse &response) final {
         end([fetch = fetch, data = response.crossThreadData()]() mutable {
-            redirected(fetch, ResourceResponse::fromCrossThreadData(WTF::move(data)));
+            redirected(fetch,
+                       fromWorker(fetch, ResourceResponse::fromCrossThreadData(WTF::move(data))));
         });
     }
 
     void didReceiveResponse(ResourceResponse &&response) final {
         responded = true;
         send([fetch = fetch, data = response.crossThreadData()]() mutable {
-            respond(fetch, ResourceResponse::fromCrossThreadData(WTF::move(data)));
+            respond(fetch,
+                    fromWorker(fetch, ResourceResponse::fromCrossThreadData(WTF::move(data))));
         });
     }
 
@@ -1790,8 +2100,10 @@ private:
         cancelled = WTF::move(callback);
     }
 
-    // Navigation preload is not offered.
-    void usePreload() final { didNotHandle(); }
+    // The worker answered with event.preloadResponse, untouched.
+    void usePreload() final {
+        end([fetch = fetch] { readPreload(fetch); });
+    }
 
     void contextIsStopping() final {
         if (responded) return didFail(ResourceError{ResourceError::Type::Cancellation});
@@ -1802,9 +2114,13 @@ private:
         if (auto callback = std::exchange(cancelled, nullptr)) callback();
     }
 
+    // Dropped once the request no longer waits for this worker: the network
+    // won its race, or it reads the preload.
     void send(Function<void()> &&step) {
-        callOnMainThread(
-            [fetch = fetch, step = WTF::move(step)]() mutable { deliver(fetch, WTF::move(step)); });
+        callOnMainThread([fetch = fetch, worker = worker, step = WTF::move(step)]() mutable {
+            if (auto *entry = findFetch(fetch); entry && entry->worker == worker)
+                deliver(fetch, WTF::move(step));
+        });
     }
 
     // The last: the fetch also ends on the worker's side.
@@ -1823,6 +2139,7 @@ private:
     FetchIdentifier fetch;
     ServiceWorkerIdentifier worker;
     bool navigation;
+    FrameLoadType type;
     bool responded = false;
     Function<void()> cancelled;
 };
@@ -1875,6 +2192,53 @@ void FetchClient::readBlob(FetchIdentifier identifier, ServiceWorkerIdentifier w
     if (!loader) return failed(identifier, internalError(url));
     fetch->blobClient = WTF::move(client);
     fetch->blob = WTF::move(loader);
+}
+
+FetchIdentifier addFetch(SubresourceLoader &loader, Function<void()> &&otherwise) {
+    auto identifier = FetchIdentifier::generate();
+    auto fetch = makeUnique<Fetch>();
+    fetch->loader = &loader;
+    fetch->otherwise = WTF::move(otherwise);
+    fetch->navigation = loader.options().mode == FetchOptions::Mode::Navigate;
+    fetches().add(identifier, WTF::move(fetch));
+    return identifier;
+}
+
+// A static route to the registration's caches (WebKit's
+// ServiceWorkerFetchTask::fromCache): what none holds loads from the network.
+void fromCache(SubresourceLoader &loader, SWServerRegistration &registration,
+               const String &cacheName, Function<void()> &&otherwise) {
+    auto identifier = addFetch(loader, WTF::move(otherwise));
+    matchCacheStorage(
+        registration.key().clientOrigin(), loader.request(), cacheName,
+        [identifier](std::optional<DOMCacheEngine::CrossThreadRecord> &&record) {
+            auto *fetch = findFetch(identifier);
+            if (!fetch) return;
+            if (!record) return notHandled(identifier);
+            auto response = ResourceResponse::fromCrossThreadData(WTF::move(record->response));
+            if (response.url().isNull()) response.setURL(URL{fetch->loader->request().url()});
+            deliver(identifier, [identifier, response = WTF::move(response)]() mutable {
+                respond(identifier, WTF::move(response));
+            });
+            if (auto *body = std::get_if<Ref<SharedBuffer>>(&record->responseBody))
+                deliver(identifier,
+                        [identifier, body = body->copyRef()] { receive(identifier, body); });
+            deliver(identifier, [identifier] { finished(identifier, {}); });
+        });
+}
+
+// A navigation's preload, if its registration enables it, or the network's
+// side of a race; GET only (WebKit's ServiceWorkerFetchTask).
+void startPreload(FetchIdentifier identifier, const ResourceRequest &request, bool navigation,
+                  const NavigationPreloadState &state, bool race) {
+    bool preload = navigation && state.enabled;
+    if ((!preload && !race) || request.httpMethod() != "GET"_s || isLocalURL(request.url()))
+        return;
+    auto copy = request;
+    if (preload)
+        copy.setHTTPHeaderField(HTTPHeaderName::ServiceWorkerNavigationPreload, state.headerValue);
+    preloads().add(identifier, makeUnique<Preload>(identifier, race)).iterator->value->start(
+        WTF::move(copy));
 }
 
 // A navigation's, or a worker script's, request: the registration whose
@@ -1964,16 +2328,20 @@ bool startFetch(SubresourceLoader &loader, Function<void()> &otherwise) {
     bool softUpdate = registration->shouldSoftUpdate(options);
     auto source = worker->getRouterSource(options, request).value_or(worker->defaultRouterSource());
     auto *choice = std::get_if<RouterSourceEnum>(&source);
-    // A route to a cache, which WebKit answers from its Cache API storage,
-    // loads from the network here.
-    if (!choice || *choice == RouterSourceEnum::Network || *choice == RouterSourceEnum::Cache) {
-        if (softUpdate)
-            registration->scheduleSoftUpdate(request.isAppInitiated() ? IsAppInitiated::Yes
-                                                                      : IsAppInitiated::No);
-        return false;
+    if (softUpdate && choice &&
+        (*choice == RouterSourceEnum::Network || *choice == RouterSourceEnum::Cache))
+        registration->scheduleSoftUpdate(request.isAppInitiated() ? IsAppInitiated::Yes
+                                                                  : IsAppInitiated::No);
+    if (choice && *choice == RouterSourceEnum::Network) return false;
+    if (!choice || *choice == RouterSourceEnum::Cache) {
+        fromCache(loader, *registration,
+                  choice ? emptyString() : std::get<RouterSourceDict>(source).cacheName,
+                  WTF::move(otherwise));
+        return true;
     }
     if (worker->hasTimedOutAnyFetchTasks()) return false;
-    begin(loader, *worker, *registration, softUpdate, WTF::move(otherwise));
+    begin(loader, *worker, *registration, softUpdate,
+          *choice == RouterSourceEnum::RaceNetworkAndFetchHandler, WTF::move(otherwise));
     return true;
 }
 
@@ -1991,10 +2359,15 @@ void dispatchFetchEvent(FetchIdentifier identifier, Fetch &fetch, ServiceWorkerT
     String resultingClient = options.resultingClientIdentifier
                                  ? options.resultingClientIdentifier->toString()
                                  : String();
+    auto *preload = findPreload(identifier);
+    bool preloading = preload && !preload->race;
+    RefPtr frame = fetch.navigation ? fetch.loader->frame() : nullptr;
+    auto type = frame ? frame->loader().loadType() : FrameLoadType::Standard;
     proxy.startFetch(serverConnection->identifier(), identifier,
-                     FetchClient::create(identifier, *fetch.worker, fetch.navigation),
-                     WTF::move(request), WTF::move(referrer), WTF::move(options), false,
+                     FetchClient::create(identifier, *fetch.worker, fetch.navigation, type),
+                     WTF::move(request), WTF::move(referrer), WTF::move(options), preloading,
                      WTF::move(client), WTF::move(resultingClient));
+    if (preloading) tellWorker(*preload);
 }
 
 // A navigation the worker has not answered in this time loads as if it had
@@ -2016,19 +2389,17 @@ void timedOut(FetchIdentifier identifier) {
 }
 
 void begin(SubresourceLoader &loader, SWServerWorker &worker, SWServerRegistration &registration,
-           bool softUpdate, Function<void()> &&otherwise) {
-    auto identifier = FetchIdentifier::generate();
-    auto fetch = makeUnique<Fetch>();
-    fetch->loader = &loader;
-    fetch->otherwise = WTF::move(otherwise);
-    fetch->worker = worker.identifier();
-    fetch->registration = registration.identifier();
-    fetch->navigation = loader.options().mode == FetchOptions::Mode::Navigate;
-    fetch->softUpdate = softUpdate;
-    if (fetch->navigation)
+           bool softUpdate, bool race, Function<void()> &&otherwise) {
+    auto identifier = addFetch(loader, WTF::move(otherwise));
+    auto &fetch = *findFetch(identifier);
+    fetch.worker = worker.identifier();
+    fetch.registration = registration.identifier();
+    fetch.softUpdate = softUpdate;
+    if (fetch.navigation)
         RunLoop::mainSingleton().dispatchAfter(navigationTimeout,
                                                [identifier] { timedOut(identifier); });
-    fetches().add(identifier, WTF::move(fetch));
+    startPreload(identifier, loader.request(), fetch.navigation,
+                 registration.navigationPreloadState(), race);
     worker.whenActivated([identifier](bool activated) {
         auto *fetch = findFetch(identifier);
         if (!fetch || !fetch->worker) return;
@@ -2090,20 +2461,54 @@ void installServiceWorkers() {
 
 bool fetchThroughServiceWorker(SubresourceLoader &loader, Function<void()> &&otherwise) {
     auto &options = loader.options();
+    // A worker reads event.preloadResponse's body (WebKit's
+    // NetworkResourceLoader::fromNavigationPreloader).
+    if (auto preloaded = options.navigationPreloadIdentifier.asOptional()) {
+        auto *preload = findPreload(*preloaded);
+        if (preload && preload->unreadPreload()) {
+            preload->reader = addFetch(loader, WTF::move(otherwise));
+            passOn(*preload);
+            return true;
+        }
+    }
     // What an opaque source loads goes to no worker (WebKit's WebLoaderStrategy).
     if (options.serviceWorkersMode == ServiceWorkersMode::None ||
         options.loadedFromOpaqueSource != LoadedFromOpaqueSource::No)
         return false;
     if (startFetch(loader, otherwise)) return true;
-    if (options.serviceWorkersMode != ServiceWorkersMode::Only) return false;
+    if (options.serviceWorkersMode != ServiceWorkersMode::Only) {
+        remember(loader);
+        return false;
+    }
     fallBack(loader, WTF::move(otherwise));
+    return true;
+}
+
+bool serviceWorkerMayTakeRedirect(ResourceHandle &handle,
+                                  Function<void(ResourceRequest &&)> &&resume) {
+    auto &loads = networkLoads();
+    auto entry = loads.findIf([&](auto &load) { return load && load->handle() == &handle; });
+    if (entry == notFound || !swServer) return false;
+    auto loader = loads[entry];
+    loads.removeAt(entry);
+    // On a later turn: WebCore is still approving the redirect.
+    later([loader = WTF::move(loader), resume = WTF::move(resume)]() mutable {
+        if (!loader || loader->reachedTerminalState()) return;
+        Ref subresource = static_cast<SubresourceLoader &>(*loader);
+        Function<void()> otherwise = [loader, resume = WTF::move(resume)]() mutable {
+            if (loader) resume(ResourceRequest{loader->request()});
+        };
+        if (startFetch(subresource, otherwise)) return;
+        remember(subresource);
+        otherwise();
+    });
     return true;
 }
 
 void cancelServiceWorkerFetch(ResourceLoader &loader) {
     auto identifier = fetchOf(loader);
     if (!identifier) return;
-    auto fetch = fetches().take(*identifier);
+    auto fetch = takeFetch(*identifier);
     if (fetch->worker) {
         if (auto *proxy = SWContextManager::singleton().serviceWorkerThreadProxy(*fetch->worker))
             proxy->cancelFetch(serverConnection->identifier(), *identifier);
@@ -2119,6 +2524,29 @@ void resumeServiceWorkerFetch(ResourceLoader &loader) {
 
 void clearServiceWorkers(const ClientOrigin &origin) {
     if (swServer) swServer->clear(origin, [] { });
+}
+
+void serviceWorkerNotificationShown(NotificationData &&data) {
+    // A tag's newest replaces the origin's older one.
+    notifications().removeAllMatching([&](auto &shown) {
+        return shown.notificationID == data.notificationID ||
+               (!data.tag.isEmpty() && shown.tag == data.tag &&
+                shown.originString == data.originString);
+    });
+    notifications().append(WTF::move(data));
+}
+
+void serviceWorkerNotificationClosed(const NotificationData &data) {
+    auto index = notifications().findIf(
+        [&](auto &shown) { return shown.notificationID == data.notificationID; });
+    if (index == notFound) return;
+    auto closed = WTF::move(notifications()[index]);
+    notifications().removeAt(index);
+    // A script's close() too, as WPT's notifications/instance-sw.js expects
+    // (it notes that only Blink and GeckoView time out there).
+    if (swServer)
+        swServer->processNotificationEvent(WTF::move(closed), NotificationEventType::Close,
+                                           [](bool) { });
 }
 
 } // namespace SOS2

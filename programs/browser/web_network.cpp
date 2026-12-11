@@ -1,6 +1,7 @@
 #include "config.h"
 #include "web_network.h"
 #include "web_content.h"
+#include "web_serviceworkers.h"
 #include "web_storage.h"
 #include "web_websocket.h"
 #include <WebCore/BackForwardCache.h>
@@ -848,7 +849,17 @@ public:
                     return;
                 }
                 if (!refusal.isNull()) self->refusedRedirect = WTF::move(refusal);
-                else self->request = WTF::move(approved);
+                else {
+                    self->request = WTF::move(approved);
+                    // A service worker may take the new request instead.
+                    if (SOS2::serviceWorkerMayTakeRedirect(
+                            *self->handle, [self](ResourceRequest &&next) {
+                                if (self->cancelled) return;
+                                self->request = WTF::move(next);
+                                self->waiting = false;
+                            }))
+                        return;
+                }
                 self->waiting = false;
             });
     }

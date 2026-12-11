@@ -10,12 +10,14 @@
 // FileSystemWritableFileStream writes a copy in the process's temporary
 // directory, which replaces the file when the stream closes (rename is atomic
 // within /data); a FileSystemSyncAccessHandle writes the file itself. Both
-// lock the file as the specification says, streams shared and access handles
-// exclusive: in this process, and for the others in the profile database's
-// file_locks table, under the name of this process's temporary directory. A
-// process that ended leaves its rows and its directory behind: another one
-// tells by taking the kernel lock the owner held while it lived
-// (temporaryDirectory), and removes them.
+// lock the file in the mode the page asked for, which shares it only with
+// locks of the same mode (siloed streams, read-only or readwrite-unsafe
+// access handles), or with none: in this process, and for the others in the
+// profile database's file_locks table, under the name of this process's
+// temporary directory. A process that ended leaves its rows and its
+// directory behind: another one tells by taking the kernel lock the owner
+// held while it lived (temporaryDirectory), and removes them. A move or a
+// removal holds its entry, in this process alone, until its page hears of it.
 //
 // Each partition may keep a quarter of /data in its caches and files, and no
 // write may leave less than a sixteenth of it free (8 MiB at least). SOS2
@@ -30,6 +32,7 @@
 #include <WebCore/FileSystemStorageConnection.h>
 #include <WebCore/FileSystemWriteCloseReason.h>
 #include <WebCore/FileSystemWriteCommandType.h>
+#include <WebCore/IDBValue.h>
 #include <WebCore/StorageConnection.h>
 #include <WebCore/StorageEstimate.h>
 #include <WebCore/StorageProvider.h>
@@ -39,6 +42,7 @@
 #include <wtf/HashMap.h>
 #include <wtf/MainThread.h>
 #include <wtf/NeverDestroyed.h>
+#include <wtf/UUID.h>
 #include <wtf/UniqueRef.h>
 #include <wtf/WorkQueue.h>
 #include <wtf/text/CString.h>
@@ -52,6 +56,7 @@
 #include <cstdio>
 #include <map>
 #include <mutex>
+#include <set>
 #include <vector>
 
 namespace SOS2 {
@@ -236,14 +241,7 @@ ExceptionOr<void> outcome(std::optional<Failure> failure) {
     return {};
 }
 
-// Runs work on the queue, then done with its result on the main thread.
-template <typename Work, typename Done> void run(Work &&work, Done &&done) {
-    OriginStorage::queue().dispatch(
-        [work = std::forward<Work>(work), done = std::forward<Done>(done)]() mutable {
-            callOnMainThread(
-                [done = WTF::move(done), result = work()]() mutable { done(WTF::move(result)); });
-        });
-}
+using OriginStorage::run;
 
 // https://fs.spec.whatwg.org/#valid-file-name, and no NUL, which no SOS2 path holds.
 bool validName(std::string_view name) {
@@ -252,6 +250,24 @@ bool validName(std::string_view name) {
 }
 
 enum class Kind : uint8_t { File, Directory, Any };
+
+// What a lock shares its file with: locks of its own mode, but an exclusive
+// one with none. file_locks keeps the value in its column "exclusive", where
+// 1 is exclusive.
+enum class Mode : uint8_t { Siloed, Exclusive, ReadOnly, Unsafe };
+
+Mode lockMode(FileSystemSyncAccessHandleMode mode) {
+    switch (mode) {
+        case FileSystemSyncAccessHandleMode::ReadOnly: return Mode::ReadOnly;
+        case FileSystemSyncAccessHandleMode::ReadwriteUnsafe: return Mode::Unsafe;
+        case FileSystemSyncAccessHandleMode::Readwrite: break;
+    }
+    return Mode::Exclusive;
+}
+
+Mode lockMode(FileSystemWritableFileStreamMode mode) {
+    return mode == FileSystemWritableFileStreamMode::Exclusive ? Mode::Exclusive : Mode::Siloed;
+}
 
 struct Opened {
     FileSystemHandleGlobalIdentifier global;
@@ -293,7 +309,7 @@ class Files {
     };
 
     struct Lock {
-        bool exclusive;
+        Mode mode;
         unsigned count;
     };
 
@@ -302,6 +318,8 @@ class Files {
     HashMap<FileSystemWritableFileStreamIdentifier, Writable> writables;
     HashMap<FileSystemSyncAccessHandleIdentifier, Access> accesses;
     std::map<std::string, Lock> locks;
+    // The entries that moves and removals hold (release).
+    std::set<std::string> busy;
     unsigned temporaries = 0;
 
     Entry *find(FileSystemHandleIdentifier identifier) {
@@ -326,8 +344,13 @@ class Files {
     // Whether this process or another holds a lock on path or below it.
     bool locked(const std::string &path) {
         auto below = path + '/';
+        auto within = [&](const std::string &held) {
+            return held == path || held.starts_with(below);
+        };
         for (auto &[held, lock] : locks)
-            if (held == path || held.starts_with(below)) return true;
+            if (within(held)) return true;
+        for (auto &held : busy)
+            if (within(held)) return true;
         sqlite3 *db = OriginStorage::database();
         if (!db) return false;
         std::vector<std::string> owners;
@@ -346,7 +369,7 @@ class Files {
     // Records a lock on path for other processes to see, unless one of
     // theirs conflicts. Without the database or a temporary directory, locks
     // hold in this process alone.
-    bool share(const std::string &path, bool exclusive) {
+    bool share(const std::string &path, Mode mode) {
         auto self = OriginStorage::temporaryPath().empty() ? std::string() : owner();
         sqlite3 *db = OriginStorage::database();
         if (self.empty() || !db) return true;
@@ -354,10 +377,10 @@ class Files {
         std::vector<std::string> conflicting;
         {
             State::Statement rows(db, "SELECT owner FROM file_locks WHERE path=? AND owner<>? AND "
-                                      "(exclusive OR ?)");
+                                      "(exclusive<>?3 OR ?3=1)");
             rows.text(1, path);
             rows.text(2, self);
-            rows.number(3, exclusive);
+            rows.number(3, int64_t(mode));
             while (rows.step() == SQLITE_ROW) conflicting.push_back(rows.text(0));
         }
         bool free = true;
@@ -366,20 +389,21 @@ class Files {
             State::Statement put(db, "INSERT OR REPLACE INTO file_locks VALUES(?,?,?)");
             put.text(1, path);
             put.text(2, self);
-            put.number(3, exclusive);
+            put.number(3, int64_t(mode));
             free = put.step() == SQLITE_DONE;
         }
         return State::commit(db, free);
     }
 
-    bool lock(const std::string &path, bool exclusive) {
+    bool lock(const std::string &path, Mode mode) {
+        if (busy.contains(path)) return false;
         if (auto at = locks.find(path); at != locks.end()) {
-            if (exclusive || at->second.exclusive) return false;
+            if (mode != at->second.mode || mode == Mode::Exclusive) return false;
             ++at->second.count;
             return true;
         }
-        if (!share(path, exclusive)) return false;
-        locks.emplace(path, Lock{exclusive, 1});
+        if (!share(path, mode)) return false;
+        locks.emplace(path, Lock{mode, 1});
         return true;
     }
 
@@ -498,22 +522,51 @@ public:
         return first && second && first->path == second->path;
     }
 
+    std::optional<Failure> erase(const std::string &path, std::string_view partition,
+                                 bool recursive) {
+        struct stat info;
+        if (path.size() > USER_PATH_MAX || stat(path.c_str(), &info)) return Failure::NotFound;
+        if (locked(path)) return Failure::NoModification;
+        filesChanged(partition);
+        if (!S_ISDIR(info.st_mode))
+            return unlink(path.c_str()) ? Failure::Unknown : std::optional<Failure>();
+        if (recursive) return removeTree(path) ? std::optional<Failure>() : Failure::Unknown;
+        if (!rmdir(path.c_str())) return std::nullopt;
+        return names(path).empty() ? Failure::Unknown : Failure::InvalidModification;
+    }
+
     std::optional<Failure> remove(FileSystemHandleIdentifier parent, const std::string &name,
                                   bool recursive) {
         auto *directory = find(parent);
         if (!directory) return Failure::Unknown;
         if (!directory->directory) return Failure::TypeMismatch;
         if (!validName(name)) return Failure::InvalidName;
-        auto path = directory->path + '/' + name;
-        struct stat info;
-        if (path.size() > USER_PATH_MAX || stat(path.c_str(), &info)) return Failure::NotFound;
-        if (locked(path)) return Failure::NoModification;
-        filesChanged(directory->partition);
-        if (!S_ISDIR(info.st_mode))
-            return unlink(path.c_str()) ? Failure::Unknown : std::optional<Failure>();
-        if (recursive) return removeTree(path) ? std::optional<Failure>() : Failure::Unknown;
-        if (!rmdir(path.c_str())) return std::nullopt;
-        return names(path).empty() ? Failure::Unknown : Failure::InvalidModification;
+        return erase(directory->path + '/' + name, directory->partition, recursive);
+    }
+
+    // The handle's own entry, which stays held (release); the root of a file
+    // system goes with all it holds, and comes back empty.
+    Expected<std::string, Failure> remove(FileSystemHandleIdentifier identifier, bool recursive) {
+        auto *entry = find(identifier);
+        if (!entry) return makeUnexpected(Failure::Unknown);
+        bool root = entry->path == fileDirectory(entry->partition);
+        if (auto failure = erase(entry->path, entry->partition, recursive || root))
+            return makeUnexpected(*failure);
+        busy.insert(entry->path);
+        return entry->path;
+    }
+
+    void release(const std::string &path) { busy.erase(path); }
+
+    // A name-based UUID of the entry's kind and path, the same for every
+    // handle to it, in any process.
+    Expected<std::string, Failure> uniqueId(FileSystemHandleIdentifier identifier) {
+        auto *entry = find(identifier);
+        if (!entry) return makeUnexpected(Failure::Unknown);
+        auto name = (entry->directory ? "d" : "f") + entry->path;
+        // RFC 4122's namespace for URLs: any fixed one serves.
+        WTF::UUID space{0x6ba7b8119dad11d1, 0x80b400c04fd430c8};
+        return utf8(WTF::UUID::createVersion5(space, asBytes(std::span(name))).toString());
     }
 
     Expected<std::optional<std::vector<std::string>>, Failure>
@@ -541,23 +594,33 @@ public:
         return entry->path;
     }
 
-    std::optional<Failure> move(FileSystemHandleIdentifier identifier,
-                                FileSystemHandleIdentifier destination, const std::string &name) {
-        auto *entry = find(identifier), *directory = find(destination);
-        if (!entry || !directory) return Failure::Unknown;
-        if (!directory->directory) return Failure::TypeMismatch;
-        if (!validName(name)) return Failure::InvalidName;
-        auto path = directory->path + '/' + name;
-        if (path.size() > USER_PATH_MAX) return Failure::InvalidName;
-        if (path == entry->path) return std::nullopt;
-        if (path.starts_with(entry->path + '/')) return Failure::InvalidModification;
-        if (locked(entry->path) || locked(path)) return Failure::NoModification;
-        if (rename(entry->path.c_str(), path.c_str()))
-            return errno == ENOENT ? Failure::NotFound : Failure::Unknown;
-        filesChanged(entry->partition);
-        entry->path = path;
-        if (auto at = globals.find(*entry->global); at != globals.end()) at->value.path = path;
-        return std::nullopt;
+    // Into destination, or within the entry's own directory; the entry then
+    // stays held (release).
+    Expected<std::string, Failure> move(FileSystemHandleIdentifier identifier,
+                                        std::optional<FileSystemHandleIdentifier> destination,
+                                        const std::string &name) {
+        auto *entry = find(identifier), *directory = destination ? find(*destination) : nullptr;
+        if (!entry || (destination && !directory)) return makeUnexpected(Failure::Unknown);
+        if (directory && !directory->directory) return makeUnexpected(Failure::TypeMismatch);
+        if (!validName(name)) return makeUnexpected(Failure::InvalidName);
+        // The root has no directory of its own to rename it in.
+        if (!directory && entry->path == fileDirectory(entry->partition))
+            return makeUnexpected(Failure::InvalidModification);
+        auto path = (directory ? directory->path : entry->path.substr(0, entry->path.rfind('/'))) +
+                    '/' + name;
+        if (path.size() > USER_PATH_MAX) return makeUnexpected(Failure::InvalidName);
+        if (path.starts_with(entry->path + '/'))
+            return makeUnexpected(Failure::InvalidModification);
+        if (locked(entry->path) || locked(path)) return makeUnexpected(Failure::NoModification);
+        if (path != entry->path) {
+            if (rename(entry->path.c_str(), path.c_str()))
+                return makeUnexpected(errno == ENOENT ? Failure::NotFound : Failure::Unknown);
+            filesChanged(entry->partition);
+            entry->path = path;
+            if (auto at = globals.find(*entry->global); at != globals.end()) at->value.path = path;
+        }
+        busy.insert(path);
+        return path;
     }
 
     Expected<std::vector<std::string>, Failure> entries(FileSystemHandleIdentifier identifier) {
@@ -569,12 +632,12 @@ public:
         return names(entry->path);
     }
 
-    Expected<Granted, Failure> createAccess(FileSystemHandleIdentifier identifier) {
+    Expected<Granted, Failure> createAccess(FileSystemHandleIdentifier identifier, Mode mode) {
         auto *entry = find(identifier);
         if (!entry) return makeUnexpected(Failure::Unknown);
         if (entry->directory) return makeUnexpected(Failure::TypeMismatch);
-        if (!lock(entry->path, true)) return makeUnexpected(Failure::NoModification);
-        int fd = ::open(entry->path.c_str(), O_RDWR);
+        if (!lock(entry->path, mode)) return makeUnexpected(Failure::NoModification);
+        int fd = ::open(entry->path.c_str(), mode == Mode::ReadOnly ? O_RDONLY : O_RDWR);
         struct stat info;
         if (fd < 0 || fstat(fd, &info)) {
             auto failure = errno == ENOENT ? Failure::NotFound : Failure::Unknown;
@@ -613,20 +676,22 @@ public:
     }
 
     Expected<FileSystemWritableFileStreamIdentifier, Failure>
-    createWritable(FileSystemHandleIdentifier identifier, bool keepExistingData) {
+    createWritable(FileSystemHandleIdentifier identifier, bool keepExistingData, Mode mode) {
         auto *entry = find(identifier);
         if (!entry) return makeUnexpected(Failure::Unknown);
         if (entry->directory) return makeUnexpected(Failure::TypeMismatch);
-        struct stat info;
-        if (stat(entry->path.c_str(), &info)) return makeUnexpected(Failure::NotFound);
         auto directory = OriginStorage::temporaryDirectory();
         if (directory.empty()) return makeUnexpected(Failure::Unknown);
-        if (!lock(entry->path, false)) return makeUnexpected(Failure::NoModification);
+        // A file being removed is held, not yet missing.
+        if (!lock(entry->path, mode)) return makeUnexpected(Failure::NoModification);
         Writable writable{entry->path, directory + "/w" + std::to_string(++temporaries),
                           entry->partition, identifier};
-        writable.fd = ::open(writable.temporary.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+        struct stat info;
         std::optional<Failure> failure;
-        if (writable.fd < 0) failure = Failure::Unknown;
+        if (stat(entry->path.c_str(), &info)) failure = Failure::NotFound;
+        else if ((writable.fd = ::open(writable.temporary.c_str(), O_RDWR | O_CREAT | O_TRUNC,
+                                       0600)) < 0)
+            failure = Failure::Unknown;
         else if (keepExistingData && !room(info.st_size)) failure = Failure::Quota;
         else if (keepExistingData) {
             int source = ::open(entry->path.c_str(), O_RDONLY);
@@ -732,11 +797,38 @@ class FileConnection final : public FileSystemStorageConnection {
             [callback = WTF::move(callback)](bool same) mutable { callback(same); });
     }
 
-    void move(FileSystemHandleIdentifier identifier, FileSystemHandleIdentifier destination,
-              const String &name, VoidCallback &&callback) final {
+    // A moved or removed entry stays held until here, as the operation
+    // lasts for its page until it hears of it.
+    static void finish(VoidCallback &&callback, Expected<std::string, Failure> &&held) {
+        if (!held) return callback(exception(held.error()));
+        OriginStorage::queue().dispatch([path = WTF::move(*held)] { files().release(path); });
+        callback(ExceptionOr<void>());
+    }
+
+    void move(FileSystemHandleIdentifier identifier,
+              std::optional<FileSystemHandleIdentifier> destination, const String &name,
+              VoidCallback &&callback) final {
         run([identifier, destination,
              name = utf8(name)] { return files().move(identifier, destination, name); },
-            [callback = WTF::move(callback)](auto failure) mutable { callback(outcome(failure)); });
+            [callback = WTF::move(callback)](auto &&held) mutable {
+                finish(WTF::move(callback), WTF::move(held));
+            });
+    }
+
+    void remove(FileSystemHandleIdentifier identifier, bool recursive,
+                VoidCallback &&callback) final {
+        run([identifier, recursive] { return files().remove(identifier, recursive); },
+            [callback = WTF::move(callback)](auto &&held) mutable {
+                finish(WTF::move(callback), WTF::move(held));
+            });
+    }
+
+    void getUniqueId(FileSystemHandleIdentifier identifier, StringCallback &&callback) final {
+        run([identifier] { return files().uniqueId(identifier); },
+            [callback = WTF::move(callback)](auto &&result) mutable {
+                if (!result) return callback(exception(result.error()));
+                callback(string(*result));
+            });
     }
 
     void getFileHandle(FileSystemHandleIdentifier parent, const String &name, bool create,
@@ -781,8 +873,9 @@ class FileConnection final : public FileSystemStorageConnection {
     }
 
     void createSyncAccessHandle(FileSystemHandleIdentifier identifier,
+                                FileSystemSyncAccessHandleMode mode,
                                 GetAccessHandleCallback &&callback) final {
-        run([identifier] { return files().createAccess(identifier); },
+        run([identifier, mode = lockMode(mode)] { return files().createAccess(identifier, mode); },
             [callback = WTF::move(callback)](auto &&result) mutable {
                 if (!result) return callback(exception(result.error()));
                 callback(SyncAccessHandleInfo{result->identifier,
@@ -821,9 +914,11 @@ class FileConnection final : public FileSystemStorageConnection {
     void invalidateAccessHandle(FileSystemSyncAccessHandleIdentifier) final { }
 
     void createWritable(ScriptExecutionContextIdentifier, FileSystemHandleIdentifier identifier,
-                        bool keepExistingData, StreamCallback &&callback) final {
-        run([identifier,
-             keepExistingData] { return files().createWritable(identifier, keepExistingData); },
+                        bool keepExistingData, FileSystemWritableFileStreamMode mode,
+                        StreamCallback &&callback) final {
+        run([identifier, keepExistingData, mode = lockMode(mode)] {
+                return files().createWritable(identifier, keepExistingData, mode);
+            },
             [callback = WTF::move(callback)](auto &&result) mutable {
                 if (!result) return callback(exception(result.error()));
                 callback(WTF::move(*result));
@@ -983,6 +1078,15 @@ void clearFileSystem(const ClientOrigin &origin) {
     OriginStorage::queue().dispatch([partition = OriginStorage::partition(origin)] {
         removeTree(fileDirectory(partition));
         filesChanged(partition);
+    });
+}
+
+// Each takes a reference that nothing gives back: WebCore's backing store
+// keeps no record of the handles in a value.
+void keepFileHandles(const IDBValue &value) {
+    if (value.fileSystemHandleGlobalIdentifiers().isEmpty()) return;
+    OriginStorage::queue().dispatch([list = value.fileSystemHandleGlobalIdentifiers()] {
+        for (auto global : list) files().reference(global);
     });
 }
 

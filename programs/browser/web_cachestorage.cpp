@@ -40,6 +40,7 @@
 #include <WebCore/SecurityOrigin.h>
 #include <WebCore/SharedBuffer.h>
 #include <WebCore/WebCorePersistentCoders.h>
+#include <wtf/MainThread.h>
 #include <wtf/NativePromise.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/WorkQueue.h>
@@ -598,5 +599,31 @@ void clearCacheStorage(const ClientOrigin &origin) {
         }
         for (auto cache : caches) (void)removeCache(cache);
     });
+}
+
+void matchCacheStorage(const ClientOrigin &origin, const ResourceRequest &request,
+                       const String &cacheName,
+                       Function<void(std::optional<CrossThreadRecord> &&)> &&done) {
+    openProfile();
+    OriginStorage::run(
+        [partition = OriginStorage::partition(origin), source = origin.clientOrigin.isolatedCopy(),
+         request = request.isolatedCopy(), cacheName = cacheName.isolatedCopy()]() mutable {
+            std::optional<CrossThreadRecord> found;
+            RetrieveRecordsOptions options{.request = WTF::move(request),
+                                           .crossOriginEmbedderPolicy = {},
+                                           .sourceOrigin = source.securityOrigin()};
+            if (auto caches = listCaches(partition)) {
+                for (auto &info : caches->infos) {
+                    if (!cacheName.isEmpty() && info.name != cacheName) continue;
+                    auto records = retrieve(cacheOf(info.identifier), options);
+                    if (records && !records->isEmpty()) {
+                        found = WTF::move(records->first());
+                        break;
+                    }
+                }
+            }
+            return found;
+        },
+        WTF::move(done));
 }
 }

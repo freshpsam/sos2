@@ -9,6 +9,7 @@
 #ifndef MBEDTLS_CONFIG_FILE
 #define MBEDTLS_CONFIG_FILE "sos2/mbedtls_config.h"
 #endif
+#include <mbedtls/aes.h>
 #include <mbedtls/bignum.h>
 #include <mbedtls/md.h>
 
@@ -27,13 +28,16 @@ struct Scoped {
     T value;
 };
 using MPI = Scoped<mbedtls_mpi, mbedtls_mpi_init, mbedtls_mpi_free>;
+using AESContext = Scoped<mbedtls_aes_context, mbedtls_aes_init, mbedtls_aes_free>;
 
 // Mbed TLS's random callback, fed by WTF's cryptographically secure generator.
 int randomBytes(void*, unsigned char* output, size_t length);
 
 // Mbed TLS fills its AES tables on first use with no lock or memory barrier:
-// call this before setting up any AES key.
+// call this before setting up any AES key, as setAESKey() does.
 void prepareAES();
+// A 16, 24 or 32 byte key's schedule for encryption or for decryption.
+bool setAESKey(AESContext&, std::span<const uint8_t> key, bool encrypt);
 
 // The result, or the OperationError Web Crypto reports for any failed operation.
 ExceptionOr<Vector<uint8_t>> operationResult(std::optional<Vector<uint8_t>>&&);

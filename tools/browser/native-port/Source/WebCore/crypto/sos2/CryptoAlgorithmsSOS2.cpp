@@ -26,6 +26,7 @@
 #include "CryptoAlgorithmSHA384.h"
 #include "CryptoAlgorithmSHA512.h"
 #include "CryptoAlgorithmX25519.h"
+#include "CryptoAlgorithmsModernSOS2.h"
 #include "CryptoKeyAES.h"
 #include "CryptoKeyHMAC.h"
 #include "CryptoKeyRaw.h"
@@ -37,7 +38,8 @@ namespace WebCore {
 
 using namespace CryptoSOS2;
 
-// The algorithms WebKit's GCrypt ports offer. AES-CFB is not one of them.
+// The algorithms WebKit's GCrypt ports offer, AES-CFB not one of them, and
+// the modern ones (CryptoAlgorithmsModernSOS2).
 void CryptoAlgorithmRegistry::platformRegisterAlgorithms()
 {
     registerAlgorithm<CryptoAlgorithmAESCBC>();
@@ -58,6 +60,8 @@ void CryptoAlgorithmRegistry::platformRegisterAlgorithms()
     registerAlgorithm<CryptoAlgorithmSHA384>();
     registerAlgorithm<CryptoAlgorithmSHA512>();
     registerAlgorithm<CryptoAlgorithmX25519>();
+    for (auto& algorithm : modernCryptoAlgorithms())
+        registerAlgorithm(algorithm.name, algorithm.identifier, algorithm.create);
 }
 
 ExceptionOr<Vector<uint8_t>> CryptoAlgorithmAESCBC::platformEncrypt(const CryptoAlgorithmAesCbcCfbParams& parameters, const CryptoKeyAES& key, const Vector<uint8_t>& plainText, Padding padding)

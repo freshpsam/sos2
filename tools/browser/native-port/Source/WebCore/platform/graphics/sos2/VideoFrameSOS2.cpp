@@ -6,6 +6,7 @@
 #include "NativeImage.h"
 #include "PixelBuffer.h"
 #include "PlaneLayout.h"
+#include <wtf/MathExtras.h>
 
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/core/SkColorSpace.h>
@@ -270,8 +271,10 @@ RefPtr<NativeImage> VideoFrameSOS2::nativeImage() const
     auto& space = colorSpace();
     bool bt709 = space.matrix ? *space.matrix == PlatformVideoMatrixCoefficients::Bt709 : height > 576;
     sws_setColorspaceDetails(converter, sws_getCoefficients(bt709 ? SWS_CS_ITU709 : SWS_CS_DEFAULT), space.fullRange.value_or(false), sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
-    size_t rowBytes = info.minRowBytes();
-    auto* pixels = static_cast<uint8_t*>(fastMalloc(info.computeByteSize(rowBytes)));
+    // FFmpeg's SIMD converters write rows in whole blocks of up to 32 pixels,
+    // past a narrow frame's width: rows of whole blocks keep them in the buffer.
+    size_t rowBytes = roundUpToMultipleOf<128>(info.minRowBytes());
+    auto* pixels = static_cast<uint8_t*>(fastMalloc(rowBytes * height));
     uint8_t* planes[4] = { pixels, nullptr, nullptr, nullptr };
     int strides[4] = { static_cast<int>(rowBytes), 0, 0, 0 };
     sws_scale(converter, m_frame->data, m_frame->linesize, 0, height, planes, strides);
@@ -325,6 +328,16 @@ RefPtr<VideoFrame> VideoFrame::createI420(std::span<const uint8_t> data, size_t 
 RefPtr<VideoFrame> VideoFrame::createI420A(std::span<const uint8_t> data, size_t width, size_t height, const ComputedPlaneLayout& y, const ComputedPlaneLayout& u, const ComputedPlaneLayout& v, const ComputedPlaneLayout& a, PlatformVideoColorSpace&& colorSpace)
 {
     return createFromPlanes(VideoPixelFormat::I420A, data, width, height, { &y, &u, &v, &a }, WTF::move(colorSpace));
+}
+
+RefPtr<VideoFrame> VideoFrame::createI422(std::span<const uint8_t> data, size_t width, size_t height, const ComputedPlaneLayout& y, const ComputedPlaneLayout& u, const ComputedPlaneLayout& v, PlatformVideoColorSpace&& colorSpace)
+{
+    return createFromPlanes(VideoPixelFormat::I422, data, width, height, { &y, &u, &v }, WTF::move(colorSpace));
+}
+
+RefPtr<VideoFrame> VideoFrame::createI444(std::span<const uint8_t> data, size_t width, size_t height, const ComputedPlaneLayout& y, const ComputedPlaneLayout& u, const ComputedPlaneLayout& v, PlatformVideoColorSpace&& colorSpace)
+{
+    return createFromPlanes(VideoPixelFormat::I444, data, width, height, { &y, &u, &v }, WTF::move(colorSpace));
 }
 
 // The layouts say where each plane's part goes; the format is the frame's,
