@@ -1,5 +1,6 @@
 #include "config.h"
 #include <WebCore/BackForwardCache.h>
+#include <WebCore/CaptionUserPreferences.h>
 #include <WebCore/ColorChooser.h>
 #include <WebCore/DataListSuggestionPicker.h>
 #include <WebCore/Document.h>
@@ -21,6 +22,7 @@
 #include <WebCore/PaintPhase.h>
 #include <WebCore/Page.h>
 #include <WebCore/PageConfiguration.h>
+#include <WebCore/PageGroup.h>
 #include <WebCore/ProcessWarming.h>
 #include <WebCore/ProcessCapabilities.h>
 #include <WebCore/ScriptController.h>
@@ -700,6 +702,13 @@ int main() {
     SOS2::provideNotifications(page.get());
     auto &settings = page->settings();
     SOS2::applySettings(settings);
+    // A media element shows its <track default> of subtitles or captions, and
+    // so loads it, as the HTML standard's automatic selection has it and other
+    // browsers do; it also shows subtitles in the reader's language under
+    // sound in another. WebCore's own preferences show forced subtitles alone
+    // (only Apple's builds read a system setting).
+    page->group().ensureCaptionPreferences().setCaptionDisplayMode(
+        CaptionUserPreferences::CaptionDisplayMode::Automatic);
     auto frame = page->localMainFrame();
     frame->setView(LocalFrameView::create(*frame, IntSize(pageWidth, pageHeight)));
     frame->init();

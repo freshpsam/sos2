@@ -36,16 +36,21 @@ int sos2_event_read(struct user_event *events, unsigned count, uint32_t timeout_
  * wait), until 250 ms after the latest. -EAGAIN when no press waits for it. */
 int sos2_haptic_tap(void);
 
-/* Sound: one stream a process, USER_AUDIO_RATE Hz, USER_AUDIO_CHANNELS
- * interleaved signed 16-bit samples a frame. It starts at the first write or
- * pause and lasts until close. Write returns the frames taken, fewer than
- * count (or 0) while the device's queue is full; -EAGAIN when every stream
- * is taken. Status without a stream reports the device's figures. */
-int sos2_audio_write(const int16_t *frames, unsigned count);
-int sos2_audio_pause(int paused);
-int sos2_audio_flush(void);
-int sos2_audio_status(struct user_audio_status *status);
-int sos2_audio_close(void);
+/* Sound: streams of USER_AUDIO_RATE Hz, USER_AUDIO_CHANNELS interleaved
+ * signed 16-bit samples a frame, which the kernel mixes. Open returns a
+ * stream, held (paused) or playing, or -EAGAIN when every stream is taken;
+ * it lasts until close. Write returns the frames taken, fewer than count
+ * (or 0) while the stream's queue is full. Volume scales the stream as it
+ * is mixed, the frames already queued too: 0 is silent, USER_AUDIO_VOLUME_MAX
+ * (a new stream's) as written. Status of stream 0 reports the device's
+ * figures. */
+int sos2_audio_open(int paused);
+int sos2_audio_write(int stream, const int16_t *frames, unsigned count);
+int sos2_audio_pause(int stream, int paused);
+int sos2_audio_flush(int stream);
+int sos2_audio_volume(int stream, unsigned volume);
+int sos2_audio_status(int stream, struct user_audio_status *status);
+int sos2_audio_close(int stream);
 
 /* The network: TCP connections by host name or address, USER_NET_HANDLE_MAX
  * a process. No call blocks. Open returns a handle at once: ask status until

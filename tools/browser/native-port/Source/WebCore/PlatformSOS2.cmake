@@ -91,7 +91,6 @@ list(APPEND WebCore_SOURCES
     platform/text/LocaleICU.cpp
     platform/unix/LoggingUnix.cpp
     platform/graphics/adwaita/SwitchAdwaita.cpp
-    platform/graphics/sos2/AudioStreamSOS2.cpp
     platform/graphics/sos2/ISOBMFFParserSOS2.cpp
     platform/graphics/sos2/MediaFileSOS2.cpp
     platform/graphics/sos2/MediaPlayerPrivateSOS2.cpp

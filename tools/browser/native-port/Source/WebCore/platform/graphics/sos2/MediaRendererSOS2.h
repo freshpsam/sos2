@@ -38,8 +38,8 @@ class MediaSampleSOS2;
 
 // Decodes and presents what a player's source buffers, or its media file's
 // demuxer (MediaFileSOS2), enqueue. Each track decodes on a thread of its own
-// with FFmpeg. Audio goes to the process's
-// SOS2 audio stream, whose progress is the clock; without audio, monotonic
+// with FFmpeg. Audio goes to an SOS2 audio stream of the renderer's own,
+// whose progress is the clock; without audio, or a stream for it, monotonic
 // time is. Video frames wait, converted to BGRA at the size the page shows
 // them, until the clock reaches them.
 class MediaRendererSOS2 : public ThreadSafeRefCounted<MediaRendererSOS2> {
@@ -162,12 +162,15 @@ public:
     void play();
     void pause();
     // The clock waits at time until media from there arrives. Every track
-    // drops its queue: the source buffers enqueue from time again.
+    // drops its queue, and the audio stream its queued sound: the source
+    // buffers enqueue from time again.
     void seek(const MediaTime&);
     MediaTime currentTime() const;
     bool timeIsProgressing() const;
-    void setVolume(float volume) { m_volume = volume; }
-    void setMuted(bool muted) { m_muted = muted; }
+    // The element's: the kernel scales the audio stream as it mixes it, so a
+    // change reaches the sound already queued as well.
+    void setVolume(float);
+    void setMuted(bool);
     // The size the page paints video at: frames are converted to it.
     void setOutputSize(const IntSize&);
     FloatSize naturalSize() const;
@@ -194,12 +197,13 @@ private:
         IntSize decodedSize;
     };
 
-    bool followsAudio() const WTF_REQUIRES_LOCK(m_lock) { return m_audio && m_audioOpen && !m_audioFinished; }
+    bool followsAudio() const WTF_REQUIRES_LOCK(m_lock) { return m_audio && m_audioStream && !m_audioFinished; }
     // While it follows the sound, *displayDelay (when given) is how long the
     // display takes to show a frame (user_audio_status.display_us).
     MediaTime clockTime(uint32_t* displayDelay = nullptr) const WTF_REQUIRES_LOCK(m_lock);
     // Before the clock stops following audio: it goes on in monotonic time.
     void followMonotonicTime() WTF_REQUIRES_LOCK(m_lock);
+    void applyVolume() WTF_REQUIRES_LOCK(m_lock);
     // Decoder threads: false once the track's generation moved on.
     bool pushFrame(Track&, unsigned generation, Frame&&);
     bool writeAudio(Track&, unsigned generation, int64_t time, std::span<const int16_t>);
@@ -219,7 +223,8 @@ private:
     bool m_showFirstFrame WTF_GUARDED_BY_LOCK(m_lock) { true }; // since the last seek or flush
     bool m_playing WTF_GUARDED_BY_LOCK(m_lock) { false };
     bool m_shutDown WTF_GUARDED_BY_LOCK(m_lock) { false };
-    bool m_audioOpen WTF_GUARDED_BY_LOCK(m_lock) { false };
+    // The renderer's audio stream (sos2_audio_open), 0 without one.
+    int m_audioStream WTF_GUARDED_BY_LOCK(m_lock) { 0 };
     // The active audio track decoded all it had at the end of the stream.
     bool m_audioDrained WTF_GUARDED_BY_LOCK(m_lock) { false };
     // ... and all of it was heard, so the clock follows monotonic time.
@@ -234,8 +239,8 @@ private:
     mutable uint64_t m_heard WTF_GUARDED_BY_LOCK(m_lock) { 0 };
     std::optional<MonotonicTime> m_anchorWall WTF_GUARDED_BY_LOCK(m_lock);
     IntSize m_outputSize WTF_GUARDED_BY_LOCK(m_lock);
-    std::atomic<float> m_volume { 1 };
-    std::atomic<bool> m_muted { false };
+    float m_volume WTF_GUARDED_BY_LOCK(m_lock) { 1 };
+    bool m_muted WTF_GUARDED_BY_LOCK(m_lock) { false };
 
     // The frame shown, which advance() takes on either thread.
     RefPtr<NativeImage> m_current WTF_GUARDED_BY_LOCK(m_lock);

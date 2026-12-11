@@ -298,6 +298,10 @@ void MediaPlayerPrivateSOS2::fileChanged()
         m_pendingSeek.reset();
         m_waitingForFrame = true;
         m_timer.startRepeating(frameInterval);
+        // The element ends the seek here (seeking false, the cues at the new
+        // time, seeked) and hears of the new time's data (canplay) after,
+        // as in other browsers: a seek that a canplay handler started before
+        // the end skipped the cue update.
         if (auto promise = std::exchange(m_seekPromise, std::nullopt))
             promise->resolve(time);
     }
@@ -426,8 +430,8 @@ bool MediaPlayerPrivateSOS2::timeIsProgressing() const
     return m_playing && !m_pendingSeek && !m_ended && m_renderer->timeIsProgressing();
 }
 
-// The element finishes the seek when the promise settles; a newer seek
-// cancels it (replacing the producer rejects it).
+// The element finishes the seek as the promise settles, within resolve() or
+// reject(); a newer seek cancels it (replacing the producer rejects it).
 Ref<MediaTimePromise> MediaPlayerPrivateSOS2::seekToTarget(const SeekTarget& target)
 {
     if (!m_mediaSource && !m_fileState.metadata)
@@ -437,7 +441,7 @@ Ref<MediaTimePromise> MediaPlayerPrivateSOS2::seekToTarget(const SeekTarget& tar
     m_pausedAtEnd = false;
     updateRendererClock();
     unsigned seek = ++m_seeks;
-    m_seekPromise.emplace(PlatformMediaError::Cancelled);
+    m_seekPromise.emplace(PlatformMediaError::Cancelled, PromiseDispatchMode::RunSynchronouslyOnTarget);
     // The file's demuxer seeks the renderer and enqueues from the target;
     // fileChanged() ends the seek once it has.
     if (!m_mediaSource) {

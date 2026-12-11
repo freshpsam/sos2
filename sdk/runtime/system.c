@@ -140,19 +140,23 @@ int sos2_event_read(struct user_event *events, unsigned count, uint32_t timeout_
 
 int sos2_haptic_tap(void) { return call(SYS_HAPTIC_TAP, 0, 0); }
 
-int sos2_audio_write(const int16_t *frames, unsigned count) {
-    return call(SYS_AUDIO_WRITE, sos2_ptr(frames), count);
+int sos2_audio_open(int paused) { return call(SYS_AUDIO_OPEN, paused != 0, 0); }
+
+int sos2_audio_write(int stream, const int16_t *frames, unsigned count) {
+    return call3(SYS_AUDIO_WRITE, stream, sos2_ptr(frames), count);
 }
 
-int sos2_audio_pause(int paused) { return call(SYS_AUDIO_PAUSE, paused != 0, 0); }
+int sos2_audio_pause(int stream, int paused) { return call(SYS_AUDIO_PAUSE, stream, paused != 0); }
 
-int sos2_audio_flush(void) { return call(SYS_AUDIO_FLUSH, 0, 0); }
+int sos2_audio_flush(int stream) { return call(SYS_AUDIO_FLUSH, stream, 0); }
 
-int sos2_audio_status(struct user_audio_status *status) {
-    return call(SYS_AUDIO_STATUS, sos2_ptr(status), 0);
+int sos2_audio_volume(int stream, unsigned volume) { return call(SYS_AUDIO_VOLUME, stream, volume); }
+
+int sos2_audio_status(int stream, struct user_audio_status *status) {
+    return call(SYS_AUDIO_STATUS, stream, sos2_ptr(status));
 }
 
-int sos2_audio_close(void) { return call(SYS_AUDIO_CLOSE, 0, 0); }
+int sos2_audio_close(int stream) { return call(SYS_AUDIO_CLOSE, stream, 0); }
 
 int sos2_gpu(unsigned operation, uintptr_t argument) { return call(SYS_GPU, operation, argument); }
 

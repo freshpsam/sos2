@@ -40,6 +40,14 @@ find_package(PNG REQUIRED)
 find_package(WebP REQUIRED COMPONENTS demux mux)
 find_library(SOS2_SHARPYUV sharpyuv REQUIRED)
 set_property(TARGET WebP::libwebp APPEND PROPERTY INTERFACE_LINK_LIBRARIES "${SOS2_SHARPYUV}")
+# AVIF images decode with static libavif over dav1d (tools/build_native_render.py),
+# off on ARM32. dav1d's pkg-config file asks for -pthread, which bare-metal
+# GCC rejects; SOS2 programs always have threads.
+if (USE_AVIF)
+    find_package(AVIF 0.9.0 REQUIRED)
+    find_library(SOS2_DAV1D dav1d REQUIRED)
+    set_target_properties(AVIF::AVIF PROPERTIES INTERFACE_COMPILE_OPTIONS "" INTERFACE_LINK_LIBRARIES "${SOS2_DAV1D}")
+endif ()
 find_package(LibXml2 REQUIRED)
 find_package(SQLite3 REQUIRED)
 find_package(ZLIB REQUIRED)

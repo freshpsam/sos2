@@ -90,10 +90,11 @@ def configure():
     # plays through SYS_AUDIO and decodes with FFmpeg (platform/audio/sos2);
     # Web Crypto computes with Mbed TLS (crypto/sos2); WebCodecs decodes with
     # FFmpeg (platform/graphics/sos2); gamepads come from the kernel's USB
-    # HID (SYS_GAMEPAD_READ, platform/gamepad/sos2), without rumble. Media
-    # Session, notifications, OffscreenCanvas, color-scheme, autocapitalize
-    # and the tap highlight colour are WPE's, with the browser's own
-    # notification banner.
+    # HID (SYS_GAMEPAD_READ, platform/gamepad/sos2), without rumble. AVIF
+    # images decode with libavif and dav1d, except on ARM32
+    # (tools/build_native_render.py). Media Session, notifications,
+    # OffscreenCanvas, color-scheme, autocapitalize and the tap highlight
+    # colour are WPE's, with the browser's own notification banner.
     options.update(USE_SKIA='ON',USE_SKIA_OPENTYPE_SVG='OFF',ENABLE_VIDEO='ON',ENABLE_MEDIA_SOURCE='ON',ENABLE_WEB_AUDIO='ON',
         ENABLE_TOUCH_EVENTS='ON',ENABLE_VARIATION_FONTS='ON',
         ENABLE_WEB_RTC='OFF',ENABLE_MEDIA_STREAM='OFF',ENABLE_SPEECH_SYNTHESIS='OFF',ENABLE_SPELLCHECK='OFF',
@@ -102,7 +103,7 @@ def configure():
         ENABLE_WEB_CODECS='ON',ENABLE_NOTIFICATIONS='ON',ENABLE_MEDIA_SESSION='ON',
         ENABLE_DARK_MODE_CSS='ON',ENABLE_AUTOCAPITALIZE='ON',ENABLE_CSS_TAP_HIGHLIGHT_COLOR='ON',
         ENABLE_PERIODIC_MEMORY_MONITOR='OFF',ENABLE_RESOURCE_USAGE='OFF',
-        USE_LIBHYPHEN='OFF',USE_AVIF='OFF',USE_JPEGXL='OFF',USE_LCMS='OFF',USE_WOFF2='OFF')
+        USE_LIBHYPHEN='OFF',USE_AVIF='OFF' if arch.COMPACT else 'ON',USE_JPEGXL='OFF',USE_LCMS='OFF',USE_WOFF2='OFF')
     for variable,executable,option in (('BISON','bison','BISON_EXECUTABLE'),
             ('GPERF','gperf','GPERF_EXECUTABLE'),('RUBY','ruby','Ruby_EXECUTABLE')):
         tool=find_tool(variable,executable)
@@ -155,7 +156,7 @@ def pack_web():
     # Web Audio's HRTF impulse responses, 88 KiB compressed, which the Nexus
     # 5's boot partition has no room for: on ARM32 an HRTF panner is silent
     # (platform/audio/sos2/AudioFileReaderSOS2.cpp).
-    if arch.ARCH!='arm32':
+    if not arch.COMPACT:
         files['/audio/Composite.wav']=SOURCE/'Source/WebCore/platform/audio/resources/Composite.wav'
     # DejaVu's upright faces cut to English text (tools/browser_fonts.py):
     # WebKit slants them for italics (FontCacheSkia.cpp's synthetic oblique).

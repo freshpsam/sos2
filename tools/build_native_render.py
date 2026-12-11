@@ -10,7 +10,7 @@ import tarfile
 import tempfile
 import zipfile
 import arch
-from build_native_runtime import ROOT,SYSROOT,link_flags,link_libraries,sdk_flags,preserve_headers
+from build_native_runtime import ROOT,SYSROOT,link_flags,link_libraries,meson_cross,meson_setup,sdk_flags,preserve_headers
 from native_sources import apply_patch,copy_if_changed,digest,download,install_source,run_logged,write_if_changed
 
 BASE=ROOT/('build/native-webkit'+arch.SUFFIX)
@@ -76,7 +76,11 @@ def patch_xml_encoding(source):
 
 
 def build(record,jobs):
-    name=record['name'];source=prepare(record)
+    name=record['name']
+    # AVIF images, dav1d's AV1 decoder through libavif, stay out of compact
+    # builds (arch.COMPACT).
+    if name in ('dav1d','avif') and arch.COMPACT:return
+    source=prepare(record)
     output=BASE/'dependencies'/((source.name if name=='mbedtls' else name)+'-build')
     if name=='xml2' and arch.SHORT_ENUMS:patch_xml_encoding(source)
     if name=='fonts':return
@@ -99,6 +103,9 @@ def build(record,jobs):
     if name=='ffmpeg':
         ffmpeg(source,output,jobs)
         return
+    if name=='dav1d':
+        dav1d(source,output,jobs)
+        return
     options={
         'png':{'PNG_SHARED':'OFF','PNG_STATIC':'ON','PNG_TESTS':'OFF','PNG_TOOLS':'OFF','PNG_ARM_NEON':'off'},
         'jpeg':{'ENABLE_SHARED':'OFF','ENABLE_STATIC':'ON','WITH_SIMD':'OFF','WITH_TURBOJPEG':'OFF'},
@@ -114,6 +121,9 @@ def build(record,jobs):
                    'MBEDTLS_CONFIG_FILE':str(ROOT/'tools/browser/mbedtls-sos2.h')},
         'nghttp2':{'ENABLE_LIB_ONLY':'ON','BUILD_STATIC_LIBS':'ON',
                    'ENABLE_DOC':'OFF','BUILD_TESTING':'OFF','ENABLE_HTTP3':'OFF'},
+        # Decoding alone, with dav1d; its own YUV conversion and scaling.
+        'avif':{'AVIF_CODEC_DAV1D':'SYSTEM','AVIF_LIBYUV':'OFF','AVIF_LIBSHARPYUV':'OFF','AVIF_LIBXML2':'OFF',
+                'AVIF_ZLIBPNG':'OFF','AVIF_JPEG':'OFF','AVIF_BUILD_APPS':'OFF','AVIF_BUILD_TESTS':'OFF'},
     }[name]
     configure=['-S',str(source),'-B',str(output),'-G','Ninja',
          '-DCMAKE_TOOLCHAIN_FILE='+str(arch.CMAKE_TOOLCHAIN),'-DCMAKE_BUILD_TYPE=Release',
@@ -152,7 +162,7 @@ def ffmpeg(source,output,jobs):
     # WebCodecs decodes with the same decoders. VP8 and VP9, 0.36 MiB
     # compressed, stay out of ARM32's, for the phones' boot partitions: the
     # port asks FFmpeg which decoders it has.
-    vp=[] if arch.ARCH=='arm32' else ['vp8','vp9']
+    vp=[] if arch.COMPACT else ['vp8','vp9']
     configure=[str(source/'configure'),'--prefix='+str(SYSROOT),'--enable-cross-compile','--target-os=none',
         '--arch='+arch.MESON_CPU[0],
         '--cc='+arch.tool('gcc'),'--ar='+arch.tool('ar'),
@@ -187,6 +197,18 @@ def ffmpeg(source,output,jobs):
         stamp.write_text(signature+'\n')
     run(['make','-j',str(jobs)],'ffmpeg-build',output)
     with preserve_headers():run(['make','install'],'ffmpeg-install',output)
+
+
+def dav1d(source,output,jobs):
+    # 8-bit and 10- or 12-bit pictures. Its assembly picks the SIMD at run
+    # time, as FFmpeg's does.
+    cross=meson_cross(BASE/'dependencies/meson',sdk_flags(),sdk_flags(),link_flags(),SYSROOT/'lib/pkgconfig')
+    options=['--buildtype=release','-Doptimization=2','-Db_ndebug=true','-Ddefault_library=static','-Db_staticpic=false',
+        '--prefix='+str(SYSROOT),'--libdir=lib','-Dbitdepths=8,16','-Denable_tools=false','-Denable_tests=false',
+        '-Denable_examples=false','-Dlogging=false','-Dxxhash_muxer=disabled']
+    meson=meson_setup(output,source,cross,options,lambda command:run(command,'dav1d-configure'))
+    run(['ninja','-C',str(output),'-j',str(jobs)],'dav1d-build')
+    with preserve_headers():run([meson,'install','-C',str(output),'--no-rebuild'],'dav1d-install')
 
 
 def main():

@@ -13,6 +13,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import arch
+from host_tools import find_tool
 from native_sources import copy_if_changed, digest, download, run_logged, source_tree, write_if_changed
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -108,6 +109,47 @@ def link_flags(*options):
 def link_libraries(cxx=False):
     """Newlib and libgcc (with cxx, libstdc++ too), resolved as one group."""
     return ['-Wl,--start-group',*(['-lstdc++'] if cxx else []),'-lc','-lm',*LIBGCC,'-Wl,--end-group']
+
+
+def meson_cross(base,c_args,cpp_args,linking,pkg_config_libdir):
+    """A meson cross file for SOS2 programs, base/cross-sos2.ini, with its
+    compiler wrappers in base/bin. linking leads both languages' link
+    arguments; link_libraries() follows it."""
+    # Bare-metal GCC rejects -pthread, which meson adds for threads; SOS2
+    # programs always have threads.
+    for name in ('gcc','g++'):
+        write_if_changed(base/'bin'/(arch.TRIPLE+'-'+name),'#!/bin/sh\nfor argument do shift; [ "$argument" = -pthread ] || '
+                         'set -- "$@" "$argument"; done\nexec '+arch.tool(name)+' "$@"\n',0o755)
+
+    def array(values):
+        return '['+', '.join("'"+str(v).replace('\\','\\\\').replace("'","\\'")+"'" for v in values)+']'
+    cross=base/'cross-sos2.ini'
+    write_if_changed(cross,'\n'.join([
+        '[binaries]','c = '+array([base/'bin'/(arch.TRIPLE+'-gcc')])[1:-1],
+        'cpp = '+array([base/'bin'/(arch.TRIPLE+'-g++')])[1:-1],
+        'ar = '+array([arch.tool('ar')])[1:-1],'strip = '+array([arch.tool('strip')])[1:-1],"pkg-config = 'pkg-config'",'',
+        '[properties]','needs_exe_wrapper = true','pkg_config_libdir = '+array([pkg_config_libdir])[1:-1],
+        'sys_root = '+array([SYSROOT])[1:-1],'',
+        '[built-in options]','c_args = '+array(c_args),'cpp_args = '+array(cpp_args),
+        'c_link_args = '+array(linking+link_libraries()),'cpp_link_args = '+array(linking+link_libraries(True)),'',
+        '[host_machine]',"system = 'sos2'","cpu_family = '"+arch.MESON_CPU[0]+"'","cpu = '"+arch.MESON_CPU[1]+"'",
+        "endian = 'little'",'']))
+    return cross
+
+
+def meson_setup(build,source,cross,options,run,*inputs):
+    """Sets build up from source with meson and the cross file, afresh only
+    when the options, the cross file or the inputs (other texts the setup
+    follows) changed. run(command) runs meson's setup; returns meson."""
+    meson=find_tool('MESON','meson')
+    if not meson or not shutil.which('ninja'):raise RuntimeError('Install the host build dependencies: meson and ninja')
+    signature=hashlib.sha256(json.dumps([options,cross.read_text(),*inputs]).encode()).hexdigest()
+    stamp=build/'.sos2-config'
+    if not stamp.exists() or stamp.read_text().strip()!=signature:
+        shutil.rmtree(build,ignore_errors=True)
+        run([meson,'setup',str(build),str(source),'--cross-file',str(cross),*options])
+        stamp.write_text(signature+'\n')
+    return meson
 
 
 def sdk():

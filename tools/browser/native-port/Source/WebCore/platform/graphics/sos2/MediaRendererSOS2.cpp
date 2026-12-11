@@ -42,14 +42,14 @@ int64_t microseconds(const MediaTime& time)
     return time.toTimeScale(1000000).timeValue();
 }
 
-user_audio_status audioStatus()
+user_audio_status audioStatus(int stream)
 {
     user_audio_status status { };
-    sos2_audio_status(&status);
+    sos2_audio_status(stream, &status);
     return status;
 }
 
-// Frames of this process's stream heard so far.
+// Frames of the stream heard so far.
 uint64_t heardFrames(const user_audio_status& status)
 {
     return status.played > status.latency ? status.played - status.latency : 0;
@@ -82,8 +82,10 @@ Ref<MediaRendererSOS2::Track> MediaRendererSOS2::addTrack(const ISOBMFFParserSOS
         m_audio = track.ptr();
         m_audioDrained = false;
         m_audioFinished = false;
-        if (!m_audioOpen)
-            m_audioOpen = AudioStreamSOS2::acquire(this, !m_playing);
+        if (!m_audioStream) {
+            m_audioStream = std::max(sos2_audio_open(!m_playing), 0);
+            applyVolume();
+        }
     }
     m_tracks.append(track);
     track->start();
@@ -102,8 +104,8 @@ void MediaRendererSOS2::removeTrack(Track& track)
         } else if (m_audio == &track) {
             followMonotonicTime();
             m_audio = nullptr;
-            if (m_audioOpen)
-                sos2_audio_flush();
+            if (m_audioStream)
+                sos2_audio_flush(m_audioStream);
             m_audioAnchored = false;
             m_resumed.notifyAll();
         }
@@ -129,16 +131,16 @@ void MediaRendererSOS2::shutdown()
     for (auto& track : tracks)
         track->stop();
     Locker locker { m_lock };
-    if (std::exchange(m_audioOpen, false))
-        AudioStreamSOS2::release(this);
+    if (int stream = std::exchange(m_audioStream, 0))
+        sos2_audio_close(stream);
 }
 
 void MediaRendererSOS2::play()
 {
     Locker locker { m_lock };
     m_playing = true;
-    if (m_audioOpen)
-        sos2_audio_pause(0);
+    if (m_audioStream)
+        sos2_audio_pause(m_audioStream, 0);
     m_resumed.notifyAll();
 }
 
@@ -150,8 +152,8 @@ void MediaRendererSOS2::pause()
         m_anchorWall.reset();
     }
     m_playing = false;
-    if (m_audioOpen)
-        sos2_audio_pause(1);
+    if (m_audioStream)
+        sos2_audio_pause(m_audioStream, 1);
 }
 
 void MediaRendererSOS2::seek(const MediaTime& time)
@@ -163,6 +165,12 @@ void MediaRendererSOS2::seek(const MediaTime& time)
         Locker trackLocker { track->m_lock };
         track->invalidate();
     }
+    // The sound queued from before the seek goes too: it was heard after the
+    // seek, and the clock waited for it (half a second at most) before it
+    // started. Source buffers flush their tracks after this as well; a media
+    // file's demuxer only seeks.
+    if (m_audioStream)
+        sos2_audio_flush(m_audioStream);
     m_anchorTime = time;
     m_audioAnchored = false;
     m_audioDrained = false;
@@ -179,7 +187,7 @@ MediaTime MediaRendererSOS2::clockTime(uint32_t* displayDelay) const
     if (followsAudio()) {
         if (!m_audioAnchored)
             return m_anchorTime;
-        auto status = audioStatus();
+        auto status = audioStatus(m_audioStream);
         m_heard = std::max(m_heard, heardFrames(status));
         if (displayDelay)
             *displayDelay = status.display_us;
@@ -194,6 +202,26 @@ void MediaRendererSOS2::followMonotonicTime()
 {
     m_anchorTime = clockTime();
     m_anchorWall = m_playing ? std::optional { MonotonicTime::now() } : std::nullopt;
+}
+
+void MediaRendererSOS2::setVolume(float volume)
+{
+    Locker locker { m_lock };
+    m_volume = volume;
+    applyVolume();
+}
+
+void MediaRendererSOS2::setMuted(bool muted)
+{
+    Locker locker { m_lock };
+    m_muted = muted;
+    applyVolume();
+}
+
+void MediaRendererSOS2::applyVolume()
+{
+    if (m_audioStream)
+        sos2_audio_volume(m_audioStream, m_muted ? 0 : static_cast<unsigned>(std::lround(m_volume * USER_AUDIO_VOLUME_MAX)));
 }
 
 MediaTime MediaRendererSOS2::currentTime() const
@@ -278,15 +306,15 @@ bool MediaRendererSOS2::advance()
         Locker locker { m_lock };
         // Audio that ended before the video leaves the rest to monotonic time.
         if (followsAudio() && m_audioDrained) {
-            auto status = audioStatus();
+            auto status = audioStatus(m_audioStream);
             if (!status.queued && !status.latency) {
                 followMonotonicTime();
                 m_audioFinished = true;
             }
         }
         // Without audio, the clock starts with the first frame to show, and
-        // at once for audio alone with no stream to play it (none, or another
-        // player's): it plays silently, as in other browsers.
+        // at once for audio alone with no stream to play it (every one
+        // taken): it plays silently, as in other browsers.
         if (m_playing && !m_anchorWall && !followsAudio() && ((m_audio && !m_video) || !m_frames.isEmpty() || m_current))
             m_anchorWall = MonotonicTime::now();
         // A frame shows the display's delay after it is taken: take it that
@@ -341,19 +369,28 @@ bool MediaRendererSOS2::writeAudio(Track& track, unsigned generation, int64_t ti
             // Under the lock, so that a flush cannot slip between the
             // generation check and the write.
             Locker locker { m_lock };
-            if (!m_audioOpen || m_audio != &track || !track.current(generation))
+            if (!m_audioStream || m_audio != &track || !track.current(generation))
                 return false;
             if (!m_audioAnchored) {
                 // These frames are heard once those already queued are, and
-                // the clock never goes back.
-                auto status = audioStatus();
-                m_anchorTime = std::max(m_anchorTime, MediaTime(time, 1000000));
+                // the clock never goes back. Sound that starts after the time
+                // the clock waits at (from 18 ms after a seek to 0 in a WebM
+                // file whose Opus frames start before 0) follows that much
+                // silence, as far as the stream has room, so that the clock
+                // starts at that time; beyond that, it moves on to the sound.
+                auto status = audioStatus(m_audioStream);
+                MediaTime start(time, 1000000);
+                int64_t lead = start > m_anchorTime ? (start - m_anchorTime).toTimeScale(USER_AUDIO_RATE).timeValue() : 0;
+                if (lead > status.capacity - status.queued)
+                    m_anchorTime = start;
+                else
+                    AudioStreamSOS2::writeSilence(m_audioStream, lead);
                 m_anchorPosition = status.played + status.queued;
                 m_heard = 0;
                 m_audioAnchored = true;
             }
             m_audioDrained = false;
-            int result = sos2_audio_write(pcm.data(), pcm.size() / USER_AUDIO_CHANNELS);
+            int result = sos2_audio_write(m_audioStream, pcm.data(), pcm.size() / USER_AUDIO_CHANNELS);
             if (result < 0)
                 return false;
             written = static_cast<size_t>(result) * USER_AUDIO_CHANNELS;
@@ -364,7 +401,7 @@ bool MediaRendererSOS2::writeAudio(Track& track, unsigned generation, int64_t ti
         {
             // A paused stream does not drain: wait for playback.
             Locker locker { m_lock };
-            while (!m_playing && m_audioOpen && m_audio == &track && track.current(generation))
+            while (!m_playing && m_audioStream && m_audio == &track && track.current(generation))
                 m_resumed.wait(m_lock);
         }
         // A full stream drains in real time: as long as the rest plays.
@@ -386,8 +423,8 @@ void MediaRendererSOS2::flushAudio()
     Locker locker { m_lock };
     // The clock waits where it is for the audio enqueued next.
     m_anchorTime = clockTime();
-    if (m_audioOpen)
-        sos2_audio_flush();
+    if (m_audioStream)
+        sos2_audio_flush(m_audioStream);
     m_audioAnchored = false;
     m_audioDrained = false;
     if (std::exchange(m_audioFinished, false))
@@ -406,11 +443,10 @@ void MediaRendererSOS2::audioDrained(Track& track, unsigned generation)
 void MediaRendererSOS2::audioFailed(Track& track)
 {
     Locker locker { m_lock };
-    if (m_audio != &track || !m_audioOpen)
+    if (m_audio != &track || !m_audioStream)
         return;
     followMonotonicTime();
-    m_audioOpen = false;
-    AudioStreamSOS2::release(this);
+    sos2_audio_close(std::exchange(m_audioStream, 0));
 }
 
 MediaRendererSOS2::Track::Track(MediaRendererSOS2& renderer, const ISOBMFFParserSOS2::Track& info, const AVCodecParameters* parameters, bool active)
@@ -830,13 +866,7 @@ void MediaRendererSOS2::Track::outputAudio(unsigned generation)
     int count = swr_convert(m_resampler, &out, capacity, const_cast<const uint8_t**>(m_frame->extended_data), m_frame->nb_samples);
     if (count <= 0)
         return;
-    auto pcm = m_pcm.mutableSpan().first(static_cast<size_t>(count) * USER_AUDIO_CHANNELS);
-    float volume = renderer->m_muted ? 0 : renderer->m_volume.load();
-    if (volume < 1) {
-        for (auto& value : pcm)
-            value = static_cast<int16_t>(value * volume);
-    }
-    renderer->writeAudio(*this, generation, time, pcm);
+    renderer->writeAudio(*this, generation, time, m_pcm.span().first(static_cast<size_t>(count) * USER_AUDIO_CHANNELS));
 }
 
 // The layout's copy may hold a channel map of its own.

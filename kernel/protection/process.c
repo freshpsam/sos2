@@ -710,13 +710,15 @@ static void syscall(struct process *p) {
             r[0] = (user_reg)memory_call(p, (uint32_t)r[SYSCALL_NUMBER], r[0], (uint32_t)r[1],
                                          (uint32_t)r[2]);
             break;
+        case SYS_AUDIO_OPEN:
         case SYS_AUDIO_WRITE:
         case SYS_AUDIO_PAUSE:
         case SYS_AUDIO_FLUSH:
         case SYS_AUDIO_STATUS:
         case SYS_AUDIO_CLOSE:
-            r[0] = (user_reg)audio_call(p->pid, &p->space, (uint32_t)r[SYSCALL_NUMBER], r[0],
-                                        (uint32_t)r[1]);
+        case SYS_AUDIO_VOLUME:
+            r[0] = (user_reg)audio_call(p->pid, &p->space, (uint32_t)r[SYSCALL_NUMBER],
+                                        (uint32_t)r[0], r[1], (uint32_t)r[2]);
             break;
         case SYS_SURFACE_PRESENT: {
             struct user_surface_frame frame;

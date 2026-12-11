@@ -49,6 +49,10 @@ MESON_CPU = {'arm32': ('arm', 'cortex-a15'), 'arm64': ('aarch64', 'cortex-a53'),
              'x86': ('x86', 'i686')}[ARCH]
 # ARM EABI defaults to short enums; the other ABIs have none.
 SHORT_ENUMS = ARCH == 'arm32'
+# ARM32 runs on the phones, whose boot partitions (the Nexus 5's 22 MiB) hold
+# the whole system: its builds leave out what pages need least, such as AVIF
+# images, VP8 and VP9 video and the HRTF panner's data.
+COMPACT = ARCH == 'arm32'
 
 
 def _shims():

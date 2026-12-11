@@ -21,7 +21,7 @@ Open work; the other documents describe what exists.
    databases on disk, one copy for all of a site's pages: each page now
    keeps its own in memory. Service workers that see another process's
    updates, and navigations the network redirects matched to registrations
-   again. AVIF images; on ARM32, VP8 and VP9 video and brotli's encoder,
+   again. On ARM32, AVIF images, VP8 and VP9 video and brotli's encoder,
    which the phones' boot partitions have no room for. Draw WebGL on the
    tablet's GPU, as the phones do on theirs. Popups in their opener's
    process, so that `window.open()` returns a window the opener can script:
@@ -33,10 +33,7 @@ Open work; the other documents describe what exists.
    headset jack and microphones; the tablet's headphone microphone and
    buttons; volume levels kept across restarts. On the Redmi 2 and the
    tablet, run the codecs' power-up and power-down sequences (about 25-30 ms
-   each) in steps instead of holding CPU 0's loop. In the browser, sound from
-   more than one element at a time (a second video plays silently), and
-   volume and mute that reach the half second already queued, which needs
-   the audio calls to take them.
+   each) in steps instead of holding CPU 0's loop.
 8. **Power.** The Redmi 2's CPU rail below the fused open-loop voltage (the
    stock CPR's closed loop); Wi-Fi's share in power save; the display's
    power domain; the Nexus 5's cores below their 1497.6 MHz floor while

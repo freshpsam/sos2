@@ -110,11 +110,11 @@
 #define SYS_SURFACE_KEYBOARD 38 /* 1 or 0 */
 #define SYS_EVENT_READ       39 /* struct user_event *, count, timeout: how many */
 #define SYS_HAPTIC_TAP       40
-#define SYS_AUDIO_WRITE      41 /* frames, count: frames taken */
-#define SYS_AUDIO_PAUSE      42 /* 1 or 0 */
-#define SYS_AUDIO_FLUSH      43
-#define SYS_AUDIO_STATUS     44 /* struct user_audio_status * */
-#define SYS_AUDIO_CLOSE      45
+#define SYS_AUDIO_WRITE      41 /* stream, frames, count: frames taken */
+#define SYS_AUDIO_PAUSE      42 /* stream, 1 or 0 */
+#define SYS_AUDIO_FLUSH      43 /* stream */
+#define SYS_AUDIO_STATUS     44 /* stream or 0, struct user_audio_status * */
+#define SYS_AUDIO_CLOSE      45 /* stream */
 #define SYS_GPU              46 /* USER_GPU_*, argument */
 #define SYS_UPDATE           47 /* USER_UPDATE_*, address, size */
 #define SYS_BROWSER_COMMAND  48 /* struct user_browser_command *: 1, or 0 for none */
@@ -125,6 +125,8 @@
 #define SYS_CLIPBOARD_WRITE  53 /* text, length (USER_CLIPBOARD_MAX at most) */
 #define SYS_CLIPBOARD_READ   54 /* buffer, size: the text's whole length */
 #define SYS_GAMEPAD_READ     55 /* struct user_gamepad *, count: how many stored */
+#define SYS_AUDIO_OPEN       56 /* 1 or 0: the stream */
+#define SYS_AUDIO_VOLUME     57 /* stream, 0 to USER_AUDIO_VOLUME_MAX */
 
 /* Errors: the C library's errno values, negated (the same in the four
  * builds; sdk/runtime/system.c checks them against <errno.h>). */
@@ -272,17 +274,20 @@
 #define USER_KEY_META         8u
 #define USER_KEY_CAPS_LOCK    16u
 
-/* Audio: one output stream a process, of interleaved signed 16-bit stereo
- * frames at USER_AUDIO_RATE; the kernel mixes the streams. A stream starts
- * empty at the process's first SYS_AUDIO_WRITE or SYS_AUDIO_PAUSE and lasts
- * until SYS_AUDIO_CLOSE. WRITE queues up to count frames and returns how
- * many it took, never blocking (0 while the queue is full); FLUSH drops the
- * queued frames; PAUSE holds the stream (1) or resumes it (0). STATUS without
- * a stream gives the device's figures. Without an audio device a stream
- * still plays, silently, at the same rate. */
-#define USER_AUDIO_RATE     48000u
-#define USER_AUDIO_CHANNELS 2u
-#define USER_AUDIO_DEVICE   1u /* user_audio_status.flags: a device plays the streams */
+/* Audio: output streams of interleaved signed 16-bit stereo frames at
+ * USER_AUDIO_RATE, as many as a process opens while the system has them; the
+ * kernel mixes the streams. OPEN starts one, empty, held (1) or playing (0),
+ * and returns its handle; it lasts until SYS_AUDIO_CLOSE. WRITE queues up to
+ * count frames and returns how many it took, never blocking (0 while the
+ * queue is full); FLUSH drops the queued frames; PAUSE holds the stream (1)
+ * or resumes it (0). VOLUME scales the stream as the kernel mixes it, the
+ * frames already queued too, from 0 (silent) to USER_AUDIO_VOLUME_MAX (as
+ * written, a new stream's). STATUS of stream 0 gives the device's figures.
+ * Without an audio device a stream still plays, silently, at the same rate. */
+#define USER_AUDIO_RATE       48000u
+#define USER_AUDIO_CHANNELS   2u
+#define USER_AUDIO_DEVICE     1u /* user_audio_status.flags: a device plays the streams */
+#define USER_AUDIO_VOLUME_MAX 32768u
 
 /* The system's clipboard: UTF-8 text that every page and app shares. */
 #define USER_CLIPBOARD_MAX (1u << 20)
@@ -593,13 +598,13 @@ struct user_gpu_adreno_wait {
  * and x86's EM_386 (3), so no two match. tools/package_redmi2.py reads them
  * from these defines. */
 #ifdef __aarch64__
-#define USER_ABI_VERSION ((183u << 16) | 4)
+#define USER_ABI_VERSION ((183u << 16) | 5)
 #elif defined(__x86_64__)
-#define USER_ABI_VERSION ((62u << 16) | 4)
+#define USER_ABI_VERSION ((62u << 16) | 5)
 #elif defined(__i386__)
-#define USER_ABI_VERSION ((3u << 16) | 4)
+#define USER_ABI_VERSION ((3u << 16) | 5)
 #else
-#define USER_ABI_VERSION 4
+#define USER_ABI_VERSION 5
 #endif
 
 struct user_update_info {

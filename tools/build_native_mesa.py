@@ -4,14 +4,12 @@ the system's GL library (tools/build_native_gles.py): softpipe, the CPU
 renderer, and on ARM32 freedreno for the phones' Adreno 3xx, with the libdrm
 shim (sdk/drm) that serves its msm render node over SYS_GPU."""
 import argparse
-import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 import arch
-from build_native_runtime import ROOT, SYSROOT, CPU, link_flags, link_libraries, sdk, sdk_includes
+from build_native_runtime import ROOT, CPU, link_flags, meson_cross, meson_setup, sdk, sdk_includes
 from host_tools import find_tool
 from native_sources import apply_patch, digest, download, run_logged, source_tree, write_if_changed
 
@@ -77,35 +75,14 @@ def run(command, label, env=None):
 
 
 def toolchain():
-    """Compiler wrappers, the shim's pkg-config file and the meson cross file."""
-    # Bare-metal GCC rejects -pthread, which meson adds for threads; SOS2
-    # programs always have threads.
-    for name in ('gcc', 'g++'):
-        wrapper = BASE/'bin'/(arch.TRIPLE+'-'+name)
-        write_if_changed(wrapper, '#!/bin/sh\nfor argument do shift; [ "$argument" = -pthread ] || '
-                         'set -- "$@" "$argument"; done\nexec '+arch.tool(name)+' "$@"\n')
-        wrapper.chmod(0o755)
+    """The shim's pkg-config file and the meson cross file."""
     version = RECORDS['libdrm']['version']
     write_if_changed(BASE/'pkgconfig/libdrm.pc',
                      'Name: libdrm\nDescription: SOS2 libdrm shim over SYS_GPU (sdk/drm)\nVersion: '+version+'\n'
                      'Cflags: -I'+str(LIBDRM)+' -I'+str(LIBDRM/'include/drm')+'\nLibs: -L'+str(SHIM)+' -ldrm\n')
-
-    def array(values):
-        return '['+', '.join("'"+str(v).replace('\\', '\\\\').replace("'", "\\'")+"'" for v in values)+']'
     # Mesa's 32-bit enums (above) would draw a warning per object mixed with SDK code.
     linking = link_flags(*(['--no-enum-size-warning'] if arch.SHORT_ENUMS else []))
-    cross = BASE/'cross-sos2.ini'
-    write_if_changed(cross, '\n'.join([
-        '[binaries]', 'c = '+array([BASE/'bin'/(arch.TRIPLE+'-gcc')])[1:-1],
-        'cpp = '+array([BASE/'bin'/(arch.TRIPLE+'-g++')])[1:-1],
-        'ar = '+array([arch.tool('ar')])[1:-1], 'strip = '+array([arch.tool('strip')])[1:-1], "pkg-config = 'pkg-config'", '',
-        '[properties]', 'needs_exe_wrapper = true', 'pkg_config_libdir = '+array([BASE/'pkgconfig'])[1:-1],
-        'sys_root = '+array([SYSROOT])[1:-1], '',
-        '[built-in options]', 'c_args = '+array(compile_flags()), 'cpp_args = '+array(compile_flags(True)),
-        'c_link_args = '+array(linking+link_libraries()), 'cpp_link_args = '+array(linking+link_libraries(True)), '',
-        '[host_machine]', "system = 'sos2'", "cpu_family = '"+arch.MESON_CPU[0]+"'", "cpu = '"+arch.MESON_CPU[1]+"'",
-        "endian = 'little'", '']))
-    return cross
+    return meson_cross(BASE, compile_flags(), compile_flags(True), linking, BASE/'pkgconfig')
 
 
 def shim():
@@ -119,16 +96,13 @@ def shim():
 
 
 def environment():
-    """The host's Meson, Mako, flex and bison."""
-    meson = find_tool('MESON', 'meson')
-    if not meson or not shutil.which('ninja'):
-        raise RuntimeError('Install the host build dependencies: meson and ninja')
+    """The host's Mako, flex and bison, beside Meson (meson_setup)."""
     for variable, executable in (('FLEX', 'flex'), ('BISON', 'bison')):
         if not find_tool(variable, executable):
             raise RuntimeError('Install the host build dependency: '+executable)
     if subprocess.run([sys.executable, '-c', 'import mako'], capture_output=True).returncode:
         raise RuntimeError('Install the host build dependency: python3-mako')
-    return [meson], os.environ.copy()
+    return os.environ.copy()
 
 
 def build(jobs):
@@ -136,13 +110,8 @@ def build(jobs):
     prepare()
     cross = toolchain()
     shim()
-    meson, env = environment()
-    signature = hashlib.sha256(json.dumps([OPTIONS, cross.read_text(), digest(PATCH)]).encode()).hexdigest()
-    stamp = BUILD/'.sos2-config'
-    if not stamp.exists() or stamp.read_text().strip() != signature:
-        shutil.rmtree(BUILD, ignore_errors=True)
-        run([*meson, 'setup', BUILD, MESA, '--cross-file', cross, *OPTIONS], 'configure', env)
-        stamp.write_text(signature+'\n')
+    env = environment()
+    meson_setup(BUILD, MESA, cross, OPTIONS, lambda command: run(command, 'configure', env), digest(PATCH))
     # Only the archives programs link: Mesa's tools and tests (freedreno's
     # among them) are no SOS2 programs.
     run(['ninja', '-C', BUILD, '-j', str(jobs), *(str(library.relative_to(BUILD)) for library in libraries()[:3])],

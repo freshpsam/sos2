@@ -142,7 +142,7 @@ nothing, so SOS2 is restarted):
 
 <!-- wpt-results: begin (tools/wpt.py run --update) -->
 
-2026-12-10, x64, WPT 742664426f10 (merge_pr_65919): 18505 tests, 17504 OK, 822 TIMEOUT, 175 ERROR, 4 CRASH; 437592 of 489650 subtests pass (89.4%).
+2026-12-10, x64, WPT 742664426f10 (merge_pr_65919): 18505 tests, 17546 OK, 780 TIMEOUT, 175 ERROR, 4 CRASH; 437667 of 489650 subtests pass (89.4%).
 
 | Area | Tests | Harness OK | Subtests passing |
 | --- | ---: | ---: | ---: |
@@ -152,7 +152,7 @@ nothing, so SOS2 is restarted):
 | custom-elements | 214 | 211 | 3889 / 4869 (79.9%) |
 | selection | 134 | 133 | 34208 / 34330 (99.6%) |
 | html/dom | 258 | 245 | 70280 / 72474 (97.0%) |
-| html/semantics | 2265 | 2081 | 14215 / 16852 (84.4%) |
+| html/semantics | 2265 | 2123 | 14290 / 16852 (84.8%) |
 | html/syntax | 406 | 403 | 8645 / 9004 (96.0%) |
 | html/webappapis | 364 | 353 | 3271 / 3676 (89.0%) |
 | html/cross-origin-opener-policy | 164 | 3 | 8 / 658 (1.2%) |
@@ -260,7 +260,7 @@ The web features with the most tests run ([web-features](https://github.com/web-
 | postmessage | 107 | 169 / 174 (97.1%) |
 | transitions | 107 | 2610 / 2673 (97.6%) |
 | events | 101 | 942 / 993 (94.9%) |
-| text-tracks | 101 | 177 / 222 (79.7%) |
+| text-tracks | 101 | 207 / 222 (93.2%) |
 | window | 97 | 481 / 876 (54.9%) |
 | autonomous-custom-elements | 88 | 3102 / 3358 (92.4%) |
 | compression-streams | 78 | 1284 / 1316 (97.6%) |

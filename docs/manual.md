@@ -39,7 +39,7 @@ x86, 64 on arm64 and x64). `sdk/runtime/syscall.h` has the inline `call4`.
 - A result from -4095 to -1 is an error (below); anything else is a value
   or an address. An address may read as negative on x86, so a result that
   may be one is tested as `(unsigned)result >= (unsigned)-4095`.
-- There are 56 calls, numbered 0 to 55 without gaps. Any other number
+- There are 58 calls, numbered 0 to 57 without gaps. Any other number
   returns `USER_ENOSYS`.
 - The kernel checks every pointer: a bad one returns `USER_EFAULT`, never a
   fault. A structure's size is never passed beside it: `USER_ABI_VERSION`
@@ -143,7 +143,7 @@ struct user_start {
   fault does. Writable memory is never executable in an app.
 - A fault ends the process and nothing else. So does **Close** on the top
   bar. All of the process's files, connections, audio and memory go with it.
-- `USER_ABI_VERSION` (4, with the ELF machine number above it except on
+- `USER_ABI_VERSION` (5, with the ELF machine number above it except on
   ARM32) names this interface. The kernel starts an installed app only if
   it was built for the kernel's own.
 
@@ -434,29 +434,35 @@ lights are not driven.
 
 ## Audio
 
-One output stream a process, of interleaved signed 16-bit stereo frames at
-48,000 Hz (`USER_AUDIO_RATE`); the kernel mixes the streams of up to 8
-processes. A stream starts empty at the process's first write or pause and
-lasts until it is closed.
+Output streams of interleaved signed 16-bit stereo frames at 48,000 Hz
+(`USER_AUDIO_RATE`), as many as a process opens while the system has them
+(32 in all); the kernel mixes them. A web page opens one for each media
+element and Web Audio context with sound. Every call but `SYS_AUDIO_OPEN`
+names one of the process's own streams (`SYS_AUDIO_STATUS` also takes 0);
+any other gives `USER_EBADF`.
 
 | No. | Call | Arguments | Result |
 | --- | --- | --- | --- |
-| 41 | `SYS_AUDIO_WRITE` | frames, their count | frames taken |
-| 42 | `SYS_AUDIO_PAUSE` | 1 or 0 | 0 |
-| 43 | `SYS_AUDIO_FLUSH` | | 0 |
-| 44 | `SYS_AUDIO_STATUS` | `struct user_audio_status *` | 0 |
-| 45 | `SYS_AUDIO_CLOSE` | | 0 |
+| 41 | `SYS_AUDIO_WRITE` | stream, frames, their count | frames taken |
+| 42 | `SYS_AUDIO_PAUSE` | stream, 1 or 0 | 0 |
+| 43 | `SYS_AUDIO_FLUSH` | stream | 0 |
+| 44 | `SYS_AUDIO_STATUS` | stream or 0, `struct user_audio_status *` | 0 |
+| 45 | `SYS_AUDIO_CLOSE` | stream | 0 |
+| 56 | `SYS_AUDIO_OPEN` | 1 or 0 | the stream |
+| 57 | `SYS_AUDIO_VOLUME` | stream, 0 to `USER_AUDIO_VOLUME_MAX` | 0 |
 
+- **`SYS_AUDIO_OPEN`** starts an empty stream, held (1) or playing (0),
+  and returns its handle. `USER_EAGAIN`: all 32 are open.
 - **`SYS_AUDIO_WRITE`** queues frames and returns how many it took, 0 while
-  the queue (about 0.5 s) is full. It never waits. `USER_EAGAIN`: 8
-  processes have streams.
-- **`SYS_AUDIO_PAUSE`** holds (1) or resumes (0) the stream; a stream that
-  starts with a pause starts held. **`SYS_AUDIO_FLUSH`** drops the queued
-  frames.
+  the queue (about 0.5 s) is full. It never waits.
+- **`SYS_AUDIO_PAUSE`** holds (1) or resumes (0) the stream.
+  **`SYS_AUDIO_FLUSH`** drops the queued frames.
+- **`SYS_AUDIO_VOLUME`** scales the stream as the kernel mixes it, so the
+  frames already queued change too: 0 is silent, `USER_AUDIO_VOLUME_MAX`
+  (32768, a new stream's) plays them as written.
 - **`SYS_AUDIO_STATUS`**: `played`, `queued`, `capacity`, `latency` (frames
   from the queue to the ear), `flags` (`USER_AUDIO_DEVICE`: something
-  plays) and `display_us`. Without a stream it reports the device's
-  figures.
+  plays) and `display_us`. Stream 0 reports the device's figures.
 - **`SYS_AUDIO_CLOSE`** ends the stream.
 
 Without an audio device a stream plays silently at the same rate, so
@@ -612,11 +618,13 @@ It also brings in `user_abi.h` for the structures and constants.
 | `int sos2_surface_multitouch(int wanted)` | Requests or releases per-contact touchscreen input. See [surface and events](#surface-and-events). |
 | `int sos2_event_read(struct user_event *events, unsigned count, uint32_t timeout_us)` | Stores up to `count` events and returns how many. With none waiting: 0 at once for a timeout of 0, else it waits up to `timeout_us`, or for `USER_THREAD_WAIT_FOREVER` until one arrives. |
 | `int sos2_haptic_tap(void)` | A buzz for a press on one of the app's own buttons, until 250 ms after the latest; `-EAGAIN` when no press waits. |
-| `int sos2_audio_write(const int16_t *frames, unsigned count)` | Queues stereo frames at 48 kHz and returns how many it took, fewer or 0 while the queue is full. The first write or pause starts the stream. |
-| `int sos2_audio_pause(int paused)` | Holds or resumes the stream. |
-| `int sos2_audio_flush(void)` | Drops the queued frames. |
-| `int sos2_audio_status(struct user_audio_status *)` | What has played and what waits; see [Audio](#audio). |
-| `int sos2_audio_close(void)` | Ends the stream. |
+| `int sos2_audio_open(int paused)` | A new sound stream, held or playing; `-EAGAIN` when all are open. |
+| `int sos2_audio_write(int stream, const int16_t *frames, unsigned count)` | Queues stereo frames at 48 kHz and returns how many it took, fewer or 0 while the queue is full. |
+| `int sos2_audio_pause(int stream, int paused)` | Holds or resumes the stream. |
+| `int sos2_audio_flush(int stream)` | Drops the queued frames. |
+| `int sos2_audio_volume(int stream, unsigned volume)` | Scales the stream as it is mixed, queued frames too: 0 silent, `USER_AUDIO_VOLUME_MAX` as written. |
+| `int sos2_audio_status(int stream, struct user_audio_status *)` | What has played and what waits, or with stream 0 the device's figures; see [Audio](#audio). |
+| `int sos2_audio_close(int stream)` | Ends the stream. |
 | `int sos2_net_info(struct user_net_info *)` | Whether there is a network, and its addresses. |
 | `int sos2_net_open(const char *host, unsigned port)` | A handle at once; ask its status until it is connected or failed. |
 | `int sos2_net_close(int handle)` | Closes the connection. |
@@ -764,6 +772,6 @@ app builder compiles C sources only.
 | One file read or write call | 65,536 bytes (`read` and `write` repeat it) |
 | Connections | 8, TCP out |
 | One network read or write | 4,096 bytes |
-| Audio | one stream, 48 kHz 16-bit stereo, 0.5 s queued |
+| Audio | 32 streams in all, 48 kHz 16-bit stereo, 0.5 s queued each |
 | Sleep in one call | 1 s (`nanosleep` repeats it) |
 | Random bytes a call | 256 |

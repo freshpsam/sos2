@@ -96,6 +96,12 @@ The page in SOS2's browser (programs/browser).
   it was: WebKit made the frame its own opener, so the next document's
   window.opener was its own window and its page a service worker's
   "auxiliary" client.
+- A media element's cues stay inactive until it first plays or seeks (its
+  show poster flag set), as HTML has it: its new cues run the time marches
+  on steps only once the flag is unset, and play() runs them as it unsets
+  it (autoplay did). WebKit updated the active cues at every cue added and
+  every ready state, so a track loaded before playback fired cuechange and
+  showed its first cue over the poster.
 
 --- a/Source/WebCore/Modules/compression/CompressionStreamEncoder.cpp
 +++ b/Source/WebCore/Modules/compression/CompressionStreamEncoder.cpp
@@ -854,6 +860,34 @@ The page in SOS2's browser (programs/browser).
      return HTMLElement::isMouseFocusable();
  #else
      // FIXME: We can remove needsFormControlToBeMouseFocusable if there are no more quirks
+--- a/Source/WebCore/html/HTMLMediaElement.cpp
++++ b/Source/WebCore/html/HTMLMediaElement.cpp
+@@ -2241,7 +2241,10 @@ void HTMLMediaElement::updateActiveTextTrackCues(const MediaTime& movieTime)
+ 
+     // The user agent must synchronously unset [the text track cue active] flag
+     // whenever ... the media element's readyState is changed back to HAVE_NOTHING.
+-    if (m_readyState != HAVE_NOTHING && m_player) {
++    // No cue is active either before the element first plays or seeks (its
++    // show poster flag set): new cues run the time marches on steps only
++    // without it, and playing runs them as it unsets it.
++    if (m_readyState != HAVE_NOTHING && m_player && !showPosterFlag()) {
+         for (auto& cue : m_cueData->cueTree.allOverlaps({ movieTime, movieTime })) {
+             if (cue.low() <= movieTime && cue.high() > movieTime)
+                 currentCues.append(cue);
+@@ -4590,8 +4593,13 @@ void HTMLMediaElement::completePlayInternal()
+ 
+     if (m_paused) {
+         setPaused(false);
++        // If the show poster flag is true, set it to false and run the time
++        // marches on steps.
++        bool wasShowingPoster = showPosterFlag();
+         setShowPosterFlag(false);
+         invalidateOfficialPlaybackPosition();
++        if (wasShowingPoster)
++            updateActiveTextTrackCues(currentMediaTime());
+ 
+         // This avoids the first timeUpdated event after playback starts, when currentTime is still
+         // the same as it was when the video was paused (and the time hasn't changed yet).
 --- a/Source/WebCore/html/WeekInputType.cpp
 +++ b/Source/WebCore/html/WeekInputType.cpp
 @@ -32,12 +32,14 @@

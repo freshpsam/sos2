@@ -3,22 +3,26 @@
 #include "fdt.h"
 #include "vm.h"
 
-/* Audio output, the SYS_AUDIO_* calls (include/user_abi.h): each process has
- * at most one stream, a queue of about half a second of frames, and the mixer sums the
- * playing streams for the output device. Without a device the streams still
- * play, silently, at USER_AUDIO_RATE. All of it runs on CPU 0. */
+/* Audio output, the SYS_AUDIO_* calls (include/user_abi.h): a process opens
+ * streams, each a queue of about half a second of frames, and the mixer sums
+ * the playing streams for the output device. Without a device the streams
+ * still play, silently, at USER_AUDIO_RATE. All of it runs on CPU 0. */
 void audio_init(const struct platform_devices *);
 /* From the main loop: feeds the device, or plays the streams silently, as
  * far as real time has gone. */
 void audio_poll(void);
-/* number: SYS_AUDIO_WRITE (argument: the frames, count of them), PAUSE (1 or
- * 0), FLUSH, STATUS (a struct user_audio_status) or CLOSE. */
-int32_t audio_call(unsigned pid, const struct vm_space *, unsigned number, user_ptr argument,
-                   uint32_t count);
-/* A process stopped: its stream closes, and the frames it still queued are
+/* number: SYS_AUDIO_OPEN (handle: 1 or 0, held or playing), or of the stream
+ * handle: WRITE (argument: the frames, count of them), PAUSE (argument: 1 or
+ * 0), FLUSH, VOLUME (argument: 0 to USER_AUDIO_VOLUME_MAX), STATUS
+ * (argument: a struct user_audio_status; handle 0 for the device's figures)
+ * or CLOSE. */
+int32_t audio_call(unsigned pid, const struct vm_space *, unsigned number, uint32_t handle,
+                   user_ptr argument, uint32_t count);
+/* A process stopped: its streams close, and the frames they still queued are
  * dropped. */
 void audio_close_process(unsigned pid);
-/* Whether a process's stream holds frames to play and is not paused. */
+/* Whether one of a process's streams holds frames to play, neither paused
+ * nor at volume 0. */
 bool audio_process_playing(unsigned pid);
 
 /* A frame as SYS_AUDIO_WRITE carries it: signed 16-bit samples, left then right. */

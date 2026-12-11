@@ -373,8 +373,8 @@ Each opens with what it changes.
   axes and buttons in their report's order. Nothing rumbles: a pad's
   `vibrationActuator` lists no effects.
 - **Not available:** IPv6, WebRTC and the camera and microphone, speech,
-  WebGPU, XSLT, AVIF images, video and audio encoders, and WebAssembly on
-  ARM32 and x86.
+  WebGPU, XSLT, video and audio encoders, and on ARM32 AVIF images (libavif
+  over dav1d elsewhere) and WebAssembly, which x86 lacks too.
 - **Tests:** `make wpt` runs about 18,500 [web-platform-tests](wpt.md) in
   QEMU against a baseline in the repository.
 - **Identity** (`programs/browser/web_navigation.cpp`): sites see Safari on
@@ -568,6 +568,11 @@ name: `ftp://ADDRESS/` in a client such as FileZilla, or
   from a cache of 64 KiB blocks that WebCore's loader fills ahead of them,
   with range requests where playback jumps, so that a long file is never
   held whole (`MediaFileSOS2.cpp`).
+- A `<track default>` of subtitles or captions shows over its video, as in
+  other browsers, and so do subtitles in the reader's language under sound
+  in another (`web_main.cpp`); WebCore's own preferences show forced
+  subtitles alone. Cues show from the first play or seek on, as HTML has
+  it (a page patch).
 - The media engine decodes each track on its own thread with FFmpeg
   (`tools/build_native_render.py`, LGPL 2.1); H.264 uses up to four more
   threads. Decoders hold about three seconds of samples (four of AAC).
@@ -576,27 +581,31 @@ name: `ftp://ADDRESS/` in a client such as FileZilla, or
 - Decoder threads scale each frame to its shown size and convert it to RGB,
   so the compositor copies it unscaled. Frames shown above 1280×720 keep
   their size and are scaled on the page's main thread.
-- A page has one [audio stream](#audio). The first of its media elements to
-  load audio takes it until the element goes, paused or not, since its
-  queued sound waits in the stream; an audio context takes it while it makes
-  sound and no element holds it. The others play unheard, on monotonic time. Playback may start, with sound, without a tap.
+- Each media element with sound plays through an [audio stream](#audio) of
+  its own, from when it loads until it goes; an audio context has one while
+  it makes sound. With all of the system's streams open, an element plays
+  unheard, on monotonic time. Playback may start, with sound, without a
+  tap.
   Frames follow that stream as heard, or monotonic time without sound, taken
-  `display_us` early so that picture and sound match.
+  `display_us` early so that picture and sound match. A seek drops the
+  sound the stream holds (`SYS_AUDIO_FLUSH`), so playback goes on from the
+  new time at once. The element's volume and mute set the stream's
+  (`SYS_AUDIO_VOLUME`), which reaches the sound already queued.
 
 ## Audio
 
-- A page or app may open one output stream (`SYS_AUDIO_WRITE`) of 16-bit
-  stereo at 48 kHz. Writes never block: the kernel queues up to 0.5 s per
-  stream. The mixer (`kernel/audio/audio.c`) sums the streams and saturates
-  the total. Without a working audio device, streams play silently at the
-  same rate.
+- A page or app opens output streams (`SYS_AUDIO_OPEN`) of 16-bit stereo
+  at 48 kHz, 32 in all. Writes never block: the kernel queues up to 0.5 s
+  per stream. The mixer (`kernel/audio/audio.c`) sums the streams, each
+  at its own volume, and saturates the total. Without a working audio
+  device, streams play silently at the same rate.
 - `played - latency` counts the frames heard: the clock video follows.
   `display_us` is the average time from a page's present to the display
   showing it.
 - Web Audio renders on a thread of its own, about 11 ms at a time, keeping
-  the page's stream about 64 ms ahead
+  its stream about 64 ms ahead
   (`tools/browser/native-port/Source/WebCore/platform/audio/sos2`). A
-  context takes the stream only while it is heard and keeps time without
+  context opens its stream only while it is heard and keeps time without
   it. `decodeAudioData()` reads what media files carry, and the analyser's
   and convolver's transforms are FFmpeg's. ARM32 leaves out the HRTF
   panner's impulse responses, for the Nexus 5's room: there an HRTF panner

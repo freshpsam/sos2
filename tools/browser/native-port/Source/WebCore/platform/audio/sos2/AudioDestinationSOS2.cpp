@@ -23,7 +23,7 @@ constexpr size_t sliceFrames = 4 * AudioUtilities::renderQuantumSize;
 // Frames kept waiting to play, about 64 ms: the page's other threads can
 // hold the render thread up that long before the sound breaks.
 constexpr size_t queueFrames = 6 * sliceFrames;
-// Silence after which the stream is given back, for a media player to take.
+// Silence after which the stream is closed.
 constexpr size_t idleFrames = 2 * USER_AUDIO_RATE;
 
 int16_t toSample(float value)
@@ -34,23 +34,13 @@ int16_t toSample(float value)
     return static_cast<int16_t>(std::min(value, 1.0f) * 32767);
 }
 
-void writeSilence(size_t frames)
-{
-    std::array<int16_t, AudioUtilities::renderQuantumSize * USER_AUDIO_CHANNELS> silence { };
-    while (frames) {
-        int taken = sos2_audio_write(silence.data(), std::min<size_t>(frames, AudioUtilities::renderQuantumSize));
-        if (taken <= 0)
-            return;
-        frames -= taken;
-    }
-}
-
 } // namespace
 
-// Renders on a thread of its own, keeping the process's audio stream a
-// little ahead of the device. The stream is taken only while the context is
-// heard, so that a silent context leaves it to media players; without it a
-// clock of the destination's own keeps the same pace, so time still runs.
+// Renders on a thread of its own, keeping an SOS2 audio stream of its own a
+// little ahead of the device. The stream is open only while the context is
+// heard, so that a silent one leaves the device idle and its page among the
+// silent ones (which the kernel parks first); without it a clock of the
+// destination's own keeps the same pace, so time still runs.
 class AudioDestinationSOS2 final : public AudioDestinationResampler, public ThreadSafeRefCounted<AudioDestinationSOS2, WTF::DestructionThread::Main> {
 public:
     explicit AudioDestinationSOS2(const CreationOptions&);
@@ -66,7 +56,7 @@ private:
 
     void run();
     bool renderSlice(Seconds position, MonotonicTime) WTF_REQUIRES_LOCK(m_lock);
-    void letGoOfStream(size_t queued) WTF_REQUIRES_LOCK(m_lock);
+    void closeStream(size_t queued) WTF_REQUIRES_LOCK(m_lock);
 
     // The channels the rendered sound comes out in, a slice each.
     AudioFloatArray m_channels;
@@ -75,7 +65,8 @@ private:
     Condition m_wake;
     bool m_rendering WTF_GUARDED_BY_LOCK(m_lock) { false };
     bool m_quitting WTF_GUARDED_BY_LOCK(m_lock) { false };
-    bool m_ownsStream WTF_GUARDED_BY_LOCK(m_lock) { false };
+    int m_stream WTF_GUARDED_BY_LOCK(m_lock) { 0 }; // sos2_audio_open's, 0 without one
+    MonotonicTime m_nextOpen WTF_GUARDED_BY_LOCK(m_lock); // when to try again after a failed open
     // Frames the destination's own clock has yet to play.
     double m_clockQueued WTF_GUARDED_BY_LOCK(m_lock) { 0 };
     uint64_t m_sentFrames WTF_GUARDED_BY_LOCK(m_lock) { 0 };
@@ -140,7 +131,7 @@ void AudioDestinationSOS2::run()
     std::optional<MonotonicTime> lastWake;
     while (!m_quitting) {
         if (!m_rendering) {
-            letGoOfStream(0);
+            closeStream(0);
             lastWake = std::nullopt;
             m_wake.wait(m_lock);
             continue;
@@ -156,9 +147,10 @@ void AudioDestinationSOS2::run()
         }
         lastWake = now;
 
+        // Stream 0, with none open, gives the device's figures.
         user_audio_status status { };
-        sos2_audio_status(&status);
-        size_t queued = m_ownsStream ? status.queued : static_cast<size_t>(m_clockQueued);
+        sos2_audio_status(m_stream, &status);
+        size_t queued = m_stream ? status.queued : static_cast<size_t>(m_clockQueued);
         m_latencyFrames = queued + status.latency;
         // What is heard now: what was sent, less what waits and what the device holds.
         Seconds position { static_cast<double>(m_sentFrames - std::min<uint64_t>(m_sentFrames, queued + status.latency)) / USER_AUDIO_RATE };
@@ -166,22 +158,26 @@ void AudioDestinationSOS2::run()
         while (queued < queueFrames) {
             bool audible = renderSlice(position, now);
             m_silentFrames = audible ? 0 : std::min(m_silentFrames + sliceFrames, idleFrames);
-            if (audible && !m_ownsStream && AudioStreamSOS2::acquire(this, false)) {
-                m_ownsStream = true;
+            if (audible && !m_stream && now >= m_nextOpen) {
+                m_stream = std::max(sos2_audio_open(0), 0);
                 // What the own clock had yet to play is heard as silence, so
-                // that time runs on evenly.
-                writeSilence(queued);
+                // that time runs on evenly. With every stream taken, the
+                // sound goes unheard for a second before the next try.
+                if (m_stream)
+                    AudioStreamSOS2::writeSilence(m_stream, queued);
+                else
+                    m_nextOpen = now + 1_s;
             }
-            if (m_silentFrames >= idleFrames || (m_ownsStream && sos2_audio_write(m_samples.data(), sliceFrames) < 0))
-                letGoOfStream(queued);
-            if (!m_ownsStream)
+            if (m_silentFrames >= idleFrames || (m_stream && sos2_audio_write(m_stream, m_samples.data(), sliceFrames) < 0))
+                closeStream(queued);
+            if (!m_stream)
                 m_clockQueued += sliceFrames;
             queued += sliceFrames;
         }
         // Until the queue is a slice short.
         m_wake.waitFor(m_lock, Seconds { static_cast<double>(queued + sliceFrames - queueFrames) / USER_AUDIO_RATE });
     }
-    letGoOfStream(0);
+    closeStream(0);
 }
 
 // Pulls a slice of rendered sound, asks for the next, and converts it for the
@@ -205,12 +201,11 @@ bool AudioDestinationSOS2::renderSlice(Seconds position, MonotonicTime now)
     return audible;
 }
 
-void AudioDestinationSOS2::letGoOfStream(size_t queued)
+void AudioDestinationSOS2::closeStream(size_t queued)
 {
-    if (!m_ownsStream)
+    if (!m_stream)
         return;
-    AudioStreamSOS2::release(this);
-    m_ownsStream = false;
+    sos2_audio_close(std::exchange(m_stream, 0));
     // The own clock takes over what the stream had waiting.
     m_clockQueued = queued;
 }
