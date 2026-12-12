@@ -12,13 +12,12 @@ void page_host_init(struct framebuffer *screen);
  * refuse stops the boot. For unattended runs (docs/wpt.md). */
 void page_host_open_at_boot(const char *bootargs);
 bool page_host_input(const struct pointer_event *event);
-/* Built-in touchscreens can give the shell their legacy pointer and, when
+/* Built-in touchscreens can give the desktop their legacy pointer and, when
  * requested, a complete contact frame from the same report. */
 bool page_host_touch_wanted(void);
 void page_host_touch(const struct touch_frame *frame, const struct pointer_event *primary);
 void page_host_keyboard(const struct user_event *event);
-/* The phone's Home key: the desktop, from a page, an app or the Wi-Fi
- * screen; pages keep running. */
+/* The phone's Home key returns to the desktop. Pages keep running. */
 void page_host_home(void);
 void page_host_wheel(const struct pointer_event *point, int32_t dx, int32_t dy);
 /* A remote viewer's input (kernel/net/remote_desktop.c), which goes nowhere
@@ -43,26 +42,24 @@ unsigned page_host_surface_width(void);
  * running app in the dock. */
 void page_host_button(struct framebuffer *, unsigned x, unsigned y, unsigned width,
                       const char *text, bool marked);
-/* The desktop's cards, the open pages and the Wi-Fi screen's networks:
- * CARD_HEIGHT tall, in as many columns at least CARD_MIN wide as fit between
- * the margins (PAGE_CARD_COLUMNS of a width), each card_width wide, a gap
- * between them both ways (CARD_PITCH down; across, a pixel more where the
- * width leaves some, so that the last column ends at the margin). card_x: a
- * column's left edge. card_at: the card at (x, y) of a grid whose first row
- * is at top, as row * columns + column; -1 between them. A card shows a
- * title, as much as fits, over a detail in small type; a dim one cannot be
- * opened as it is (a parked page, a network whose security is not
- * supported). */
+/* Browser pages and nearby networks share two columns between the arrows.
+ * Each card shows a title over a detail in smaller type. */
 enum {
+    PAGE_CARD_COLUMNS = 2,
     PAGE_CARD_HEIGHT = 56,
     PAGE_CARD_PITCH = PAGE_CARD_HEIGHT + DESKTOP_GAP,
-    PAGE_CARD_MIN = 240
+    PAGE_ARROW_WIDTH = 36,
+    PAGE_GRID_LEFT = DESKTOP_MARGIN + PAGE_ARROW_WIDTH + DESKTOP_GAP
 };
-#define PAGE_CARD_COLUMNS(width) \
-    (((width) - 2 * DESKTOP_MARGIN + DESKTOP_GAP) / (PAGE_CARD_MIN + DESKTOP_GAP))
-unsigned page_host_card_columns(void);
-unsigned page_host_card_width(void);
-unsigned page_host_card_x(unsigned column);
+#define PAGE_GRID_HEIGHT(rows) ((rows) * PAGE_CARD_PITCH - DESKTOP_GAP)
+/* The arrows span the grid or dock. Once y is inside it, x selects a side. */
+void page_host_arrows(struct framebuffer *, unsigned top, unsigned height, bool previous, bool next);
+int page_host_arrow_at(unsigned x); /* -1, +1 or 0 */
+struct page_column {
+    unsigned x, width;
+};
+struct page_column page_host_card_column(unsigned column);
+/* Row-major index in a grid starting at top, or -1 in a gap. */
 int page_host_card_at(unsigned x, unsigned y, unsigned top);
 void page_host_card(struct framebuffer *, unsigned x, unsigned y, unsigned width, const char *title,
                     const char *detail, bool dim);
@@ -100,7 +97,12 @@ void page_host_redraw_region(unsigned x, unsigned y, unsigned width, unsigned he
  * of it selected or, with cursor >= 0, a cursor before that character of it. */
 void page_host_text_field(struct framebuffer *, unsigned x, unsigned y, unsigned width,
                           const char *text, bool selected, int cursor);
-void page_host_network_status(const char *);
+/* Paste the first line into a desktop field, or leave it intact on error.
+ * Capacity includes the terminator. Returns a status message or NULL. */
+const char *page_host_paste_field(char *text, unsigned capacity, unsigned *length,
+                                 unsigned *cursor, bool *all);
+void page_host_network_status(bool addressed);
+void page_host_remote_changed(void);
 void page_host_device_status(bool random_ready, bool storage_ready, bool session_only);
 /* The wall time was set or lost: the header's clock follows. */
 void page_host_clock_status(void);

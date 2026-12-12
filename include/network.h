@@ -4,6 +4,8 @@
 #include "vm.h"
 void network_init(const struct platform_devices *);
 void network_poll(void);
+/* Current IPv4 address for display, or NULL. Uses lwIP's shared text buffer. */
+const char *network_address(void);
 uint64_t network_poll_deadline(uint64_t now);
 /* count words of the stack's randomness for the kernel's own network
  * services, or false, taking none, while it does not hold them and a reserve

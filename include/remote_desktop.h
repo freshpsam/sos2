@@ -6,16 +6,13 @@
 #include "graphics.h"
 #include "user_abi.h"
 
-/* The desktop seen and used from another computer on the same network: a VNC
- * server (RFB 3.8, RFC 6143) on TCP port 5900. It starts automatically
- * with the device's password on the Wi-Fi screen's REMOTE button. The same
- * button turns it off or back on. A viewer that knows the password can take the place of
- * the last.
+/* A VNC server (RFB 3.8, RFC 6143) on TCP port 5900. It starts automatically
+ * with the shared password shown on the Remote screen. A viewer that knows
+ * the password can take the place of the last.
  *
- * VNC's password check is DES, and nothing after it is encrypted: for a
- * network whose computers are trusted. Only addresses on the device's own
- * subnet may connect. */
-enum { REMOTE_DESKTOP_PORT = 5900, REMOTE_PASSWORD_MAX = 8, REMOTE_STATUS_MAX = 64 };
+ * VNC uses DES for authentication and sends the session unencrypted.
+ * All three services accept routed connections. Use trusted networks. */
+enum { REMOTE_DESKTOP_PORT = 5900, REMOTE_PASSWORD_MAX = 8 };
 
 /* desktop: the desktop's composition, XRGB8888 and never turned, which the
  * viewer is shown; the viewer's pointer names its pixels. */
@@ -26,19 +23,16 @@ void remote_desktop_boot(const char *bootargs);
 /* Load/save the device password on the serialized I/O worker. */
 bool remote_desktop_settings_pending(void);
 void remote_desktop_settings_service(void);
-/* Enable or disable the server. Disabling drops the viewer. */
+/* Enable or disable VNC, FTP and Telnet together. */
 bool remote_desktop_set(bool on);
 /* Enabled, including while the password is pending. */
 bool remote_desktop_on(void);
 /* The password, or "" while it is being prepared or the server is off. */
 const char *remote_desktop_password(void);
-/* The desktop's status line while a viewer is connected, with its address;
- * false without one. The address a viewer connects to is in the Wi-Fi
- * screen's status. */
-bool remote_desktop_status(char out[REMOTE_STATUS_MAX]);
-/* A password given in plain text (the file server's) is the password. A
- * wrong one, as a viewer's, holds off the next: for 2 s no viewer connects
- * and the file server checks no password (refusing). */
+/* An authenticated viewer's address, or NULL. Read before the next address lookup. */
+const char *remote_desktop_peer(void);
+/* Check a plain text password (FTP and Telnet). A wrong password holds
+ * off all three servers' next checks for 2 seconds. */
 bool remote_desktop_password_right(const char *given);
 bool remote_desktop_refusing(void);
 /* The pages a viewer holds (its copy of the screen and what it has sent),

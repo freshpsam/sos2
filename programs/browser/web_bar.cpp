@@ -31,13 +31,7 @@ static constexpr Icon copyIcon = {
     "XXXX....X", "...X....X", "...X....X", "...XXXXXX",
 };
 
-// A clipboard and its clip.
-static constexpr Icon pasteIcon = {
-    "...XXX...", "XXXX.XXXX", "X.......X", "X.XXXXX.X", "X.......X",
-    "X.XXXXX.X", "X.......X", "X.XXX...X", "XXXXXXXXX",
-};
-
-static const Icon *const icons[] = {&backIcon, &refreshIcon, &copyIcon, &pasteIcon};
+static const Icon *const icons[] = {&backIcon, &refreshIcon, &copyIcon};
 
 static constexpr int buttonTop(int index) { return barGap + index * (barButton + barGap); }
 
@@ -55,14 +49,13 @@ SideBar::Button SideBar::buttonAt(int x, int y) {
     return Button::None;
 }
 
-// Copy and Paste act where the keyboard would: the focused frame.
+// Copy acts on the focused frame's selection.
 bool SideBar::available(Button button, WebCore::Page &page) {
     RefPtr frame = page.focusController().focusedOrMainFrame();
     switch (button) {
         case Button::Back: return browserCanGoBack();
         case Button::Refresh: return true;
         case Button::Copy: return frame && frame->editor().canCopy();
-        case Button::Paste: return frame && frame->editor().canEdit();
         case Button::None: break;
     }
     return false;
@@ -91,9 +84,9 @@ bool SideBar::route(user_event &event, WebCore::Page &page) {
         if (pressed) return false;
         m_held = false;
         if (m_press == Button::None || buttonAt(event.x, event.y) != m_press) return false;
-        if (m_press == Button::Copy || m_press == Button::Paste) {
+        if (m_press == Button::Copy) {
             if (RefPtr frame = page.focusController().focusedOrMainFrame())
-                frame->editor().command(m_press == Button::Copy ? "Copy"_s : "Paste"_s).execute();
+                frame->editor().command("Copy"_s).execute();
             return false;
         }
         // The page that asked for the keyboard is about to go.

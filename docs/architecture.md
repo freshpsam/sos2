@@ -113,7 +113,7 @@ and linker settings from `sdk/architectures.ini`.
 | `/bin`, `/lib`, `/fonts`, `/certs` | Read-only system resources |
 | `/apps/<id>` in Shell | The project’s editable `src`, `bin` and `data` |
 | `/system`, `/firmware` | The kernel's resources, hidden from programs but Shell |
-| `/data/settings` in Shell | The desktop's Wi-Fi and clock settings, VNC password and battery count |
+| `/data/settings` in Shell | The desktop's Wi-Fi and clock settings, shared remote access password and battery count |
 | `/data` | The program's persistent files |
 | `/tmp` | An anonymous RAM directory private to each process |
 | `/data/www` | The browser's local website, `https://www.sos2.local/` |
@@ -218,9 +218,9 @@ writing boot, commits its first sector last and reads the installation back.
   Ethernet or [USB Wi-Fi](x64.md#dell-optiplex-7050), or the mobile devices'
   Wi-Fi drivers. TCP reports
   segments past a gap with SACK, so a lost Wi-Fi frame costs one resend.
-  Pages only connect; the ports that listen are the
-  [remote desktop](#remote-desktop)'s and its [file server](#file-transfer)'s,
-  while it is on.
+  Pages only make outgoing connections. When remote access is on,
+  [VNC](#remote-desktop), [FTP](#file-transfer) and [Telnet](#telnet)
+  listen for incoming connections.
 - The devices share one Wi-Fi station (`kernel/wifi`), which builds and
   parses 802.11 and runs WPA2/WPA3. The Nexus 5's FullMAC firmware joins by
   itself and reports through the station's FullMAC calls
@@ -419,7 +419,7 @@ Each opens with what it changes.
   does not play. YouTube sees an Android WebView, which needs no attestation:
   its stream protection stops unattested players after about a minute. A
   Chrome identity fails Google's robot check.
-- **Text:** FreeType, HarfBuzz and ICU, with DejaVu and Noto Color Emoji.
+- **Text:** FreeType, HarfBuzz and ICU, with DejaVu Sans, Serif and Sans Mono.
   HarfBuzz shapes text, so it is kerned and ligated as on WPE, icon fonts
   that name their glyphs with ligatures included. A page's own fonts load
   as TrueType, OpenType, WOFF or WOFF2. FreeType unpacks WOFF2 with brotli,
@@ -428,9 +428,9 @@ Each opens with what it changes.
   they follow weight, width, slant, optical size and
   `font-variation-settings`. SOS2 is English only: ICU's data keeps English
   (`tools/build_native_runtime.py`), DejaVu keeps upright Latin, Greek and
-  common symbols (WebKit slants them for italics), and the emoji font drops
-  flags (`tools/browser_fonts.py`). Other scripts draw only in a page's own
-  fonts. Chinese, Japanese and Korean legacy encodings still decode, and
+  common symbols (`tools/browser_fonts.py`). WebKit slants the upright faces
+  for italics. Pages need to supply their own fonts for color emoji and
+  other scripts. Chinese, Japanese and Korean legacy encodings still decode, and
   ISO-8859-16, which ICU's data lacks, decodes from WebKit's own table.
 - **Size** matters most on the Nexus 5 with its 22 MiB boot partition.
   The engine uses position-dependent code and defaults to `-O2`. On ARM32
@@ -473,27 +473,31 @@ Each opens with what it changes.
 
 | Screen | Top bar |
 | --- | --- |
-| Desktop | SOS2, **WI-FI**, the status lines, the UTC time and the battery |
-| Wi-Fi | SOS2, **Home**, the time and the battery |
+| Desktop | SOS2 when space allows, **WI-FI**, **REMOTE**, **UPDATE**, status, UTC time and battery |
+| Wi-Fi or Remote | SOS2, **Home**, the time and the battery |
 | Page or app | **Close**, **Home**, the title, the time and the battery |
 
-- Under its top bar the desktop has the address field with **OPEN**, the
-  open pages as cards, the system programs' buttons **SHELL** and **UPDATE**,
-  and along the bottom the dock, a band with the apps. A green
-  bar under a button or a dock icon marks a program that is running.
-- The status lines, in small type beside **WI-FI**, tell the storage
-  (persistent or a RAM session) and the remote desktop's viewer while one is
-  connected, then in green what does not work and the answer to the last
-  action. Of more than three, the last three show.
-- The desktop, Wi-Fi and Update share the layout and button drawing in
-  `include/desktop_ui.h`. Side margins are 16 pixels. Controls are 36 pixels
-  high, with 6 pixels between controls and 12 between groups. Buttons are
-  104 pixels wide or 214 for a wide button. Update shows the running and
+- Browser pages and nearby Wi-Fi networks use two columns at every screen
+  width. The desktop shows six browser cards per page in three rows below
+  the address field and **OPEN**. Each Shell dock page shows up to nine
+  numbered sessions followed by **+** to start another. The app dock holds ten
+  projects per page. A green bar marks running programs, including **UPDATE**.
+- The browser list, both docks and nearby Wi-Fi networks each have their
+  own `<` and `>` buttons. The buttons are 36 pixels wide and span the full
+  height of the card grid or dock. They dim at the ends of the list.
+  A vertical drag or mouse wheel over the browser cards also turns the page.
+- The top bar reserves at least 35 small characters for each status line.
+  On narrow displays the SOS2 label disappears and the buttons shrink as
+  needed. The last three lines show storage, warnings and action results.
+- The desktop, Wi-Fi, Remote and Update share the layout and button drawing in
+  `include/desktop_ui.h`. Side margins are 16 pixels. Standard controls are
+  36 pixels high, with 6 pixels between controls and 12 between groups. Standard
+  buttons span 104 pixels and wide ones 214. Update shows the running and
   available releases to the left of its actions. The progress bar and
   status message span both columns.
-- A web page has a side bar on the left, 48 pixels wide, with four square
-  buttons: Back, dim when there is nowhere to go back to, Refresh, Copy, dim
-  while nothing is selected, and Paste, dim outside a field. The browser
+- A web page has a side bar on the left, 48 pixels wide, with three square
+  buttons for Back, Refresh and Copy. Back dims when there is nowhere to go
+  back to. Copy dims while nothing is selected. The browser
   program draws the bar into its surface and takes its taps
   (`programs/browser/web_bar.h`); the kernel knows nothing of it, and of a
   page's history only the address shown. The page lays out to the bar's
@@ -504,23 +508,29 @@ Each opens with what it changes.
 - **Home**, or a Home key (Alt+Home in QEMU), shows the desktop. Nothing
   handles a Back key: Back is a button where there is somewhere to go back
   to, in a web page's side bar and on a Wi-Fi network's page.
-- The touch keyboard leaves 218 rows of the surface in view.
+- The touch keyboard leaves 218 rows of the surface in view. Paste sits
+  beside Hide and dims when the clipboard is empty. It sends one Ctrl+V
+  press and release to the focused program or desktop field. The address
+  and Wi-Fi password fields accept the first line of printable ASCII and
+  leave the field unchanged if the line is invalid or too long.
 - Dragging scrolls; a move of up to six pixels is a tap. A finger held still
   on a page for half a second selects the word under it, and moving it then
   extends the selection by words; its release clicks nothing. A double tap
   selects a word, a triple tap its paragraph. On the phones, buttons and keys
   give a 15 ms buzz (`kernel/protection/haptics.c`).
-- Copy and Paste, in the side bar or as Ctrl+C and Ctrl+V, use the system's
-  clipboard: UTF-8 text that pages and apps share (`SYS_CLIPBOARD_WRITE` and
-  `SYS_CLIPBOARD_READ`); other types stay in the page. A page's script may
-  write it (the Async Clipboard API) but not read it, as when Safari's paste
-  prompt is dismissed.
+- The browser's Copy button and Ctrl+C write the selection to the system
+  clipboard. Pages and native apps share UTF-8 text through
+  `SYS_CLIPBOARD_WRITE` and `SYS_CLIPBOARD_READ`. Other types stay in the
+  page. A page's script can write text through the Async Clipboard API.
+  WebKit denies direct script reads and handles user-initiated paste in
+  the focused field.
 - Pages get touchstart, touchmove and touchend as from a phone's browser,
   then a tap's mouse events and click (`programs/browser/web_input.cpp`).
   Cancelling touchstart, or touchmove before the drag scrolls, keeps it from
   scrolling; cancelling touchstart or touchend drops the click.
-- Top bar, keyboard and desktop input, Wi-Fi passwords included, never
-  reaches a page.
+- Taps on the top bar, keyboard and desktop stay in the system UI.
+  A page receives key events only while it has focus. Input for desktop
+  fields, including Wi-Fi passwords, stays on the desktop.
 - USB keyboards, mice and gamepads work on every device
   (`kernel/usb/hid.c`): on a PC's xHCI ports, on the phones through a
   micro-USB OTG adapter (their ChipIdea controllers as EHCI hosts,
@@ -533,13 +543,22 @@ Each opens with what it changes.
 
 ## Remote desktop
 
-SOS2 starts its VNC server at boot (`kernel/net/remote_desktop.c`, RFB 3.8 on
-TCP port 5900). A viewer on the same network connects with the address and
-the password the Wi-Fi screen shows: the password is the label of the button
-left of **SCAN NETWORKS** (**VNC WAIT** while it is being prepared). Tapping
-it turns the server and its [file transfer](#file-transfer) off for this
-boot; **REMOTE** turns both back on. A status line on the desktop names the
-connected viewer.
+SOS2 starts VNC, [FTP](#file-transfer) and [Telnet](#telnet) at boot.
+Open **REMOTE** on the desktop to see their shared IP address and password,
+each service's ports and the addresses of connected clients. **TURN OFF**
+disconnects everyone and disables all three services for this boot.
+**TURN ON** starts them again.
+
+All three services accept connections from any IPv4 client that can reach
+the device, including clients on other subnets. Limit access to trusted
+networks with your router or firewall. Keep these ports off the public internet.
+VNC uses DES for authentication and sends the session unencrypted. FTP and
+Telnet send the password in plain text. A wrong password on any of
+the services pauses new password checks on all three for two seconds.
+
+One VNC viewer, four FTP clients and one Telnet Shell can use the same
+device at once. The VNC server (`kernel/net/remote_desktop.c`, RFB 3.8 on
+TCP port 5900) replaces the active viewer when another authenticates.
 
 - The viewer's mouse button is a finger and its wheel scrolls. It sends
   characters, which become the US layout's keys.
@@ -548,12 +567,6 @@ connected viewer.
   on later boots (`/data/settings/vnc` in Shell, which shows each volume from
   its root); a RAM session keeps them
   until shutdown.
-- One viewer at a time: a new one that knows the password takes the place
-  of the last. Only addresses on the device's own subnet connect, and after
-  a wrong password, a viewer's or an FTP client's, none is checked for 2 s.
-- VNC's password check is DES and nothing after it is encrypted, nor is
-  anything of FTP's (AUTH TLS is refused): for a network whose computers are
-  trusted.
 - The kernel keeps a copy of what the viewer has, 1.6 MiB at 16:9 while one
   is connected, and sends the 16-pixel tiles that differ from it, where the
   display's damage says to look, at most 64 a loop turn. A page's scroll goes
@@ -563,13 +576,19 @@ connected viewer.
   the screen is off the viewer's input goes nowhere, and the phones and the
   tablet drop the viewer, as their Wi-Fi leaves the network in standby. In
   v86 no viewer reaches it: its network card ends at a proxy.
-- In QEMU, `RUN_ARGS='--remote-port 5900'` forwards port 5900 on localhost
-  to the guest for `make run`, `make x64-run` and `make x86-run`, and
-  `--files-port 2121` port 2121 to the file server's port 21, with its data
-  ports 40000-40003 at the same numbers. `make run` and `make x86-run` also
-  take `RUN_ARGS='--remote PASSWORD'`, for an unattended session: it sets the
-  password for that boot (`sos2.remote=PASSWORD`) and forwards ports 5900
-  and 2121.
+
+For QEMU, pass one or more options in `RUN_ARGS` to `make run`,
+`make x64-run` or `make x86-run`. Each forward listens only on localhost.
+
+| Option | Service in the guest |
+| --- | --- |
+| `--remote-port 5900` | VNC on port 5900 |
+| `--files-port 2121` | FTP on port 21, with data ports 40000–40003 unchanged |
+| `--telnet-port 2323` | Shell on port 23, reached with `telnet 127.0.0.1 2323` |
+
+`make run` and `make x86-run` also accept `RUN_ARGS='--remote PASSWORD'`.
+This sets a password for that boot (`sos2.remote=PASSWORD`) and enables
+all three forwards with the host ports above unless overridden.
 
 ### File transfer
 
@@ -584,8 +603,9 @@ name: `ftp://ADDRESS/` in a client such as FileZilla, or
   `/tmp` nor the browser session has a global path.
 - Up to four clients at a time, each with one transfer. Transfers are
   binary (TYPE A sends the bytes unchanged). Passive mode listens on port
-  40000 plus the session's number (40000-40003); active mode connects only
-  to the client's own address. REST resumes uploads and downloads, APPE
+  40000 plus the session's number (40000-40003). In both passive and
+  active mode, the data connection must use the same client IP address
+  as the control connection. REST resumes uploads and downloads, APPE
   appends, and ABOR stops a transfer.
 - The file work runs 32 KiB at a time on the service worker, between pages'
   file calls, so a transfer never holds them up for long. A logged-in client
@@ -593,6 +613,28 @@ name: `ftp://ADDRESS/` in a client such as FileZilla, or
 - A client is dropped after 60 s without logging in, after 10 minutes idle,
   and as a viewer is: when the network or the remote desktop goes off, and
   in standby on the phones and the tablet.
+
+### Telnet
+
+Run `telnet ADDRESS` and enter the password at the prompt. The server
+(`kernel/net/telnet.c`, TCP port 23) runs a separate [Shell](manual.md#shell)
+with its own working directory and private `/tmp`. It has the same access
+to persistent files as the desktop Shell, including app binaries and
+system settings. You can edit and build projects while someone uses the
+desktop. Launch built apps from the dock.
+
+- The Telnet Shell is separate from the desktop's Shell dock. Its client
+  appears on **REMOTE**. The server refuses a second connection while the
+  first is open, including during login.
+- Use an 80×24 ANSI terminal. The server handles [Telnet](https://www.rfc-editor.org/rfc/rfc854.html)
+  with [server echo](https://www.rfc-editor.org/rfc/rfc857.html) and asks
+  clients to [disable flow control](https://www.rfc-editor.org/rfc/rfc1372.html)
+  so **Ctrl+S** and **Ctrl+Q** reach the editor. Disable software flow control
+  in your client if it intercepts those keys. The session is text only.
+- Type `quit` or press Ctrl+D at the Shell prompt to disconnect.
+  Login expires after 60 seconds. The session ends after ten minutes
+  without input, on disconnect, or when the network or remote access
+  turns off. Unsaved edits are lost.
 
 ## Video
 
@@ -603,8 +645,8 @@ name: `ftp://ADDRESS/` in a client such as FileZilla, or
   source buffer keeps at most 64 MiB (24 MiB on ARM32).
 - A media file as a video or audio element's source plays too: MP4, WebM,
   Ogg, MP3, AAC, FLAC or WAV, with H.264, VP8 or VP9 video and AAC, MP3,
-  Opus, Vorbis, FLAC or PCM sound. ARM32 decodes no VP8 or VP9, which the
-  phones' boot partitions have no room for. FFmpeg's demuxers read a file
+  Opus, Vorbis, FLAC or PCM sound. The ARM32 build omits VP8 and VP9 to
+  keep the boot image small. FFmpeg's demuxers read a file
   from a cache of 64 KiB blocks that WebCore's loader fills ahead of them,
   with range requests where playback jumps, so that a long file is never
   held whole (`MediaFileSOS2.cpp`).
@@ -647,9 +689,8 @@ name: `ftp://ADDRESS/` in a client such as FileZilla, or
   (`tools/browser/native-port/Source/WebCore/platform/audio/sos2`). A
   context opens its stream only while it is heard and keeps time without
   it. `decodeAudioData()` reads what media files carry, and the analyser's
-  and convolver's transforms are FFmpeg's. ARM32 leaves out the HRTF
-  panner's impulse responses, for the Nexus 5's room: there an HRTF panner
-  is silent.
+  and convolver's transforms are FFmpeg's. The HRTF panner is silent on
+  ARM32 because the compact build omits its impulse responses.
 
 | Machine | Output | Driver |
 | --- | --- | --- |
@@ -670,14 +711,15 @@ device out, and `'--audio wav:FILE'` records it.
 
 `make fetch` retrieves the pinned TinyCC source. `make engine` builds
 `/bin/shell` and the target's read-only headers and runtimes under `/lib/tcc`
-(`tools/build_native_shell.py`). Shell has the same filesystem view as
-the file server. It starts in `/data/shell` and handles file commands,
+(`tools/build_native_shell.py`). Each Shell starts in `/data/shell` and
+has its own `/tmp`. It can edit project files, including the contents of
+`/apps/<id>/bin`, which FTP exposes read-only. Shell handles file commands,
 editing, C compilation and the Rabbit prompt in one process. The system
 update carries the executable and headers. See [Shell commands](manual.md#shell).
 
 ## Native apps
 
-Each project has a directory in `/apps` named by its ID. `new ID` creates
+Each project has a directory in `/apps` named by its ID. `create ID` creates
 empty `bin` and `data` folders and a `src` folder containing only `app.json`
 with the display name and icon. `build ID` looks for exactly one of
 `src/main.c` and `src/main.ra` and produces a static ELF for the current CPU.
@@ -692,9 +734,11 @@ when it is copied. The three lines of `launcher` contain the filename
 to both. The file server has read-only access to the build.
 
 The [dock](manual.md#building-and-installing) lists every project directory
-with a valid ID, sorted by ID, ten per page. Narrow `<` and `>` buttons
-flank the app tiles when there is more than one page. The gaps and tile
-widths adjust to the screen. The unavailable direction is dimmed.
+with a valid ID, sorted by ID, ten per page. The dock always reserves ten
+slots between the narrow `<` and `>` buttons, even when empty. Both docks
+use the same tile widths. The gaps narrow from six pixels to as little as
+four on the smallest screens to fit ten 48-pixel icons. Each button dims
+when there is no page in that direction.
 File changes refresh the affected entries. The kernel checks the launcher,
 ABI, hash and ELF before enabling an icon and checks the program again on
 launch. A missing or invalid build leaves a muted icon that ignores taps.

@@ -12,7 +12,8 @@ extern "C" {
 #endif
 /* The surface's width in pixels, USER_SURFACE_WIDTH_MIN to
  * USER_SURFACE_WIDTH_MAX, the same for the whole boot; its height is
- * USER_SURFACE_HEIGHT. Read from the start block: no call. */
+ * USER_SURFACE_HEIGHT. Both are zero in the Telnet Shell. Read from the
+ * start block without a system call. */
 unsigned sos2_surface_width(void);
 /* Shows pixels, the whole surface's (width * USER_SURFACE_HEIGHT of them,
  * 0xXXrrggbb, the top byte ignored). With rectangles (USER_SURFACE_RECT_MAX at most) only those
@@ -31,6 +32,9 @@ int sos2_surface_multitouch(int wanted);
  * microseconds (USER_THREAD_WAIT_FOREVER: until one arrives). A new process
  * finds a surface event waiting. */
 int sos2_event_read(struct user_event *events, unsigned count, uint32_t timeout_us);
+/* Paste on the touch keyboard sends Ctrl+V. Read up to size bytes of UTF-8
+ * text. The result is the whole clipboard length, which may be larger. */
+int sos2_clipboard_read(char *buffer, size_t size);
 /* A short buzz of the phone's vibrator, for a finger landing on one of the
  * app's own buttons: once for each press the app was sent (four at most
  * wait), until 250 ms after the latest. -EAGAIN when no press waits for it. */

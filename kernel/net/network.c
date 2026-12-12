@@ -3,6 +3,7 @@
 #include "network_time.h"
 #include "file_server.h"
 #include "remote_desktop.h"
+#include "telnet.h"
 #include "page_host.h"
 #include "wifi_setup.h"
 #include "net_device.h"
@@ -230,17 +231,12 @@ void network_listen(struct tcp_pcb **listener, bool on, u16_t port, tcp_accept_f
     tcp_accept(*listener, accept);
 }
 
-bool network_admit(struct tcp_pcb *pcb) {
-    const struct netif *interface = netif_default;
-    if (!interface || !ip4_addr_net_eq(ip_2_ip4(&pcb->remote_ip), netif_ip4_addr(interface),
-                                       netif_ip4_netmask(interface)))
-        return false;
+void network_configure_client(struct tcp_pcb *pcb) {
     tcp_nagle_disable(pcb);
     ip_set_option(pcb, SOF_KEEPALIVE);
     pcb->keep_idle = KEEPALIVE_IDLE_MS;
     pcb->keep_intvl = KEEPALIVE_INTERVAL_MS;
     pcb->keep_cnt = KEEPALIVE_COUNT;
-    return true;
 }
 
 void network_detach(struct tcp_pcb *pcb) {
@@ -399,6 +395,10 @@ uint64_t network_poll_deadline(uint64_t now) {
     return device.online() ? now + 2000 : UINT64_MAX;
 }
 
+const char *network_address(void) {
+    return shown_address ? ip4addr_ntoa(netif_ip4_addr(&interface)) : 0;
+}
+
 void network_poll(void) {
     poll_us = loop_time_us();
     poll_ms = (u32_t)(poll_us / 1000);
@@ -406,7 +406,7 @@ void network_poll(void) {
     uint32_t address = addressed() ? ip4_addr_get_u32(netif_ip4_addr(&interface)) : 0;
     if (address != shown_address) {
         shown_address = address;
-        page_host_network_status(address ? ip4addr_ntoa(netif_ip4_addr(&interface)) : 0);
+        page_host_network_status(address != 0);
     }
     if (!device.online() && !started) {
         network_time_poll(false, poll_us);
@@ -457,9 +457,11 @@ void network_poll(void) {
         }
     }
     sys_check_timeouts();
-    network_time_poll(addressed() && !random_failed, poll_us);
-    remote_desktop_poll(poll_us, addressed() && !random_failed);
-    file_server_poll(addressed() && !random_failed);
+    bool ready = addressed() && !random_failed;
+    network_time_poll(ready, poll_us);
+    remote_desktop_poll(poll_us, ready);
+    file_server_poll(ready);
+    telnet_poll(poll_us, ready);
     for (unsigned i = 0; i < SOCKET_COUNT; ++i) {
         struct connection *c = &connections[i];
         if (!c->handle) continue;

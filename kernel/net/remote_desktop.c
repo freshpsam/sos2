@@ -1,7 +1,9 @@
 #include "remote_desktop.h"
+#include "telnet.h"
 #include "des.h"
 #include "display.h"
 #include "fdt.h"
+#include "file_server.h"
 #include "fs.h"
 #include "network.h"
 #include "network_server.h"
@@ -50,9 +52,7 @@ enum {
     SCROLLS = 4,
     HANDSHAKE_US = 10000000,
     PASSWORD_RETRY_US = 30000000,
-    /* After a wrong password, a viewer's or the file server's, no viewer
-     * connects and no password is checked for this long: 27^8 passwords, a
-     * guess every two seconds. */
+    /* VNC, FTP and Telnet share a delay after a wrong password. */
     REFUSAL_US = 2000000
 };
 
@@ -144,7 +144,6 @@ static struct {
 
 static const uint8_t native_format[16] = {32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0};
 
-/* A wrong password, a viewer's or the file server's. */
 static void refuse(void) { state.refused_until = loop_time_us() + REFUSAL_US; }
 
 static unsigned get16(const uint8_t *p) { return (unsigned)p[0] << 8 | p[1]; }
@@ -799,16 +798,15 @@ static void lost(void *argument, err_t error) {
     c->failed = true;
 }
 
-/* A connection, taken from the device's own subnet while a place is free
- * and no wrong password is being sat out; lwIP aborts one refused. */
+/* Take a connection while a place is free and the login delay has expired. */
 static err_t accepted(void *argument, struct tcp_pcb *pcb, err_t error) {
     (void)argument;
     if (error != ERR_OK || !pcb) return ERR_VAL;
     struct client *c = 0;
     for (unsigned i = 0; i < CLIENTS && !c; ++i)
         if (state.clients[i].phase == FREE) c = &state.clients[i];
-    if (!remote_desktop_password()[0] || !c || remote_desktop_refusing() || !network_admit(pcb))
-        return ERR_MEM;
+    if (!remote_desktop_password()[0] || !c || remote_desktop_refusing()) return ERR_MEM;
+    network_configure_client(pcb);
     c->pcb = pcb;
     c->phase = VERSION;
     c->failed = false;
@@ -866,7 +864,7 @@ void remote_desktop_settings_service(void) {
         goto retry;
     }
     state.password_state = PASSWORD_READY;
-    page_host_redraw();
+    page_host_remote_changed();
     return;
 
 retry:
@@ -878,18 +876,17 @@ void remote_desktop_poll(uint64_t now, bool addressed) {
     state.now = now;
     if (state.on && state.password_state == GENERATE_PASSWORD && generate_password()) {
         state.password_state = fs_persistent_ready() ? SAVE_PASSWORD : PASSWORD_READY;
-        if (state.password_state == PASSWORD_READY) page_host_redraw();
+        if (state.password_state == PASSWORD_READY) page_host_remote_changed();
     }
-    bool enabled = remote_desktop_password()[0] != 0;
+    bool enabled = addressed && remote_desktop_password()[0];
     network_listen(&state.listener, enabled, REMOTE_DESKTOP_PORT, accepted, 0);
     for (unsigned i = 0; i < CLIENTS; ++i) {
         struct client *c = &state.clients[i];
         if (c->phase == FREE) continue;
         bool waited = c != state.viewer && now >= c->deadline;
-        for (unsigned n = 0; n < STEP_MESSAGES && enabled && addressed && !waited &&
-                             !c->failed && message(c);
+        for (unsigned n = 0; n < STEP_MESSAGES && enabled && !waited && !c->failed && message(c);
              ++n) { }
-        if (!enabled || !addressed || waited || c->failed) drop(c);
+        if (!enabled || waited || c->failed) drop(c);
     }
     if (state.viewer) {
         flush();
@@ -898,33 +895,22 @@ void remote_desktop_poll(uint64_t now, bool addressed) {
             flush();
         }
     }
-    /* The desktop's status line tells the viewer's address. */
+    /* Update the Remote screen when the viewer changes. */
     if (state.peer.addr != state.shown_peer.addr) {
         state.shown_peer = state.peer;
-        if (state.on) page_host_redraw();
+        if (state.on) page_host_remote_changed();
     }
 }
 
 /* Turning on and off; the poll opens and closes the port and drops the
  * viewer, who may be the one pressing the button. */
 
-static char *address_text(char *out, const ip4_addr_t *address) {
-    for (unsigned i = 0; i < 4; ++i) {
-        out = decimal(out, ip4_addr_get_byte(address, i));
-        if (i < 3) *out++ = '.';
-    }
-    *out = 0;
-    return out;
-}
-
 const char *remote_desktop_password(void) {
     return state.on && state.password_state == PASSWORD_READY ? state.password : "";
 }
 
-bool remote_desktop_status(char out[REMOTE_STATUS_MAX]) {
-    if (!state.on || ip4_addr_isany_val(state.shown_peer)) return false;
-    address_text(stpcpy(out, "REMOTE IN USE FROM "), &state.shown_peer);
-    return true;
+const char *remote_desktop_peer(void) {
+    return state.on && state.shown_peer.addr ? ip4addr_ntoa(&state.shown_peer) : 0;
 }
 
 bool remote_desktop_refusing(void) { return loop_time_us() < state.refused_until; }
@@ -945,6 +931,8 @@ bool remote_desktop_set(bool on) {
     if (!on) {
         /* The poll owns the close. A quick off/on still ends these sessions. */
         for (unsigned i = 0; i < CLIENTS; ++i) state.clients[i].failed = true;
+        file_server_disconnect();
+        telnet_disconnect();
     }
     state.on = on;
     return true;
@@ -959,7 +947,7 @@ void remote_desktop_boot(const char *bootargs) {
         state.password_state = fs_persistent_ready() ? LOAD_PASSWORD : GENERATE_PASSWORD;
     }
     state.on = true;
-    page_host_redraw();
+    page_host_remote_changed();
 }
 
 void remote_desktop_init(const struct framebuffer *desktop) {

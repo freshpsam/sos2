@@ -2,7 +2,7 @@
 #define SOS2_DESKTOP_UI_H
 #include "gfx.h"
 
-/* Shared by the desktop, Wi-Fi and Update. A wide button spans two
+/* Shared by the desktop, Wi-Fi, Remote and Update. A wide button spans two
  * ordinary buttons and their gap. Groups are a full space apart.
  * Text starts at the margin or one inset inside a field or card. */
 enum {
@@ -18,6 +18,7 @@ enum {
 
 enum {
     DESKTOP_BACKGROUND = 0x17232c,
+    DESKTOP_PANEL = 0x0f181d,
     DESKTOP_TEXT = 0xf1f5f6,
     DESKTOP_MUTED = 0xb9c9d0,
     DESKTOP_BUTTON = 0x31515c,

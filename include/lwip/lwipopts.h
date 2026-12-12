@@ -43,17 +43,17 @@ int network_test_name(const char *name, __SIZE_TYPE__ length, struct ip4_addr *a
  * runs lwIP, and no device reads its buffers (frames are copied). */
 #define LWIP_DECLARE_MEMORY_ALIGNED(variable_name, size) \
     u8_t variable_name[LWIP_MEM_ALIGN_BUFFER(size)] __attribute__((section(".cpu_private")))
-/* The listeners are the remote desktop's port (kernel/net/remote_desktop.c)
- * and the file server's, with a data port for each of its four sessions
+/* The listeners are the remote desktop, Telnet and the file server,
+ * with a data port for each of its four sessions
  * (kernel/net/file_server.c): pages only connect. Their connections say when
  * they are to be given up as lost (keep_idle), and their ports open again
  * while closed ones still wait out their two minutes (SOF_REUSEADDR). The
  * connections: the pages' sockets (16), the viewer and one more, and four
- * sessions with a data connection each, with room for closing ones. */
+ * sessions with a data connection each, one terminal and room for closing ones. */
 #define LWIP_TCP_KEEPALIVE      1
 #define SO_REUSE                1
 #define MEMP_NUM_TCP_PCB        32
-#define MEMP_NUM_TCP_PCB_LISTEN 6
+#define MEMP_NUM_TCP_PCB_LISTEN 7
 #define MEMP_NUM_TCP_SEG        512
 #define MEMP_NUM_UDP_PCB        20
 #define PBUF_POOL_SIZE          512

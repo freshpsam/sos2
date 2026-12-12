@@ -68,31 +68,35 @@ def kernel_numbers(header, prefix):
     text = (ROOT / "include" / header).read_text()
     return {name: int(number) for name, number in re.findall(rf"\b{prefix}_(\w+) = (\d+)", text)}
 
-# The remote desktop's VNC port and the file server's FTP ports in SOS2, and
-# the ports of this computer that reach the two with --remote.
+# Guest ports and their localhost defaults with --remote.
 REMOTE_DESKTOP = kernel_numbers("remote_desktop.h", "REMOTE_DESKTOP")
 FILE_SERVER = kernel_numbers("file_server.h", "FILE_SERVER")
+TELNET = kernel_numbers("telnet.h", "TELNET")
 FILE_SERVER_DATA_PORTS = range(FILE_SERVER["DATA_PORT"], FILE_SERVER["DATA_PORT"] + FILE_SERVER["SESSIONS"])
 REMOTE_PORT = REMOTE_DESKTOP["PORT"]
 FILES_PORT = 2121
+TELNET_PORT = 2323
 
-def network(remote=None, remote_port=None, files_port=None):
-    """QEMU's user network; remote_port: that port of this computer, for this
-    computer alone, reaches SOS2's remote desktop; files_port likewise its
-    file server, whose data ports the same ports of this computer reach. With
-    remote, a boot password, they are REMOTE_PORT and FILES_PORT unless
-    given."""
+def network(remote=None, remote_port=None, files_port=None, telnet_port=None):
+    """Forward selected services to localhost. A boot password enables all
+    three by default. FTP data ports keep the guest port numbers."""
     if remote is not None:
         remote_port = REMOTE_PORT if remote_port is None else remote_port
         files_port = FILES_PORT if files_port is None else files_port
-    for option, port in (("--remote-port", remote_port), ("--files-port", files_port)):
-        if port is not None and not 1024 <= port <= 65535:
+        telnet_port = TELNET_PORT if telnet_port is None else telnet_port
+    ports = []
+    for option, port, guest in (("--remote-port", remote_port, REMOTE_DESKTOP["PORT"]),
+                                ("--files-port", files_port, FILE_SERVER["PORT"]),
+                                ("--telnet-port", telnet_port, TELNET["PORT"])):
+        if port is None:
+            continue
+        if not 1024 <= port <= 65535:
             raise ValueError(f"{option}: 1024-65535")
-    forward = f",hostfwd=tcp:127.0.0.1:{remote_port}-:{REMOTE_DESKTOP['PORT']}" if remote_port else ""
+        ports.append((port, guest))
     if files_port:
-        forward += f",hostfwd=tcp:127.0.0.1:{files_port}-:{FILE_SERVER['PORT']}" + \
-            "".join(f",hostfwd=tcp:127.0.0.1:{port}-:{port}" for port in FILE_SERVER_DATA_PORTS)
-    return "user,id=sos2net" + forward
+        ports.extend((port, port) for port in FILE_SERVER_DATA_PORTS)
+    return "user,id=sos2net" + "".join(
+        f",hostfwd=tcp:127.0.0.1:{host}-:{guest}" for host, guest in ports)
 
 def remote_password(remote):
     """--remote's password, as the kernel takes it
@@ -111,7 +115,7 @@ def screen_size(screen):
     return int(width), int(height)
 
 def pc_command(disk, display="gtk", cpus=4, audio=None, accel=None, pointer="tablet", screen=None,
-               nic="e1000e", remote_port=None, files_port=None):
+               nic="e1000e", remote_port=None, files_port=None, telnet_port=None):
     """Boot q35 from its onboard AHCI controller. OVMF stores variables
     beside the disk. Use a GOP framebuffer, USB keyboard and pointer on
     xHCI, Intel networking and optional HD Audio."""
@@ -137,7 +141,8 @@ def pc_command(disk, display="gtk", cpus=4, audio=None, accel=None, pointer="tab
            "-drive", f"if=none,id=sata,format=raw,file={path(disk)}",
            "-device", "ide-hd,bus=ide.0,drive=sata,bootindex=0",
            "-device", "usb-kbd,bus=xhci.0", "-device", f"usb-{pointer},bus=xhci.0",
-           "-netdev", network(None, remote_port, files_port), "-device", f"{nic},netdev=sos2net,mac=52:54:00:53:4f:53"]
+           "-netdev", network(None, remote_port, files_port, telnet_port),
+           "-device", f"{nic},netdev=sos2net,mac=52:54:00:53:4f:53"]
     if audio != "none":
         options = f"{backend},id=sos2audio,out.frequency=48000"
         if wav:
@@ -152,7 +157,7 @@ V86_INITRD = 64 << 20
 RAMDISK_FIELDS = 0x218
 
 def bios_command(kernel, initrd, display="gtk", cpus=1, accel=None, disk=None, remote=None,
-                 remote_port=None, files_port=None, *, kernel_copy):
+                 remote_port=None, files_port=None, telnet_port=None, *, kernel_copy):
     """A BIOS-era PC as v86 emulates one, started as v86 starts a bzImage:
     QEMU's i440fx PC, whose SeaBIOS runs the bzImage's real-mode setup; the
     initrd at 64 MiB, where v86 puts it (QEMU's own choice would be the top of
@@ -163,8 +168,7 @@ def bios_command(kernel, initrd, display="gtk", cpus=1, accel=None, disk=None, r
     or a copy), as the primary IDE channel's first disk, where v86 puts its
     hard disk image. remote: an optional boot password for the remote
     desktop, added to that copy's command line (tools/package_v86.py wrote
-    it into the bzImage, as v86 gives none), and reached at remote_port (5900
-    unless given), the file server at files_port (2121 unless given)."""
+    it into the bzImage, as v86 gives none). See network for forwarding."""
     accel = accel or ("kvm" if kvm_usable() else "tcg")
     if not 1 <= cpus <= 8:
         raise ValueError("CPU count must be between 1 and 8")
@@ -185,15 +189,15 @@ def bios_command(kernel, initrd, display="gtk", cpus=1, accel=None, disk=None, r
             "-cpu", x86_cpu(accel), "-accel", accel, "-smp", str(cpus), "-m", "2G", "-nodefaults",
             "-vga", "std", "-display", display, "-serial", "none", "-monitor", "none",
             "-kernel", kernel_path, "-device", f"loader,file={path(initrd)},addr={V86_INITRD:#x},force-raw=on",
-            "-netdev", network(remote, remote_port, files_port), "-device", "ne2k_pci,netdev=sos2net,mac=52:54:00:53:4f:53"] + \
+            "-netdev", network(remote, remote_port, files_port, telnet_port),
+            "-device", "ne2k_pci,netdev=sos2net,mac=52:54:00:53:4f:53"] + \
         (["-drive", f"file={path(disk)},if=ide,index=0,format=raw"] if disk else [])
 
 def command(display="gtk", bundle=None, disk=None, ram_only=False, cpus=4, arch="arm32",
             jsc=None, audio=None, accel=None, screen=None, boot=(), remote=None, remote_port=None,
-            files_port=None):
-    """QEMU's command line; boot: more sos2.* boot arguments, such as sos2.open= (tools/wpt.py); remote supplies a boot password for
-    the remote desktop and forwards remote_port (5900 unless given) and the
-    file server's files_port (2121 unless given)."""
+            files_port=None, telnet_port=None):
+    """Build QEMU's command line with extra sos2.* boot arguments and
+    optional remote access. See network for forwarding."""
     variable, binary, cpu, limit, memory = MACHINES[arch]
     x64 = arch == "x64"
     accel = accel or ("kvm" if x64 and kvm_usable() else "tcg")
@@ -224,7 +228,8 @@ def command(display="gtk", bundle=None, disk=None, ram_only=False, cpus=4, arch=
            "-kernel", str(kernel),
            "-display", display, "-serial", "none", "-monitor", "none",
            "-nic", "none", "-global", "virtio-mmio.force-legacy=false",
-           "-netdev",network(remote, remote_port, files_port),"-device","virtio-net-device,netdev=sos2net,id=sos2net,mac=52:54:00:53:4f:53"]
+           "-netdev",network(remote, remote_port, files_port, telnet_port),
+           "-device","virtio-net-device,netdev=sos2net,id=sos2net,mac=52:54:00:53:4f:53"]
     width, height = screen_size(screen or "1280x720")
     cmd += ["-device", f"virtio-gpu-device,id=sos2gpu,xres={width},yres={height},max_outputs=1"]
     cmd += ["-device", "virtio-tablet-device", "-device", "virtio-keyboard-device"]
@@ -293,9 +298,8 @@ def main():
                              "or sdl; wav:FILE records it; none has no sound device, so pages play silently "
                              "as on the phone and the tablet (default: pa or pipewire when one runs, else none)")
     parser.add_argument("--remote", metavar="PASSWORD",
-                        help="use this VNC and FTP password of 1-8 characters at boot and forward both servers "
-                             "to localhost (--remote-port, --files-port). The desktop shows the device's saved or "
-                             "generated password")
+                        help="use this VNC, FTP and Telnet password of 1-8 characters for this boot "
+                             "and forward all three services to localhost")
     parser.add_argument("--remote-port", type=int, metavar="PORT",
                         help="this computer's port that reaches SOS2's remote desktop, for this computer alone "
                              "(default: 5900 with --remote, else none)")
@@ -303,6 +307,9 @@ def main():
                         help="this computer's port that reaches SOS2's file server (FTP), for this computer alone, "
                              f"with its data ports {FILE_SERVER_DATA_PORTS[0]}-{FILE_SERVER_DATA_PORTS[-1]} at the "
                              "same numbers (default: 2121 with --remote, else none)")
+    parser.add_argument("--telnet-port", type=int, metavar="PORT",
+                        help="localhost port for the SOS2 Shell over Telnet "
+                             "(default: 2323 with --remote, else none)")
     parser.add_argument("--bundle", type=Path, help="read-only resource image: loaded at 0x50000000 on arm32, the "
                                                     "initrd on arm64, x64 and --machine bios (raw or "
                                                     "SORZ-compressed)")
@@ -324,7 +331,8 @@ def main():
                 parser.error("--machine pc boots from SATA. Omit --bundle, --ram-only, --jsc and --remote")
             launch(parser, pc_command(args.disk, display=args.display, cpus=cpus, audio=args.audio,
                                       accel=args.accel, pointer=args.pointer, screen=args.screen, nic=args.nic,
-                                      remote_port=args.remote_port, files_port=args.files_port),
+                                      remote_port=args.remote_port, files_port=args.files_port,
+                                      telnet_port=args.telnet_port),
                    "qemu-system-x86_64", " on a PC")
         if args.machine == "bios":
             if not args.kernel or not args.kernel.is_file() or not args.bundle:
@@ -339,12 +347,13 @@ def main():
                 launch(parser, bios_command(args.kernel, args.bundle, display=args.display, cpus=cpus,
                                             accel=args.accel, disk=args.disk, remote=args.remote,
                                             remote_port=args.remote_port, files_port=args.files_port,
+                                            telnet_port=args.telnet_port,
                                             kernel_copy=kernel_copy),
                        "qemu-system-i386", " on a BIOS PC")
         cmd = command(display=args.display, bundle=args.bundle, disk=args.disk,
                       ram_only=args.ram_only, cpus=cpus, arch=args.arch, jsc=args.jsc, audio=args.audio,
                       accel=args.accel, screen=args.screen, remote=args.remote, remote_port=args.remote_port,
-                      files_port=args.files_port)
+                      files_port=args.files_port, telnet_port=args.telnet_port)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     if not Path(cmd[cmd.index("-kernel")+1]).is_file():

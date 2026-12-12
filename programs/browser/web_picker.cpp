@@ -14,6 +14,8 @@
 #include <WebCore/FontCascadeInlines.h>
 #include <WebCore/GraphicsContextSkia.h>
 #include <WebCore/MIMETypeRegistry.h>
+#include <WebCore/Pasteboard.h>
+#include <WebCore/PasteboardContext.h>
 #include <WebCore/StringTruncator.h>
 #include <WebCore/TextRun.h>
 #include <skia/core/SkCanvas.h>
@@ -262,9 +264,8 @@ constexpr int rowPitch = button + gap + 8, textInset = 12, dragSlop = 8;
 constexpr int controlHeight = rowPitch - gap, lineHeight = 26;
 constexpr float fontSize = 20;
 constexpr SkColor labelMark = (barMark & 0x00ffffff) | 0xa0000000;
-// Physical keys (user_abi.h): Escape, Backspace, Enter, keypad Enter, up and
-// down.
-constexpr uint32_t keyEscape = 1, keyBackspace = 14, keyEnter = 28, keyPadEnter = 96,
+// Physical keys (user_abi.h).
+constexpr uint32_t keyEscape = 1, keyBackspace = 14, keyEnter = 28, keyV = 47, keyPadEnter = 96,
                    keyUp = 103, keyDown = 108;
 
 const FontCascade &listFont() {
@@ -965,7 +966,15 @@ public:
             if (event.code == keyEscape) finish(-1);
             else if (event.code == keyEnter || event.code == keyPadEnter)
                 finish(int(m_buttons.size()) - 1);
-            else if (m_field && event.code == keyBackspace && !m_field->isEmpty()) {
+            else if (m_field && event.code == keyV && (event.modifiers & USER_KEY_CTRL) &&
+                     !(event.modifiers & (USER_KEY_ALT | USER_KEY_META))) {
+                auto board = Pasteboard::createForCopyAndPaste(nullptr);
+                auto text = board->readString("text/plain"_s);
+                unsigned n = 0;
+                while (n < text.length() && text[n] >= ' ') ++n;
+                *m_field = makeString(*m_field, text.left(n));
+                m_drawn = false;
+            } else if (m_field && event.code == keyBackspace && !m_field->isEmpty()) {
                 // A surrogate pair is one character.
                 unsigned length = m_field->length();
                 bool pair = length > 1 && ((*m_field)[length - 1] & 0xfc00) == 0xdc00 &&

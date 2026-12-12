@@ -1,5 +1,6 @@
-/* Shell's editor. The only touch controls are SAVE and QUIT. */
+/* Shell's editor. Tap a shortcut to use it without a Ctrl key. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include "shell.h"
@@ -77,7 +78,7 @@ static void int_text(int value, char *out) {
     sprintf(out, "%d", value);
 }
 
-enum { BUTTON_COLS = 8 };
+enum { BUTTON_COLS = 11 };
 
 static int quit_col(void) { return scr_cols - BUTTON_COLS; }
 static int save_col(void) { return quit_col() - 1 - BUTTON_COLS; }
@@ -123,8 +124,8 @@ static void draw_status(void) {
     }
 
     term_color(TERM_COLOR_WHITE, TERM_COLOR_DARK_GREY);
-    term_print_at("  SAVE  ", save_col(), row);
-    term_print_at("  QUIT  ", quit_col(), row);
+    term_print_at("Ctrl+S SAVE", save_col(), row);
+    term_print_at("Ctrl+Q QUIT", quit_col(), row);
     term_color(TERM_COLOR_LIGHT_GREY, TERM_COLOR_BLACK);
 }
 
@@ -155,27 +156,57 @@ static void draw(void) {
     term_cursor(cursor_x - scroll_x, cursor_y - scroll_offset);
 }
 
-static void insert_char(char c) {
-    int length = c == '\n' && use_crlf ? 2 : 1;
+/* Normalize newlines in the input and make room for the whole edit once. */
+static void insert_text(char *input, int n) {
+    int used = 0, lines = 0;
+    for (int i = 0; i < n; i++) {
+        unsigned char c = input[i];
+        if (c == '\r') {
+            if (i + 1 < n && input[i + 1] == '\n') continue;
+            c = '\n';
+        }
+        if (c == '\n') lines++;
+        else if ((c < 32 && c != '\t') || c == 127) {
+            status_msg = "Cannot paste control characters";
+            return;
+        }
+        input[used++] = c;
+    }
+    int length = used + lines * use_crlf;
     if (length > TEXT_SIZE - text_len) {
         status_msg = "Buffer full (32 KB editor limit)";
         return;
     }
     int pos = find_line_start(cursor_y) + cursor_x;
     memmove(&text[pos + length], &text[pos], text_len - pos);
-    if (length == 2) {
-        text[pos++] = '\r';
+    for (int i = 0; i < used; i++) {
+        if (input[i] == '\n') {
+            if (use_crlf) text[pos++] = '\r';
+            cursor_x = 0;
+        } else {
+            cursor_x++;
+        }
+        text[pos++] = input[i];
     }
-    text[pos] = c;
     text_len += length;
-    if (c == '\n') {
-        num_lines++;
-        cursor_y++;
-        cursor_x = 0;
-    } else {
-        cursor_x++;
-    }
+    num_lines += lines;
+    cursor_y += lines;
     modified = 1;
+}
+
+static void paste_text(void) {
+    /* A CRLF pair can shrink to one byte in an LF file. */
+    int size = sos2_clipboard_read(NULL, 0);
+    if (size <= 0) return;
+    if (size > 2 * (TEXT_SIZE - text_len)) {
+        status_msg = "Buffer full (32 KB editor limit)";
+        return;
+    }
+    char *input = malloc(size);
+    int n = input ? sos2_clipboard_read(input, size) : -1;
+    if (n < 0 || n > size) status_msg = "Cannot read clipboard";
+    else if (n) insert_text(input, n);
+    free(input);
 }
 
 static void backspace(void) {
@@ -291,14 +322,20 @@ const char *edit_file(const char *path) {
             int col, row;
             term_tap(&col, &row);
             if (row != edit_rows) continue;
-            if (col >= quit_col() && col < scr_cols) {
-                if (!modified || quit_armed) break;
-                quit_armed = 1;
-                status_msg = "QUIT again to discard";
-            } else if (col >= save_col() && col < save_col() + BUTTON_COLS) {
-                quit_armed = 0;
-                save();
-            } else continue;
+            if (col >= quit_col() && col < scr_cols) c = TERM_KEY_CTRL_Q;
+            else if (col >= save_col() && col < save_col() + BUTTON_COLS) c = TERM_KEY_CTRL_S;
+            else continue;
+        }
+        if (c == TERM_KEY_CTRL_Q) {
+            if (!modified || quit_armed) break;
+            quit_armed = 1;
+            status_msg = "QUIT again to discard";
+            draw();
+            continue;
+        }
+        if (c == TERM_KEY_CTRL_S) {
+            quit_armed = 0;
+            save();
             draw();
             continue;
         }
@@ -357,15 +394,16 @@ const char *edit_file(const char *path) {
             case TERM_KEY_DELETE:
                 delete();
                 break;
+            case TERM_KEY_PASTE:
+                paste_text();
+                break;
             case '\b':
                 backspace();
                 break;
-            case '\n':
-                insert_char('\n');
-                break;
             default:
-                if (c >= 32 && c < 0x7F) {
-                    insert_char((char)c);
+                if (c == '\n' || (c >= 32 && c < 0x7F)) {
+                    char ch = c;
+                    insert_text(&ch, 1);
                 }
                 break;
         }

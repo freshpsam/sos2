@@ -138,6 +138,14 @@ int sos2_event_read(struct user_event *events, unsigned count, uint32_t timeout_
     return call3(SYS_EVENT_READ, sos2_ptr(events), count, timeout_us);
 }
 
+int sos2_terminal_read(void *data, unsigned size, uint32_t timeout_us) {
+    return call3(SYS_TERMINAL_READ, sos2_ptr(data), size, timeout_us);
+}
+
+int sos2_terminal_write(const void *data, unsigned size) {
+    return call(SYS_TERMINAL_WRITE, sos2_ptr(data), size);
+}
+
 int sos2_haptic_tap(void) { return call(SYS_HAPTIC_TAP, 0, 0); }
 
 int sos2_audio_open(int paused) { return call(SYS_AUDIO_OPEN, paused != 0, 0); }

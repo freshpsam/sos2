@@ -27,7 +27,7 @@ static bool write_new(const char *path, const char *text) {
     return false;
 }
 
-void new_app(const char *id) {
+void create_app(const char *id) {
     if (!valid_id(id)) return;
     char root[32], path[64], manifest[128];
     snprintf(root, sizeof(root), "/apps/%s", id);

@@ -23,7 +23,7 @@ reboot.
 1. Wait on the loading screen (Wi-Fi start-up gives up after 90 s).
 2. Tap **WI-FI**, **Scan Networks**, pick a network, enter its password and
    tap **Connect**. The header shows the time once the network gives it.
-3. Enter an address such as `https://example.com/` and tap **Open**.
+3. Tap **Home**, enter an address such as `https://example.com/` and tap **Open**.
 
 Hold the phone sideways, top on the left; the middle key on the right is
 then Home. If the CPU-jitter random generator fails its self-test, pages,
@@ -94,7 +94,7 @@ partition gives an installed phone a RAM session.
 
 ## Updates
 
-Connect to Wi-Fi and sync the clock, then open **UPDATE** on the desktop.
+Connect to Wi-Fi and sync the clock, then open **UPDATE** on the desktop's top bar.
 It shows the running release (UTC build time, commit, `+` if uncommitted).
 
 1. **CHECK FOR UPDATES** reads the system release from
@@ -115,7 +115,7 @@ not update again).
 ## Apps
 
 The dock starts empty. Build apps locally in [Shell](manual.md#building-and-installing).
-Run `new hello`, write `main.c` or `main.ra` in `/apps/hello/src`, then run
+Run `create hello`, write `main.c` or `main.ra` in `/apps/hello/src`, then run
 `build hello`. Tap **Home** and open **hello** from the dock.
 The installed system keeps your sources, builds and app data on userdata.
 RAM sessions keep them only until reboot.

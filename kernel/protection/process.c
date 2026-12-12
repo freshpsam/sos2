@@ -12,6 +12,7 @@
 #include "fs.h"
 #include "entropy.h"
 #include "network.h"
+#include "telnet.h"
 #include "audio.h"
 #include "machine.h"
 #include "smp.h"
@@ -38,7 +39,7 @@ enum thread_state {
     T_MEMORY,
     T_QUIESCE,
     T_GPU,
-    T_EVENT, /* In SYS_EVENT_READ until an event comes or its deadline passes */
+    T_EVENT, /* Waiting for desktop events or terminal input, with a deadline */
     T_DONE   /* Its process has stopped */
 };
 
@@ -108,6 +109,7 @@ struct process {
     /* process_web_park: once reaped, the record keeps the page's slot, and the
      * desktop its entry, until process_web_resume starts it again. */
     bool parked;
+    bool terminal; /* Telnet owns this Shell. It has no desktop page. */
     const struct app *app; /* Its program and storage; NULL: a web page */
     unsigned running_mask; /* The CPUs running its threads */
     unsigned quiescing;    /* Threads waiting for running_mask to empty: none starts */
@@ -245,7 +247,8 @@ static void engine_options_init(const char *args) {
 
 static bool spawn(struct process *p, uint32_t pid, const struct app *app) {
     spin_lock(&sched);
-    *p = (struct process){.next = p->next, .pid = pid, .state = RUNNABLE, .app = app};
+    *p = (struct process){.next = p->next, .pid = pid, .state = RUNNABLE, .app = app,
+                          .terminal = p->terminal};
     spin_unlock(&sched);
     const struct runtime_file *program = app ? app->program : runtime_file_find(browser_program);
     if (!program && (!app || app->system)) return false;
@@ -281,8 +284,8 @@ static bool spawn(struct process *p, uint32_t pid, const struct app *app) {
                                .stack_size = top - bottom,
                                .process = pid,
                                .cpus = thread_cpus(),
-                               .surface_width = page_host_surface_width(),
-                               .surface_height = USER_SURFACE_HEIGHT,
+                               .surface_width = p->terminal ? 0 : page_host_surface_width(),
+                               .surface_height = p->terminal ? 0 : USER_SURFACE_HEIGHT,
                                .library = header,
 #if defined(__x86_64__) || defined(__i386__)
                                /* x86 user code cannot read the counter's. */
@@ -625,6 +628,13 @@ static user_result memory_call(struct process *p, uint32_t number, user_ptr addr
     return 0;
 }
 
+/* Both input calls can sleep until data arrives or their deadline passes. */
+static int32_t input_read(struct process *p, const user_reg *r) {
+    if (p->terminal != (r[SYSCALL_NUMBER] == SYS_TERMINAL_READ)) return USER_ENOSYS;
+    if (p->terminal) return telnet_read(p->pid, &p->space, r[0], (uint32_t)r[1]);
+    return page_host_event_read(p->pid - 1, &p->space, r[0], (uint32_t)r[1]);
+}
+
 /* The calls that CPU 0 handles: the devices', the network's, the files' and
  * the desktop's, and those that change threads or need the process
  * quiescent. local_call has the others. The thread is in T_CALL, or ready
@@ -727,8 +737,12 @@ static void syscall(struct process *p) {
         case SYS_SURFACE_MULTITOUCH:
             r[0] = (user_reg)page_host_surface_multitouch(p->pid - 1, (uint32_t)r[0]);
             break;
+        case SYS_TERMINAL_WRITE:
+            r[0] = (user_reg)telnet_write(p->pid, &p->space, r[0], (uint32_t)r[1]);
+            break;
+        case SYS_TERMINAL_READ:
         case SYS_EVENT_READ: {
-            int32_t count = page_host_event_read(p->pid - 1, &p->space, r[0], (uint32_t)r[1]);
+            int32_t count = input_read(p, r);
             uint32_t timeout = (uint32_t)r[2];
             if (count || !timeout) {
                 r[0] = (user_reg)count;
@@ -872,7 +886,8 @@ static bool needs_quiescence(const user_reg *r) {
 }
 
 static void stop(struct process *p) {
-    page_host_closed(p->pid - 1);
+    if (p->terminal) telnet_closed(p->pid);
+    else page_host_closed(p->pid - 1);
     network_close_process(p->pid);
     audio_close_process(p->pid);
     p->reap_pending = true;
@@ -1002,7 +1017,8 @@ static void service_work(void *argument) {
             bool closed = p->state != RUNNABLE;
             set_state(p, FAULTED);
             p->restart = false;
-            if (!closed) page_host_start_failed(p->pid - 1);
+            if (p->terminal) telnet_closed(p->pid);
+            else if (!closed) page_host_start_failed(p->pid - 1);
         } else if (p->state == RUNNABLE) {
             return;
         } else {
@@ -1100,7 +1116,7 @@ static void service_step(void) {
     }
 }
 
-static int32_t open_slot(const struct app *app) {
+static int32_t open_slot(const struct app *app, bool terminal) {
     if (current) return USER_EBUSY;
     unsigned pid = 1;
     struct process **link = &processes;
@@ -1112,7 +1128,7 @@ static int32_t open_slot(const struct app *app) {
     /* CPU-only: dispatch scans these records on every pass, so keep them cached. */
     struct process *p = vm_cpu_alloc(PROCESS_PAGES);
     if (!p) return USER_ENOMEM;
-    if (!page_host_opened(pid - 1, app)) {
+    if (!terminal && !page_host_opened(pid - 1, app)) {
         vm_cpu_free(p, PROCESS_PAGES);
         return USER_ENOMEM;
     }
@@ -1121,6 +1137,7 @@ static int32_t open_slot(const struct app *app) {
                           .state = EXITED,
                           .restart = true,
                           .reap_pending = true,
+                          .terminal = terminal,
                           .app = app};
     spin_lock(&sched);
     *link = p;
@@ -1131,10 +1148,15 @@ static int32_t open_slot(const struct app *app) {
 int32_t process_web_open(void) {
     if (current) return USER_EBUSY;
     if (!random_ready || !runtime_file_find(browser_program)) return USER_ENODEV;
-    return open_slot(0);
+    return open_slot(0, false);
 }
 
-int32_t process_app_open(const struct app *app) { return app ? open_slot(app) : USER_ENODEV; }
+int32_t process_app_open(const struct app *app) { return app ? open_slot(app, false) : USER_ENODEV; }
+
+int32_t process_terminal_open(void) {
+    const struct app *shell = apps_shell();
+    return shell ? open_slot(shell, true) : USER_ENODEV;
+}
 
 bool process_app_running(const struct app *app) {
     for (struct process *p = processes; p; p = p->next)
@@ -1548,8 +1570,7 @@ static void kernel_calls(void) {
     }
 }
 
-/* The threads that wait in SYS_EVENT_READ: their events, once there are
- * some, or nothing at their deadline. */
+/* Threads waiting for desktop events or terminal input. */
 static void event_step(void) {
     for (struct process *p = processes; p; p = p->next) {
         if (!p->event_waits || p->state != RUNNABLE) continue;
@@ -1557,7 +1578,7 @@ static void event_step(void) {
             struct thread *t = &p->threads[i];
             if (t->state != T_EVENT) continue;
             user_reg *r = t->context.r;
-            int32_t count = page_host_event_read(p->pid - 1, &p->space, r[0], (uint32_t)r[1]);
+            int32_t count = input_read(p, r);
             if (!count && loop_time_us() < t->deadline) continue;
             r[0] = (user_reg)count;
             --p->event_waits;
@@ -1641,7 +1662,7 @@ uint32_t process_idle_us(uint32_t poll_us) {
             if (t->state == T_SLEEP || t->state == T_WAIT) {
                 if (t->deadline < deadline) deadline = t->deadline;
             } else if (t->state == T_EVENT) {
-                if (page_host_event_pending(p->pid - 1)) return 0;
+                if (p->terminal ? telnet_pending() : page_host_event_pending(p->pid - 1)) return 0;
                 if (t->deadline < deadline) deadline = t->deadline;
             } else if (t->state != T_UNUSED && t->state != T_DONE &&
                        !(t->state == T_READY && t->suspended))

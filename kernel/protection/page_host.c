@@ -3,6 +3,7 @@
 #include "platform.h"
 #include "screen_keyboard.h"
 #include "process.h"
+#include "desktop_remote.h"
 #include "desktop_wifi.h"
 #include "remote_desktop.h"
 #include "system_clock.h"
@@ -12,7 +13,7 @@
 #include "apps.h"
 #include "haptics.h"
 
-/* The shell owns focus and bounded event queues as well as presentation. */
+/* The desktop owns focus and bounded event queues as well as presentation. */
 #define EVENT_COUNT 128u
 
 struct page {
@@ -33,6 +34,7 @@ struct page {
     /* The app this slot runs (include/apps.h), or NULL for a web page. Apps
      * start from the dock and stay out of the open pages' cards. */
     const struct app *app;
+    unsigned shell_number; /* stable for the lifetime of this local Shell */
     /* parked: its process gave its memory back (park_for_memory), and
      * opening it starts it again at browser.url. shown: when it was last on
      * screen. */
@@ -62,82 +64,112 @@ static struct page *page(unsigned slot) {
     return 0;
 }
 
-static unsigned page_count(void) {
-    unsigned n = 0;
-    for (struct page *p = pages; p; p = p->next)
-        if (!p->app) ++n;
-    return n;
-}
+enum desktop_list { WEB_LIST, SHELL_DOCK, APP_DOCK, LIST_COUNT };
+static unsigned list_page[LIST_COUNT];
 
-static unsigned page_offset, dock_offset;
-
-/* The desktop under its top bar, in groups DESKTOP_SPACE apart (the bar
- * keeps half of the first under its buttons): the address row, the open
- * pages as cards in as many columns as the width takes, and along the
- * bottom the dock: the system programs' buttons over the apps'. */
+/* The two docks share a ten-tile grid. A + follows the visible Shells. */
 enum {
     ADDRESS_Y = SURFACE_TOP + DESKTOP_GAP,
     LIST_TOP = ADDRESS_Y + CONTROL_HEIGHT + DESKTOP_SPACE,
     CARD_HEIGHT = PAGE_CARD_HEIGHT,
     CARD_PITCH = PAGE_CARD_PITCH,
-    ACTION_APP = 500,
-    ACTION_PAGE = 1000,
-    APP_BUTTON = 72,
-    DOCK_ARROW = APP_BUTTON / 2,
+    LIST_ROWS = 3,
+    LIST_HEIGHT = PAGE_GRID_HEIGHT(LIST_ROWS),
+    LIST_BOTTOM = LIST_TOP + LIST_HEIGHT,
     DOCK_SLOTS = 10,
+    SHELL_SLOTS = DOCK_SLOTS - 1,
+    BAND_TOP = LIST_BOTTOM + DESKTOP_GAP,
+    SHELL_Y = LIST_BOTTOM + DESKTOP_SPACE,
+    DOCK_HEIGHT = (SCREEN_HEIGHT - SHELL_Y - 2 * DESKTOP_SPACE) / 2,
+    DOCK_Y = SHELL_Y + DOCK_HEIGHT + DESKTOP_SPACE,
     TAP_WINDOW_US = 250000,
     TAP_CREDITS = 4,
     VOLUME_SHOWN_US = 2000000,
     NOTICE_SHOWN_US = 5000000
 };
 
-static unsigned list_bottom(void), list_rows(void), title_left(void), title_right(void),
-    status_left(void);
+static unsigned title_left(void), title_right(void), status_left(void);
 static void title_render(struct framebuffer *, unsigned, unsigned);
 static void title_damage(void);
 static int list_drag_y;
-static unsigned list_drag_offset;
 static bool list_dragging;
-static void scroll_pages(int offset);
-static void page_list_render(struct framebuffer *, unsigned, unsigned);
 
 static struct framebuffer *display;
 static bool dirty, pressed;
 
-/* The cards (page_host.h): the screen is at least USER_SURFACE_WIDTH_MIN wide, two
- * columns. */
-unsigned page_host_card_columns(void) { return PAGE_CARD_COLUMNS(screen_width); }
-
-unsigned page_host_card_width(void) {
-    unsigned columns = page_host_card_columns();
-    return (screen_width - 2 * DESKTOP_MARGIN - DESKTOP_GAP * (columns - 1)) / columns;
+/* Divide the space between arrows at column boundaries. Rounding affects
+ * the widths by at most one pixel and leaves the gaps unchanged. */
+static struct page_column grid_column(unsigned column, unsigned columns, unsigned gap) {
+    unsigned span = screen_width - 2 * PAGE_GRID_LEFT + gap;
+    unsigned start = column * span / columns, end = (column + 1) * span / columns;
+    return (struct page_column){PAGE_GRID_LEFT + start, end - start - gap};
 }
 
-unsigned page_host_card_x(unsigned column) {
-    unsigned columns = page_host_card_columns(),
-             spare = screen_width - 2 * DESKTOP_MARGIN - page_host_card_width();
-    return DESKTOP_MARGIN + (columns > 1 ? column * spare / (columns - 1) : 0);
+struct page_column page_host_card_column(unsigned column) {
+    return grid_column(column, PAGE_CARD_COLUMNS, DESKTOP_GAP);
 }
 
 int page_host_card_at(unsigned x, unsigned y, unsigned top) {
-    unsigned columns = page_host_card_columns(), width = page_host_card_width();
     if (y < top || (y - top) % CARD_PITCH >= CARD_HEIGHT) return -1;
-    for (unsigned column = 0; column < columns; ++column)
-        if (x >= page_host_card_x(column) && x < page_host_card_x(column) + width)
-            return (int)((y - top) / CARD_PITCH * columns + column);
+    for (unsigned i = 0; i < PAGE_CARD_COLUMNS; ++i) {
+        struct page_column card = page_host_card_column(i);
+        if (x >= card.x && x < card.x + card.width)
+            return (int)((y - top) / CARD_PITCH * PAGE_CARD_COLUMNS + i);
+    }
     return -1;
 }
 
-/* page_offset is the first card row shown; the list scrolls a row at a time. */
-static void scroll_pages(int offset) {
-    unsigned columns = page_host_card_columns(), rows = (page_count() + columns - 1) / columns,
-             last = rows > list_rows() ? rows - list_rows() : 0;
-    unsigned next = offset < 0 ? 0 : (unsigned)offset > last ? last : (unsigned)offset;
-    if (next != page_offset && list_rows()) {
-        page_offset = next;
-        page_host_redraw_region(0, LIST_TOP, screen_width, list_bottom() - LIST_TOP,
-                                page_list_render);
+static unsigned arrow_x(bool next) {
+    return next ? screen_width - DESKTOP_MARGIN - PAGE_ARROW_WIDTH : DESKTOP_MARGIN;
+}
+
+int page_host_arrow_at(unsigned x) {
+    if (x >= arrow_x(false) && x < arrow_x(false) + PAGE_ARROW_WIDTH) return -1;
+    if (x >= arrow_x(true) && x < arrow_x(true) + PAGE_ARROW_WIDTH) return 1;
+    return 0;
+}
+
+void page_host_arrows(struct framebuffer *s, unsigned top, unsigned height, bool previous, bool next) {
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned x = arrow_x(i != 0);
+        bool enabled = i ? next : previous;
+        const char *label = i ? ">" : "<";
+        gfx_rect(s, x, top, PAGE_ARROW_WIDTH, height, enabled ? DESKTOP_BUTTON : DESKTOP_DISABLED);
+        gfx_text(s, x + (PAGE_ARROW_WIDTH - gfx_text_width(label, 3)) / 2,
+                 top + (height - 7 * 3) / 2, label, 3, enabled ? DESKTOP_TEXT : DESKTOP_MUTED);
     }
+}
+
+struct pager {
+    unsigned first, count; /* entries on this page */
+    bool back, next;
+};
+
+static unsigned page_size(enum desktop_list list) {
+    if (list == WEB_LIST) return LIST_ROWS * PAGE_CARD_COLUMNS;
+    return list == SHELL_DOCK ? SHELL_SLOTS : DOCK_SLOTS;
+}
+
+/* Recompute the last page after a close, a failed start or a project removal. */
+static struct pager pager(enum desktop_list list) {
+    unsigned count = 0, size = page_size(list);
+    if (list == APP_DOCK) count = apps_count();
+    else {
+        for (const struct page *p = pages; p; p = p->next)
+            if (list == WEB_LIST ? !p->app : p->shell_number != 0) ++count;
+    }
+    unsigned last = count ? (count - 1) / size : 0;
+    if (list_page[list] > last) list_page[list] = last;
+    unsigned n = list_page[list], first = n * size;
+    return (struct pager){first, n < last ? size : count - first, n != 0, n < last};
+}
+
+static void turn_page(enum desktop_list list, int direction) {
+    struct pager row = pager(list);
+    if (direction < 0 && row.back) --list_page[list];
+    else if (direction > 0 && row.next) ++list_page[list];
+    else return;
+    dirty = true;
 }
 
 static bool address_damage, frame_presented;
@@ -251,13 +283,16 @@ static struct touchscreen {
     struct touch_point points[USER_TOUCH_CONTACT_MAX], starts[USER_TOUCH_CONTACT_MAX];
 } touch = {.owner = -1};
 static struct screen_keyboard keyboard;
+static char *clipboard;
+static size_t clipboard_length;
 /* CPU-only retained composition, screen_width by SCREEN_HEIGHT. Device queues
  * take their own snapshots; no DMA engine sees this cached surface or the
  * CPU-private section directly. */
 static uint32_t composition_pixels[USER_SURFACE_WIDTH_MAX * SCREEN_HEIGHT]
     __attribute__((aligned(4096), section(".cpu_private")));
 static struct framebuffer composition;
-static bool panel, address_edit, address_all;
+static enum { PANEL_HIDDEN, PANEL_DESKTOP, PANEL_WIFI, PANEL_REMOTE } panel;
+static bool address_edit, address_all;
 static char address[USER_BROWSER_URL_MAX + 1];
 /* sos2.open's URL, which the render opens after the first address and
  * again whenever its page closes (its process ended: a crash); an open or a
@@ -306,41 +341,53 @@ enum {
     ACTION_OPEN,
     ACTION_CLOSE,
     ACTION_WIFI,
+    ACTION_REMOTE,
+    ACTION_TOGGLE_REMOTE,
     ACTION_UPDATE,
     ACTION_SHELL,
-    ACTION_DOCK_BACK,
-    ACTION_DOCK_NEXT,
     ACTION_HOME,
-    ACTION_NOTICE
+    ACTION_NOTICE,
+    ACTION_PREVIOUS, /* + desktop_list */
+    ACTION_NEXT = ACTION_PREVIOUS + LIST_COUNT,
+    ACTION_APP = ACTION_NEXT + LIST_COUNT, /* + tile */
+    ACTION_PAGE = ACTION_APP + DOCK_SLOTS /* + slot */
 };
 
-/* The top bar's two places, a button's size and spacing from the left
- * margin: CLOSE and HOME over a page or an app; SOS2 and HOME on the Wi-Fi
- * screen; SOS2 and WI-FI on the desktop. HOME shows on every device, whether
- * or not it has a Home key too (the Redmi 2's below its display, a
- * keyboard's). A page's title follows the places, on the desktop its status
- * lines. The clock and the battery are at the right end (STATUS_WIDTH).
- * Everything below the top bar is the page's or the app's own: a web page's
- * side bar, with its Back and Refresh, is the browser program's. */
 enum {
     HEADER_Y = (SURFACE_TOP - CONTROL_HEIGHT) / 2,
     CLOSE_X = DESKTOP_MARGIN,
-    HOME_X = CLOSE_X + BUTTON_PITCH,
-    SOS2_X = CLOSE_X,
-    WIFI_X = HOME_X,
-    SHELL_X = DESKTOP_MARGIN,
-    UPDATE_X = SHELL_X + BUTTON_PITCH
+    HOME_X = CLOSE_X + BUTTON_PITCH
 };
+
+/* Reserve at least 35 characters for status. First shorten the SOS2 label's
+ * space, then omit the label and narrow the three buttons on small displays. */
+struct desktop_header {
+    unsigned wifi, remote, update, width;
+};
+
+static struct desktop_header desktop_header(void) {
+    unsigned room = title_right() - DESKTOP_MARGIN - DESKTOP_SPACE - 35 * 6 - 2 * DESKTOP_GAP;
+    unsigned w = room / 3 < BUTTON_WIDTH ? room / 3 : BUTTON_WIDTH;
+    unsigned logo = room - 3 * w;
+    if (logo < 4 * 12 + DESKTOP_SPACE) logo = 0;
+    if (logo > BUTTON_PITCH) logo = BUTTON_PITCH;
+    unsigned x = DESKTOP_MARGIN + logo, pitch = w + DESKTOP_GAP;
+    return (struct desktop_header){x, x + pitch, x + 2 * pitch, w};
+}
 
 static bool in_button(unsigned x, unsigned left) { return x >= left && x < left + BUTTON_WIDTH; }
 
-/* The top bar's button at a point. */
 static int header_hit(unsigned x, unsigned y) {
     if (notice_until && y < SURFACE_TOP && x >= title_left() && x < title_right())
         return ACTION_NOTICE;
     if (y < HEADER_Y || y >= HEADER_Y + CONTROL_HEIGHT) return -1;
-    if (panel && !desktop_wifi_visible())
-        return in_button(x, WIFI_X) ? ACTION_WIFI : -1;
+    if (panel == PANEL_DESKTOP) {
+        struct desktop_header bar = desktop_header();
+        if (x >= bar.wifi && x < bar.wifi + bar.width) return ACTION_WIFI;
+        if (x >= bar.remote && x < bar.remote + bar.width) return ACTION_REMOTE;
+        if (x >= bar.update && x < bar.update + bar.width) return ACTION_UPDATE;
+        return -1;
+    }
     if (!panel && in_button(x, CLOSE_X)) return ACTION_CLOSE;
     return in_button(x, HOME_X) ? ACTION_HOME : -1;
 }
@@ -352,69 +399,46 @@ static unsigned address_chars(void) { return (address_width() - 2 * DESKTOP_INSE
 
 static unsigned open_x(void) { return DESKTOP_MARGIN + address_width() + DESKTOP_GAP; }
 
-/* Paging always advances ten projects. Fit the arrows by tightening the
- * gaps first, then the tiles on narrow screens. Keep the last page aligned
- * with the full pages so the same tap always hits the same slot. */
-struct dock_row {
-    unsigned first, left, width, pitch;
-    bool back, next;
-};
-
-static unsigned dock_first(void) {
-    unsigned count = apps_count();
-    if (dock_offset >= count) dock_offset = count ? (count - 1) / DOCK_SLOTS * DOCK_SLOTS : 0;
-    return dock_offset;
+/* Only narrow the gaps when ten full-size icons would otherwise not fit. */
+static struct page_column dock_column(unsigned tile) {
+    unsigned room = screen_width - 2 * PAGE_GRID_LEFT;
+    unsigned gap = (room - DOCK_SLOTS * APP_ICON_SIZE) / (DOCK_SLOTS - 1);
+    return grid_column(tile, DOCK_SLOTS, gap < DESKTOP_GAP ? gap : DESKTOP_GAP);
 }
 
-static struct dock_row dock_row(void) {
-    unsigned first = dock_first(), count = apps_count();
-    bool paged = count > DOCK_SLOTS;
-    unsigned slots = paged || !count ? DOCK_SLOTS : count;
-    unsigned span = screen_width - 2 * DESKTOP_MARGIN - (paged ? 2 * DOCK_ARROW : 0);
-    unsigned gaps = slots - 1 + (paged ? 2 : 0);
-    unsigned gap = span >= slots * APP_BUTTON + gaps * DESKTOP_GAP ? DESKTOP_GAP : 2;
-    unsigned width = (span - gaps * gap) / slots;
-    if (width > APP_BUTTON) width = APP_BUTTON;
-    unsigned pitch = width + gap;
-    unsigned left = paged ? (screen_width - slots * pitch + gap) / 2 : DESKTOP_MARGIN;
-    return (struct dock_row){.first = first, .left = left, .width = width, .pitch = pitch,
-                             .back = first > 0, .next = first + DOCK_SLOTS < count};
+static int paging_hit(enum desktop_list list, unsigned x) {
+    int direction = page_host_arrow_at(x);
+    if (!direction) return -1;
+    struct pager row = pager(list);
+    if (direction < 0 && row.back) return ACTION_PREVIOUS + list;
+    if (direction > 0 && row.next) return ACTION_NEXT + list;
+    return -1;
 }
 
-static unsigned next_arrow_x(void) { return screen_width - DESKTOP_MARGIN - DOCK_ARROW; }
-
-static unsigned launcher_top(void) {
-    return apps_count() ? SCREEN_HEIGHT - DESKTOP_SPACE - APP_BUTTON : SCREEN_HEIGHT;
+static const struct app *dock_app(unsigned tile) {
+    return app_at(pager(APP_DOCK).first + tile);
 }
 
-static unsigned band_top(void) {
-    return apps_count() ? launcher_top() - DESKTOP_SPACE : SCREEN_HEIGHT;
-}
-
-static unsigned system_top(void) { return band_top() - DESKTOP_SPACE - CONTROL_HEIGHT; }
-
-/* The cards end a group's space above the system programs' buttons. */
-static unsigned list_bottom(void) { return system_top() - DESKTOP_SPACE; }
-
-static unsigned list_rows(void) {
-    unsigned bottom = list_bottom();
-    return bottom + DESKTOP_GAP > LIST_TOP ? (bottom + DESKTOP_GAP - LIST_TOP) / CARD_PITCH : 0;
-}
-
-static int launcher_hit(unsigned x, unsigned y) {
-    unsigned top = launcher_top();
-    if (y < top || y >= top + APP_BUTTON) return -1;
-    struct dock_row row = dock_row();
-    if (row.back && x >= DESKTOP_MARGIN && x < DESKTOP_MARGIN + DOCK_ARROW)
-        return ACTION_DOCK_BACK;
-    if (row.next && x >= next_arrow_x() && x < next_arrow_x() + DOCK_ARROW)
-        return ACTION_DOCK_NEXT;
-    if (x < row.left) return -1;
-    x -= row.left;
-    unsigned index = x / row.pitch;
-    if (index >= DOCK_SLOTS || x % row.pitch >= row.width) return -1;
-    const struct app *app = app_at(row.first + index);
-    return app && app->runnable ? ACTION_APP + (int)index : -1;
+static int launcher_hit(enum desktop_list list, unsigned x) {
+    int arrow = paging_hit(list, x);
+    if (arrow >= 0) return arrow;
+    unsigned tile;
+    for (tile = 0; tile < DOCK_SLOTS; ++tile) {
+        struct page_column cell = dock_column(tile);
+        if (x >= cell.x && x < cell.x + cell.width) break;
+    }
+    if (tile == DOCK_SLOTS) return -1;
+    if (list == APP_DOCK) {
+        const struct app *app = dock_app(tile);
+        return app && app->runnable ? ACTION_APP + (int)tile : -1;
+    }
+    struct pager shells = pager(SHELL_DOCK);
+    if (tile == shells.count) return ACTION_SHELL;
+    if (tile > shells.count) return -1;
+    unsigned index = shells.first + tile;
+    for (const struct page *p = pages; p; p = p->next)
+        if (p->shell_number && !index--) return ACTION_PAGE + (int)p->slot;
+    return -1;
 }
 
 static void damage_key(int id) {
@@ -588,7 +612,7 @@ static void soft_emit(void *context, const struct user_event *key, char text) {
         if (!(key->flags & USER_EVENT_REPEAT))
             soft_owner = desktop_wifi_editing() ? -3 : address_edit ? -2 : focused;
         if (soft_owner == -3) {
-            if (desktop_wifi_visible()) desktop_wifi_key(key, text);
+            if (panel == PANEL_WIFI) desktop_wifi_key(key, text);
             update_keyboard();
             return;
         }
@@ -606,7 +630,7 @@ static void soft_emit(void *context, const struct user_event *key, char text) {
     }
     if (focused < 0) return;
     struct user_event event = *key;
-    event.modifiers |= current_modifiers;
+    if (!screen_keyboard_paste(key)) event.modifiers |= current_modifiers;
     enqueue(focused, event);
 }
 
@@ -675,7 +699,8 @@ static bool soft_input(const struct pointer_event *event) {
     if (before.visible && !keyboard.visible) {
         address_edit = false;
         desktop_wifi_hide_keyboard();
-        if (page(selected)) page(selected)->keyboard_wanted = false;
+        /* Hiding a desktop field's keyboard leaves the background page alone. */
+        if (!panel && page(selected)) page(selected)->keyboard_wanted = false;
         update_keyboard();
     }
     if (before.visible != keyboard.visible) dirty = true;
@@ -725,12 +750,14 @@ void page_host_init(struct framebuffer *screen) {
     entropy_message[0] = device_message[DEVICE_TOUCH][0] = device_message[DEVICE_USB][0] =
         device_message[DEVICE_USB_HOST][0] = 0;
     address[0] = 0;
-    address_length = address_cursor = address_offset = page_offset = 0;
+    address_length = address_cursor = address_offset = 0;
+    memset(list_page, 0, sizeof(list_page));
     list_dragging = false;
     toolbar_press = pointer_owner = soft_owner = focused = -1;
     memset(key_owners, 0xff, sizeof(key_owners));
     screen_keyboard_init(&keyboard, screen_width, SCREEN_HEIGHT);
-    panel = true;
+    keyboard.paste_available = clipboard_length != 0;
+    panel = PANEL_DESKTOP;
     touch = (struct touchscreen){.owner = -1};
     address_edit = address_all = false;
     panel_press = -1;
@@ -739,7 +766,6 @@ void page_host_init(struct framebuffer *screen) {
     status_battery = (struct battery_view){0};
     status_next = 0;
     desktop_wifi_close();
-    desktop_wifi_network_status(0);
 }
 
 /* The command that has the page's process open url. */
@@ -767,14 +793,22 @@ static bool page_host_select(unsigned slot) {
     if (!p || (p->parked && !resume(p))) return false;
     set_focus(-1);
     selected = slot;
+    /* Home returns to the group containing the selected page or Shell. */
+    if (!p->app || p->shell_number) {
+        enum desktop_list list = p->app ? SHELL_DOCK : WEB_LIST;
+        unsigned index = 0;
+        for (const struct page *q = pages; q != p; q = q->next)
+            if (q->app == p->app) ++index;
+        list_page[list] = index / page_size(list);
+    }
     browser_panel(false);
     return true;
 }
 
 static int page_hit(unsigned x, unsigned y) {
     int at = page_host_card_at(x, y, LIST_TOP);
-    if (at < 0 || (unsigned)at / page_host_card_columns() >= list_rows()) return -1;
-    unsigned index = page_offset * page_host_card_columns() + (unsigned)at;
+    if (at < 0 || (unsigned)at >= page_size(WEB_LIST)) return -1;
+    unsigned index = pager(WEB_LIST).first + (unsigned)at;
     for (struct page *p = pages; p; p = p->next)
         if (!p->app && !index--) return (int)p->slot;
     return -1;
@@ -903,43 +937,47 @@ static bool desktop_pointer(const struct pointer_event *event) {
             if (!event->down) toolbar_press = -1;
             return true;
         }
-        if (desktop_wifi_visible()) {
+        if (panel == PANEL_WIFI) {
             desktop_wifi_pointer(event, press, release);
             update_keyboard();
             return true;
         }
+        unsigned x = event->x, y = event->y;
         int hit = -1;
-        if (event->y >= launcher_top()) hit = launcher_hit(event->x, event->y);
-        else if (event->y >= system_top() && event->y < system_top() + CONTROL_HEIGHT) {
-            if (in_button(event->x, SHELL_X)) hit = ACTION_SHELL;
-            else if (in_button(event->x, UPDATE_X)) hit = ACTION_UPDATE;
-        } else if (event->y >= ADDRESS_Y && event->y < ADDRESS_Y + CONTROL_HEIGHT) {
-            if (event->x >= DESKTOP_MARGIN && event->x < DESKTOP_MARGIN + address_width())
-                hit = ACTION_ADDRESS;
-            else if (in_button(event->x, open_x())) hit = ACTION_OPEN;
-        } else {
-            int slot = page_hit(event->x, event->y);
+        if (panel == PANEL_REMOTE) {
+            if (desktop_remote_switch_at(x, y)) hit = ACTION_TOGGLE_REMOTE;
+        } else if (y >= DOCK_Y && y < DOCK_Y + DOCK_HEIGHT) hit = launcher_hit(APP_DOCK, x);
+        else if (y >= SHELL_Y && y < SHELL_Y + DOCK_HEIGHT) hit = launcher_hit(SHELL_DOCK, x);
+        else if (y >= ADDRESS_Y && y < ADDRESS_Y + CONTROL_HEIGHT) {
+            if (x >= DESKTOP_MARGIN && x < DESKTOP_MARGIN + address_width()) hit = ACTION_ADDRESS;
+            else if (in_button(x, open_x())) hit = ACTION_OPEN;
+        } else if (y >= LIST_TOP && y < LIST_BOTTOM) {
+            hit = paging_hit(WEB_LIST, x);
+            int slot = page_hit(x, y);
             if (slot >= 0) hit = ACTION_PAGE + slot;
         }
         if (press) {
             panel_press = hit;
             pressed_app =
-                hit >= ACTION_APP && hit < ACTION_PAGE ? app_at(dock_first() + (unsigned)(hit - ACTION_APP)) : 0;
+                hit >= ACTION_APP && hit < ACTION_PAGE ? dock_app((unsigned)(hit - ACTION_APP)) : 0;
             if (hit >= 0 && hit != ACTION_ADDRESS) haptics_tap(); /* a button, not the field */
-            list_dragging = event->y >= LIST_TOP && event->y < list_bottom();
+            list_dragging = panel == PANEL_DESKTOP && y >= LIST_TOP && y < LIST_BOTTOM &&
+                            x >= PAGE_GRID_LEFT && x < screen_width - PAGE_GRID_LEFT;
             list_drag_y = (int)event->y;
-            list_drag_offset = page_offset;
         }
         if (list_dragging && (event->down || release)) {
             int dy = list_drag_y - (int)event->y;
             if (dy > 12 || dy < -12) {
                 panel_press = -1;
-                scroll_pages((int)list_drag_offset + dy / CARD_PITCH);
+                if (dy >= CARD_PITCH || dy <= -CARD_PITCH) {
+                    turn_page(WEB_LIST, dy);
+                    list_dragging = false;
+                }
             }
         }
         if (event->down && hit != panel_press) panel_press = -1;
         if (hit >= ACTION_APP && hit < ACTION_PAGE &&
-            app_at(dock_first() + (unsigned)(hit - ACTION_APP)) != pressed_app)
+            dock_app((unsigned)(hit - ACTION_APP)) != pressed_app)
             panel_press = -1;
         if (release && hit >= 0 && hit == panel_press) browser_action((unsigned)hit);
         if (!event->down) {
@@ -987,8 +1025,11 @@ void page_host_wheel(const struct pointer_event *point, int32_t dx, int32_t dy) 
 
 static void desktop_wheel(const struct pointer_event *point, int32_t dx, int32_t dy) {
     if (panel) {
-        if (!desktop_wifi_visible() && !address_edit && dy)
-            scroll_pages((int)page_offset + (dy < 0 ? 1 : -1));
+        if (panel == PANEL_DESKTOP && !address_edit && dy) {
+            enum desktop_list list = point->y >= DOCK_Y ? APP_DOCK
+                                     : point->y >= SHELL_Y ? SHELL_DOCK : WEB_LIST;
+            turn_page(list, dy < 0 ? 1 : -1);
+        }
         return;
     }
     if (!page(selected)) return;
@@ -1043,11 +1084,12 @@ void page_host_keyboard(const struct user_event *event) {
         page_host_volume(audio_volume_step(event->code == 115 ? 1 : -1), AUDIO_VOLUME_STEPS, false);
         return;
     }
-    if (desktop_wifi_visible()) {
+    if (panel == PANEL_WIFI) {
         desktop_wifi_key(event, 0);
         update_keyboard();
         return;
     }
+    if (panel == PANEL_REMOTE) return;
     if (press && ctrl && event->code == 38) {
         key_owners[event->code] = -1;
         browser_panel(true);
@@ -1246,10 +1288,10 @@ void page_host_closed(unsigned slot) {
     if (pointer_owner == (int)slot) pointer_owner = -1;
     if (selected == slot) {
         selected = UINT32_MAX;
-        browser_panel(true);
+        /* A background exit must leave the desktop or settings in place. */
+        if (!panel) browser_panel(true);
     }
     vm_cpu_free(p, page_pages());
-    scroll_pages((int)page_offset);
     dirty = true;
     update_keyboard();
 }
@@ -1292,9 +1334,15 @@ bool page_host_opened(unsigned slot, const struct app *app) {
         p = vm_cpu_alloc(page_pages());
         if (!p) return false;
         p->slot = slot;
+        /* Keep the opening order even when the kernel reuses a slot. */
         struct page **link = &pages;
-        while (*link && (*link)->slot < slot) link = &(*link)->next;
-        p->next = *link;
+        unsigned last_shell = 0;
+        while (*link) {
+            if ((*link)->shell_number) last_shell = (*link)->shell_number;
+            link = &(*link)->next;
+        }
+        p->shell_number = app && app == apps_shell() ? last_shell + 1 : 0;
+        p->next = 0;
         *link = p;
     }
     view_closed(slot); /* A new process lifetime must not reuse old pixels. */
@@ -1322,10 +1370,10 @@ void page_host_start_failed(unsigned slot) {
         boot_url_retry_at = loop_time_us() + 1000000;
     }
     page_host_closed(slot);
-    browser_message = !app                 ? "UNABLE TO START PAGE / CHECK MEMORY"
-                      : app == apps_shell() ? "UNABLE TO START SHELL / CHECK MEMORY"
-                      : app->system         ? "UNABLE TO START UPDATE / CHECK MEMORY"
-                                            : "UNABLE TO START APP / CHECK MEMORY";
+    browser_message = !app                 ? "CANNOT START PAGE / CHECK MEMORY"
+                      : app == apps_shell() ? "CANNOT START SHELL / CHECK MEMORY"
+                      : app->system         ? "CANNOT START UPDATE / CHECK MEMORY"
+                                            : "CANNOT START APP / CHECK MEMORY";
     dirty = true;
 }
 
@@ -1355,9 +1403,13 @@ void page_host_open_at_boot(const char *args) {
         panic("invalid sos2.open boot argument");
 }
 
-void page_host_network_status(const char *message) {
-    desktop_wifi_network_status(message);
-    if (message && boot_url[0] && !boot_url_opened) boot_url_due = true;
+void page_host_remote_changed(void) {
+    if (panel == PANEL_REMOTE) dirty = true;
+}
+
+void page_host_network_status(bool addressed) {
+    if (panel == PANEL_WIFI || panel == PANEL_REMOTE) dirty = true;
+    if (addressed && boot_url[0] && !boot_url_opened) boot_url_due = true;
 }
 
 void page_host_device_status(bool entropy, bool storage, bool session) {
@@ -1445,17 +1497,13 @@ int32_t page_host_browser_state(unsigned slot, const struct user_browser_state *
     if (memcmp(&p->browser, state, sizeof(*state))) {
         p->browser = *state;
         blank_controls(p->browser.title);
-        if (panel) dirty = true;
-        else if (slot == selected) title_damage();
+        if (panel == PANEL_DESKTOP) dirty = true;
+        else if (!panel && slot == selected) title_damage();
     }
     return 0;
 }
 
-/* The system's one clipboard, as the last process set it, in pages of its
- * own. */
-static char *clipboard;
-static size_t clipboard_length;
-
+/* The system clipboard occupies whole pages of its own. */
 static unsigned clipboard_pages(size_t length) {
     return (unsigned)((length + PAGE_SIZE - 1) / PAGE_SIZE);
 }
@@ -1473,6 +1521,10 @@ int32_t page_host_clipboard_write(const struct vm_space *space, user_ptr text, s
     if (clipboard) vm_cpu_free(clipboard, clipboard_pages(clipboard_length));
     clipboard = copy;
     clipboard_length = length;
+    if (keyboard.paste_available != (length != 0)) {
+        keyboard.paste_available = length != 0;
+        if (keyboard.visible) damage_key(SCREEN_PASTE_ID);
+    }
     return 0;
 }
 
@@ -1480,6 +1532,29 @@ int32_t page_host_clipboard_read(const struct vm_space *space, user_ptr buffer, 
     size_t count = size < clipboard_length ? size : clipboard_length;
     if (count && !vm_copy_to_user(space, buffer, clipboard, count)) return USER_EFAULT;
     return (int32_t)clipboard_length;
+}
+
+const char *page_host_paste_field(char *text, unsigned capacity, unsigned *length,
+                                 unsigned *cursor, bool *all) {
+    unsigned retained = *all ? 0 : *length;
+    unsigned n = 0;
+    while (n < clipboard_length && clipboard[n] != '\r' && clipboard[n] != '\n') {
+        if (n + retained + 1 >= capacity) return "Pasted text is too long";
+        if ((unsigned char)clipboard[n] < 32 || (unsigned char)clipboard[n] > 126)
+            return "Paste requires printable ASCII";
+        ++n;
+    }
+    if (!n) return 0;
+    if (*all) {
+        memset(text, 0, capacity);
+        *cursor = 0;
+        *all = false;
+    }
+    memmove(text + *cursor + n, text + *cursor, retained - *cursor + 1);
+    memcpy(text + *cursor, clipboard, n);
+    *cursor += n;
+    *length = retained + n;
+    return 0;
 }
 
 int32_t page_host_browser_notice(unsigned slot, const char *text, size_t length) {
@@ -1496,7 +1571,8 @@ int32_t page_host_browser_notice(unsigned slot, const char *text, size_t length)
 
 static void browser_panel(bool open) {
     desktop_wifi_close();
-    panel = open || !page(selected);
+    panel = (open || !page(selected)) ? PANEL_DESKTOP : PANEL_HIDDEN;
+    list_dragging = false;
     address_edit = false;
     panel_press = toolbar_press = -1;
     browser_message = 0;
@@ -1558,14 +1634,15 @@ static bool navigate_address(const char *text, char out[USER_BROWSER_URL_MAX + 1
     return true;
 }
 
-/* One instance of each app or system program: its button shows the
- * running one, or starts it in a new slot. */
+/* Each + starts another local Shell. Apps and Update have one instance. */
 static void open_app(const struct app *app) {
-    for (struct page *p = pages; p; p = p->next)
-        if (p->app == app) {
-            page_host_select(p->slot);
-            return;
-        }
+    if (app != apps_shell()) {
+        for (struct page *p = pages; p; p = p->next)
+            if (p->app == app) {
+                page_host_select(p->slot);
+                return;
+            }
+    }
     int32_t slot = process_app_open(app);
     if (slot < 0) {
         bool memory = slot == USER_ENOMEM;
@@ -1581,7 +1658,7 @@ static void open_app(const struct app *app) {
 }
 
 static void launch_app(unsigned index) {
-    const struct app *app = app_at(dock_first() + index);
+    const struct app *app = dock_app(index);
     if (app && app->runnable) open_app(app);
 }
 
@@ -1599,11 +1676,12 @@ static void browser_action(unsigned action) {
         launch_app(action - ACTION_APP);
         return;
     }
-    if (action == ACTION_DOCK_BACK || action == ACTION_DOCK_NEXT) {
-        struct dock_row row = dock_row();
-        if (action == ACTION_DOCK_NEXT && row.next) dock_offset += DOCK_SLOTS;
-        if (action == ACTION_DOCK_BACK && row.back) dock_offset -= DOCK_SLOTS;
-        dirty = true;
+    if (action >= ACTION_NEXT) {
+        turn_page(action - ACTION_NEXT, 1);
+        return;
+    }
+    if (action >= ACTION_PREVIOUS) {
+        turn_page(action - ACTION_PREVIOUS, -1);
         return;
     }
     if (action == ACTION_UPDATE || action == ACTION_SHELL) {
@@ -1615,10 +1693,17 @@ static void browser_action(unsigned action) {
         }
         return;
     }
-    if (action == ACTION_WIFI) {
+    if (action == ACTION_TOGGLE_REMOTE) {
+        desktop_remote_toggle();
+        return;
+    }
+    if (action == ACTION_WIFI || action == ACTION_REMOTE) {
         soft_cancel();
         address_edit = false;
-        desktop_wifi_open();
+        panel = action == ACTION_WIFI ? PANEL_WIFI : PANEL_REMOTE;
+        if (panel == PANEL_WIFI) desktop_wifi_open();
+        panel_press = -1;
+        list_dragging = false;
         update_keyboard();
         dirty = true;
         return;
@@ -1687,6 +1772,12 @@ static void address_key(const struct user_event *event, char text) {
         return;
     }
     if (!address_edit) return;
+    if (screen_keyboard_paste(event)) {
+        browser_message = page_host_paste_field(address, sizeof(address), &address_length,
+                                                &address_cursor, &address_all);
+        dirty = true;
+        return;
+    }
     if (event->code == 28 || event->code == 96) {
         browser_action(ACTION_OPEN);
         return;
@@ -1784,23 +1875,15 @@ void page_host_card(struct framebuffer *screen, unsigned x, unsigned y, unsigned
     gfx_text_within(screen, x + DESKTOP_INSET, y + 35, detail, 1, DESKTOP_MUTED, room);
 }
 
-/* The open pages as cards, a row of columns at a time from page_offset's
- * row: a title (or the address) over the address; a parked page is dim
- * until it starts again. */
-static void page_list_render(struct framebuffer *screen, unsigned x, unsigned y) {
-    (void)x;
-    (void)y;
-    if (!panel || desktop_wifi_visible() || !list_rows()) return;
-    unsigned columns = page_host_card_columns(), width = page_host_card_width();
-    gfx_rect(screen, 0, LIST_TOP, (int)screen_width, (int)(list_bottom() - LIST_TOP), 0x17232c);
-    if (!page_count())
-        gfx_text(screen, DESKTOP_MARGIN, LIST_TOP + 4, "PAGES YOU OPEN SHOW HERE", 1, 0xb9c9d0);
-    unsigned index = 0, shown = 0, first = page_offset * columns, room = list_rows() * columns;
-    for (struct page *p = pages; p && shown < room; p = p->next) {
-        if (p->app || index++ < first) continue;
+static void page_list_render(struct framebuffer *screen) {
+    struct pager grid = pager(WEB_LIST);
+    page_host_arrows(screen, LIST_TOP, LIST_HEIGHT, grid.back, grid.next);
+    unsigned index = 0, shown = 0;
+    for (struct page *p = pages; p && shown < grid.count; p = p->next) {
+        if (p->app || index++ < grid.first) continue;
         const char *label = p->browser.title[0] ? p->browser.title : p->browser.url;
-        page_host_card(screen, page_host_card_x(shown % columns),
-                       LIST_TOP + shown / columns * CARD_PITCH, width,
+        struct page_column card = page_host_card_column(shown % PAGE_CARD_COLUMNS);
+        page_host_card(screen, card.x, LIST_TOP + shown / PAGE_CARD_COLUMNS * CARD_PITCH, card.width,
                        label[0] ? label : "LOADING PAGE...", p->browser.url, p->parked);
         ++shown;
     }
@@ -1813,42 +1896,48 @@ static bool running(const struct app *app) {
     return false;
 }
 
-static void dock_arrow(struct framebuffer *screen, unsigned x, unsigned y, const char *label,
-                       bool enabled) {
-    gfx_rect(screen, x, y, DOCK_ARROW, APP_BUTTON, enabled ? 0x31515c : 0x283940);
-    gfx_text(screen, x + (DOCK_ARROW - gfx_text_width(label, 3)) / 2,
-             y + (APP_BUTTON - 7 * 3) / 2, label, 3, enabled ? 0xf1f5f6 : 0x90a1a8);
+static void dock_tile(struct framebuffer *s, unsigned tile, unsigned y,
+                      const char *glyph, unsigned scale, const char *name, uint32_t color,
+                      bool enabled, bool active) {
+    struct page_column cell = dock_column(tile);
+    unsigned x = cell.x, width = cell.width, icon_y = y + DESKTOP_GAP;
+    unsigned label_y = icon_y + APP_ICON_SIZE + DESKTOP_GAP;
+    uint32_t ink = enabled ? DESKTOP_TEXT : DESKTOP_MUTED;
+    gfx_rect(s, x, y, width, DOCK_HEIGHT, enabled ? DESKTOP_BUTTON : DESKTOP_DISABLED);
+    gfx_rect(s, x + (width - APP_ICON_SIZE) / 2, icon_y, APP_ICON_SIZE, APP_ICON_SIZE, color);
+    gfx_text(s, x + (width - gfx_text_width(glyph, scale)) / 2,
+             icon_y + (APP_ICON_SIZE - 7 * scale) / 2, glyph, scale, ink);
+    unsigned label = gfx_text_width(name, 1);
+    if (label <= width) gfx_text(s, x + (width - label) / 2, label_y, name, 1, ink);
+    else gfx_text_within(s, x + (width % 6) / 2, label_y, name, 1, ink, width);
+    if (active)
+        gfx_rect(s, x + (width - 24) / 2, y + DOCK_HEIGHT - DESKTOP_GAP - 3, 24, 3, DESKTOP_ACCENT);
 }
 
 static void launcher_render(struct framebuffer *screen) {
-    unsigned top = launcher_top(), band = band_top();
-    gfx_rect(screen, 0, (int)band, (int)screen_width, (int)(SCREEN_HEIGHT - band), 0x1c2c35);
-    page_host_button(screen, SHELL_X, system_top(), BUTTON_WIDTH, "SHELL", running(apps_shell()));
-    page_host_button(screen, UPDATE_X, system_top(), BUTTON_WIDTH, "UPDATE",
-                     running(apps_update()));
-    struct dock_row row = dock_row();
-    if (row.back || row.next) {
-        dock_arrow(screen, DESKTOP_MARGIN, top, "<", row.back);
-        dock_arrow(screen, next_arrow_x(), top, ">", row.next);
+    gfx_rect(screen, 0, BAND_TOP, (int)screen_width, SCREEN_HEIGHT - BAND_TOP, 0x1c2c35);
+    struct pager shells = pager(SHELL_DOCK), apps = pager(APP_DOCK);
+    page_host_arrows(screen, SHELL_Y, DOCK_HEIGHT, shells.back, shells.next);
+    page_host_arrows(screen, DOCK_Y, DOCK_HEIGHT, apps.back, apps.next);
+    unsigned index = 0, shown = 0;
+    for (const struct page *p = pages; p && shown < shells.count; p = p->next) {
+        if (!p->shell_number || index++ < shells.first) continue;
+        char label[20];
+        decimal(stpcpy(label, "Shell "), p->shell_number);
+        dock_tile(screen, shown++, SHELL_Y, ">_", 4, label,
+                  DESKTOP_BACKGROUND, true, true);
     }
+    dock_tile(screen, shells.count, SHELL_Y, "+", 6, "SHELL", 0x17695f, true, false);
+
     static const uint32_t colors[] = {0x285f78, 0x17695f, 0x73548c, 0x885238, 0x355996};
-    const struct app *app = app_at(row.first);
-    for (unsigned i = 0; app && i < DOCK_SLOTS; ++i, app = app->next) {
-        int x = (int)(row.left + i * row.pitch), y = (int)top;
+    const struct app *app = app_at(apps.first);
+    for (unsigned i = 0; app && i < apps.count; ++i, app = app->next) {
         unsigned hue = 0;
         for (const char *p = app->id; *p; ++p) hue = hue * 31 + *p;
         uint32_t color = app->runnable ? colors[hue % (sizeof(colors) / sizeof(*colors))] : 0x36464d;
-        uint32_t ink = app->runnable ? 0xf1f5f6 : 0x90a1a8;
         char glyph[] = {app->icon, 0};
-        gfx_rect(screen, x, y, row.width, APP_BUTTON, app->runnable ? 0x31515c : 0x283940);
-        gfx_rect(screen, x + (row.width - APP_ICON_SIZE) / 2, y + 5, APP_ICON_SIZE, APP_ICON_SIZE, color);
-        gfx_text(screen, x + (row.width - gfx_text_width(glyph, 6)) / 2, y + 8, glyph, 6, ink);
-        unsigned label = gfx_text_width(app->name, 1);
-        if (label <= row.width)
-            gfx_text(screen, x + (row.width - label) / 2, y + 56, app->name, 1, ink);
-        else
-            gfx_text_within(screen, x + (row.width % 6) / 2, y + 56, app->name, 1, ink, row.width);
-        if (running(app)) gfx_rect(screen, x + (row.width - 24) / 2, y + 67, 24, 3, 0x61e0bd);
+        dock_tile(screen, i, DOCK_Y, glyph, 6, app->name,
+                  color, app->runnable, running(app));
     }
 }
 
@@ -1868,7 +1957,13 @@ static unsigned status_left(void) { return screen_width - STATUS_WIDTH; }
 /* The top bar's place between the buttons and the clock: a page's notice
  * while it lasts, in green; else over a page its title, else its address,
  * or the app's name, and on the desktop its status lines. */
-static unsigned title_left(void) { return HOME_X + BUTTON_WIDTH + DESKTOP_SPACE; }
+static unsigned title_left(void) {
+    if (panel == PANEL_DESKTOP) {
+        struct desktop_header bar = desktop_header();
+        return bar.update + bar.width + DESKTOP_SPACE;
+    }
+    return HOME_X + BUTTON_WIDTH + DESKTOP_SPACE;
+}
 
 static unsigned title_right(void) { return status_left() - 8; }
 
@@ -1881,14 +1976,23 @@ static void title_render(struct framebuffer *screen, unsigned x, unsigned y) {
     struct page *p = page(selected);
     if (right <= left) return;
     gfx_rect(screen, (int)left, 0, (int)(right - left), SURFACE_TOP, 0x17232c);
-    if (notice_until) gfx_text_within(screen, (int)left, 17, notice, 2, 0x61e0bd, right - left);
-    else if (panel) {
-        if (!desktop_wifi_visible()) desktop_status_render(screen);
+    if (notice_until) {
+        bool compact = panel == PANEL_DESKTOP && (unsigned)gfx_text_width(notice, 2) > right - left;
+        unsigned scale = compact ? 1 : 2;
+        gfx_text_within(screen, (int)left, scale == 1 ? 20 : 17, notice, scale, DESKTOP_ACCENT,
+                        right - left);
+    } else if (panel) {
+        if (panel == PANEL_DESKTOP) desktop_status_render(screen);
     } else if (p) {
         const char *text = p->app                ? p->app->name
                            : p->browser.title[0] ? p->browser.title
                                                  : p->browser.url;
-        gfx_text_within(screen, (int)left, 17, text, 2, 0xb9c9d0, right - left);
+        char label[20];
+        if (p->shell_number) {
+            decimal(stpcpy(label, "Shell "), p->shell_number);
+            text = label;
+        }
+        gfx_text_within(screen, (int)left, 17, text, 2, DESKTOP_MUTED, right - left);
     }
 }
 
@@ -1898,20 +2002,15 @@ static void title_damage(void) {
                                 title_render);
 }
 
-/* The desktop's status lines, in the title's place in small type: the
- * storage and the remote desktop's viewer, if it has one; then, in green,
- * what is wrong (randomness, devices) and last the answer to the latest
- * action. Three fit: of more, the last three show. */
+/* Storage, device warnings and the result of the last action. */
 static void desktop_status_render(struct framebuffer *screen) {
     enum { SHOWN = 3, PITCH = 12 };
-    char remote[REMOTE_STATUS_MAX];
-    const char *lines[5 + DEVICES];
+    const char *lines[4 + DEVICES];
     unsigned count = 0, left = title_left(), right = title_right();
     if (right <= left) return;
-    lines[count++] = storage_session ? "TEMPORARY SESSION / DATA CLEARS ON REBOOT"
+    lines[count++] = storage_session ? "RAM SESSION / CLEARS ON REBOOT"
                      : storage_ready ? "PERSISTENT STORAGE READY"
                                      : "PERSISTENT STORAGE UNAVAILABLE";
-    if (remote_desktop_status(remote)) lines[count++] = remote;
     unsigned notes = count;
     if (!entropy_ready) {
         lines[count++] = "SECURE RANDOMNESS UNAVAILABLE";
@@ -1931,17 +2030,22 @@ static void page_header_render(struct framebuffer *screen, unsigned x, unsigned 
     (void)x;
     (void)y;
     gfx_rect(screen, 0, 0, (int)status_left(), SURFACE_TOP, 0x17232c);
-    if (panel) {
-        /* A label centred in the first place, not a button. */
-        gfx_text(screen, SOS2_X + (BUTTON_WIDTH - gfx_text_width("SOS2", 2)) / 2,
-                 HEADER_Y + (CONTROL_HEIGHT - 16) / 2, "SOS2", 2, 0xf1f5f6);
-        if (!desktop_wifi_visible()) {
-            header_button(screen, WIFI_X, "WI-FI");
-            title_render(screen, 0, 0);
-            return;
+    if (panel == PANEL_DESKTOP) {
+        struct desktop_header bar = desktop_header();
+        if (bar.wifi > DESKTOP_MARGIN) {
+            unsigned room = bar.wifi - DESKTOP_GAP - DESKTOP_MARGIN;
+            gfx_text(screen, DESKTOP_MARGIN + (room - gfx_text_width("SOS2", 2)) / 2,
+                     HEADER_Y + (CONTROL_HEIGHT - 16) / 2, "SOS2", 2, DESKTOP_TEXT);
         }
-    } else header_button(screen, CLOSE_X, "CLOSE");
-    header_button(screen, HOME_X, "HOME");
+        page_host_button(screen, bar.wifi, HEADER_Y, bar.width, "WI-FI", false);
+        page_host_button(screen, bar.remote, HEADER_Y, bar.width, "REMOTE", false);
+        page_host_button(screen, bar.update, HEADER_Y, bar.width, "UPDATE", running(apps_update()));
+    } else {
+        if (!panel) header_button(screen, CLOSE_X, "CLOSE");
+        else gfx_text(screen, CLOSE_X + (BUTTON_WIDTH - gfx_text_width("SOS2", 2)) / 2,
+                      HEADER_Y + (CONTROL_HEIGHT - 16) / 2, "SOS2", 2, DESKTOP_TEXT);
+        header_button(screen, HOME_X, "HOME");
+    }
     title_render(screen, 0, 0);
 }
 
@@ -2041,14 +2145,18 @@ void page_host_volume(unsigned level, unsigned steps, bool headphones) {
 
 static void browser_render(struct framebuffer *screen) {
     if (!panel) return;
-    if (desktop_wifi_visible()) {
+    gfx_rect(screen, 0, SURFACE_TOP, (int)screen_width, USER_SURFACE_HEIGHT, DESKTOP_BACKGROUND);
+    if (panel == PANEL_WIFI) {
         desktop_wifi_render(screen);
         return;
     }
-    gfx_rect(screen, 0, SURFACE_TOP, (int)screen_width, USER_SURFACE_HEIGHT, 0x17232c);
+    if (panel == PANEL_REMOTE) {
+        desktop_remote_render(screen);
+        return;
+    }
     address_render(screen);
     page_host_button(screen, open_x(), ADDRESS_Y, BUTTON_WIDTH, "OPEN", false);
-    page_list_render(screen, 0, 0);
+    page_list_render(screen);
     launcher_render(screen);
 }
 
@@ -2129,7 +2237,7 @@ void page_host_render(void) {
             (void)display_present_region(display, &composition, d->x, d->y, d->width, d->height);
         }
         widget_count = 0;
-        if (address_damage && panel && !desktop_wifi_visible()) {
+        if (address_damage && panel == PANEL_DESKTOP) {
             address_render(&composition);
             (void)display_present_region(display, &composition, DESKTOP_MARGIN, ADDRESS_Y,
                                          address_width(), CONTROL_HEIGHT);

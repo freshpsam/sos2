@@ -130,14 +130,12 @@ def configure():
 
 def pack_web():
     from runtime_bundle import bundle
-    from build_native_render import RECORDS,prepare as prepare_dependency
-    from browser_fonts import resources as font_resources, subset
-    fonts=prepare_dependency(next(x for x in RECORDS if x['name']=='fonts'))
+    from browser_fonts import resources as font_resources
     linked=BASE/'webcore-build/bin/sos2-browser.elf'
     executable=BASE/'sos2-browser.elf'
     subprocess.run([arch.tool('strip'),'--strip-unneeded','-o',str(executable),str(linked)],check=True)
     # Web documents and assets live on the private writable disk, never here.
-    files={'/bin/browser':executable,'/lib/gles':gles.STRIPPED,'/fonts/LICENSE':fonts/'LICENSE'}
+    files={'/bin/browser':executable,'/lib/gles':gles.STRIPPED}
     roots=ROOT/'third_party/ca-certificates/mozilla.pem'
     if digest(roots)!='427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285':raise RuntimeError('Unexpected Mozilla trust bundle digest')
     # Web content and runtime configuration cannot change trust anchors. The
@@ -153,16 +151,10 @@ def pack_web():
     if at!=len(der) or not der:raise RuntimeError('Unexpected root certificate encoding')
     roots_der=BASE/'roots.der';roots_der.write_bytes(der)
     files['/certs/roots.der']=roots_der
-    # Web Audio's HRTF impulse responses, 88 KiB compressed, which the Nexus
-    # 5's boot partition has no room for: on ARM32 an HRTF panner is silent
-    # (platform/audio/sos2/AudioFileReaderSOS2.cpp).
+    # The compact ARM32 build saves about 88 KiB by omitting Web Audio's
+    # impulse responses. Its HRTF panner is silent (AudioFileReaderSOS2.cpp).
     if not arch.COMPACT:
         files['/audio/Composite.wav']=SOURCE/'Source/WebCore/platform/audio/resources/Composite.wav'
-    # DejaVu's upright faces cut to English text (tools/browser_fonts.py):
-    # WebKit slants them for italics (FontCacheSkia.cpp's synthetic oblique).
-    for family in ('DejaVuSans','DejaVuSerif','DejaVuSansMono'):
-        for style in ('','-Bold'):
-            name=family+style+'.ttf';files['/fonts/'+name]=subset(fonts/'ttf'/name,'latin')
     files.update(font_resources())
     from system_programs import SOURCES_SUFFIX,files as system_files,signature
     programs=signature();files.update(system_files())

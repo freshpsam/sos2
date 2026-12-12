@@ -15,7 +15,7 @@ static void help(void) {
     enum { GROUPS = 4 };
     static const char *const lines[][GROUPS] = {
         {"FOLDERS",   "FILES",      "APPS",      "SHELL"},
-        {"pwd",       "edit FILE",  "new ID",    "rabbit"},
+        {"pwd",       "edit FILE",  "create ID", "rabbit"},
         {"ls [DIR]",  "cp FROM TO", "build ID",  "help"},
         {"cd [DIR]",  "mv FROM TO", "delete ID", "quit"},
         {"mkdir DIR", "rm FILE"},
@@ -162,7 +162,7 @@ int main(void) {
         } else if (n == 3 && !strcmp(cmd, "cp")) copy_file(path, words[2]);
         else if (n == 3 && !strcmp(cmd, "mv")) move_file(path, words[2], cwd);
         else if (n == 2 && !strcmp(cmd, "edit")) edit(path);
-        else if (n == 2 && !strcmp(cmd, "new")) new_app(path);
+        else if (n == 2 && !strcmp(cmd, "create")) create_app(path);
         else if (n == 2 && !strcmp(cmd, "build")) build_app(path);
         else if (n == 2 && !strcmp(cmd, "delete")) delete_app(path);
         else if (n == 1 && !strcmp(cmd, "rabbit")) {

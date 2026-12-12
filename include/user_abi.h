@@ -127,6 +127,9 @@
 #define SYS_GAMEPAD_READ     55 /* struct user_gamepad *, count: how many stored */
 #define SYS_AUDIO_OPEN       56 /* 1 or 0: the stream */
 #define SYS_AUDIO_VOLUME     57 /* stream, 0 to USER_AUDIO_VOLUME_MAX */
+/* Only the Shell started by the Telnet server has a character terminal. */
+#define SYS_TERMINAL_READ    58 /* buffer, size, timeout: bytes read */
+#define SYS_TERMINAL_WRITE   59 /* data, size: bytes taken */
 
 /* Errors: the C library's errno values, negated (the same in the four
  * builds; sdk/runtime/system.c checks them against <errno.h>). */
@@ -335,7 +338,7 @@ struct user_start {
     user_ptr options;           /* a web page's engine options, or 0 */
     uint32_t process;           /* the process id */
     uint32_t cpus;              /* CPUs that run threads */
-    uint32_t surface_width, surface_height;
+    uint32_t surface_width, surface_height; /* both zero for the remote Shell */
     uint32_t counter_frequency; /* x64 and x86: the time counter's; 0 on ARM */
     user_ptr library;           /* the GL library's header, or 0 */
 };

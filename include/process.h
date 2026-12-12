@@ -67,6 +67,8 @@ int32_t process_web_open(void);
 /* Start an app (include/apps.h) in a new slot, like a page; same results. */
 struct app;
 int32_t process_app_open(const struct app *app);
+/* A separate instance of Shell with a character terminal and no desktop slot. */
+int32_t process_terminal_open(void);
 /* Whether a process, even one still being reclaimed, runs this app. */
 bool process_app_running(const struct app *app);
 #endif

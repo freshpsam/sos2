@@ -17,11 +17,10 @@ Painting, compositing and text on SOS2.
   duration), it spun the page forever.
 - Compositing: the RenderView paints into its own layer, as with
   Coordinated Graphics; fixed elements' layers follow page scrolling.
-- Text: fallback fonts from Skia's directory manager that cover a whole
-  cluster (emoji first where asked), supplementary characters shaped by
-  HarfBuzz, and emoji pages resolved character by character. As on GTK and
-  WPE, HarfBuzz also shapes the simple path's runs that kerning or
-  ligatures change: Skia has no Font::applyTransforms, so no text was
+- Text on SOS2 uses a fallback face that covers the whole cluster.
+  HarfBuzz shapes supplementary characters. As on GTK and WPE, it
+  also shapes the simple path's runs that kerning or ligatures change.
+  Skia has no Font::applyTransforms, so no text was
   kerned and no ligature formed, icon fonts' included. Variable web fonts
   take their optical size from the font size (font-optical-sizing: auto),
   which WebKit's Skia code left to do. The port unpacks WOFF and WOFF2
@@ -514,26 +513,6 @@ Painting, compositing and text on SOS2.
              return shouldUseComplexTextControllerForSimpleText();
  #else
              return false;
---- a/Source/WebCore/platform/graphics/FontCascadeFonts.cpp
-+++ b/Source/WebCore/platform/graphics/FontCascadeFonts.cpp
-@@ -556,7 +556,16 @@ GlyphData FontCascadeFonts::glyphDataForCharacter(char32_t c, const FontCascadeD
-         if (cacheEntry == cachedPages.end()) {
-             // We need to build the cache page. This can trigger font loading /
-             // cache changes, so build the entry on the stack, then insert.
--            GlyphPageCacheEntry newEntry { glyphPageFromFontRanges(pageNumber, realizeFallbackRangesAt(description, fontSelector, 0)) };
-+            auto& primaryRanges = realizeFallbackRangesAt(description, fontSelector, 0);
-+#if OS(SOS2)
-+            // A generic outline face can contain monochrome emoji. Its prefilled
-+            // glyph page would bypass the presentation policy in glyphDataForVariant.
-+            // Resolve these entries individually and cache the chosen fallback.
-+            bool perCharacter = primaryRanges.isGenericFontFamily() && resolvedEmojiPolicy != ResolvedEmojiPolicy::NoPreference;
-+            GlyphPageCacheEntry newEntry { perCharacter ? nullptr : glyphPageFromFontRanges(pageNumber, primaryRanges) };
-+#else
-+            GlyphPageCacheEntry newEntry { glyphPageFromFontRanges(pageNumber, primaryRanges) };
-+#endif
-             cacheEntry = cachedPages.add(pageNumber, WTF::move(newEntry)).iterator;
-         }
-         return cacheEntry->value.glyphDataForCharacter(c);
 --- a/Source/WebCore/platform/graphics/UnitBezier.h
 +++ b/Source/WebCore/platform/graphics/UnitBezier.h
 @@ -37,6 +37,7 @@ namespace WebCore {
@@ -747,50 +726,40 @@ Painting, compositing and text on SOS2.
          m_fontManager = SkFontMgr_New_Android(nullptr, SkFontScanner_Make_FreeType());
  #elif OS(WINDOWS)
          auto result = createDWriteFactory();
-@@ -134,7 +138,41 @@ RefPtr<Font> FontCache::systemFallbackForCharacterCluster(const FontDescription&
+@@ -134,2 +138,26 @@ RefPtr<Font> FontCache::systemFallbackForCharacterCluster(const FontDescription&
  
-     bool isEmoji = (codePointsIterator != codePoints.end() && *codePointsIterator == emojiVariationSelector) || preferColoredFont == PreferColoredFont::Yes;
- 
--#if OS(ANDROID) || PLATFORM(WIN)
 +#if OS(SOS2)
-+    // Skia's directory manager discovers fonts but its character fallback is
-+    // deliberately empty. Select a face that covers the whole visible cluster;
-+    // joiners and variation selectors are handled by HarfBuzz, not cmap lookup.
++    UNUSED_PARAM(preferColoredFont);
++    // Skia's directory manager has no character fallback. Find a face
++    // covering the whole cluster and let HarfBuzz handle joiners and selectors.
 +    auto& manager = fontManager();
 +    auto style = skiaFontStyle(description);
-+    auto coversCluster = [&](const sk_sp<SkTypeface>& candidate) {
-+        if (!candidate)
-+            return false;
-+        for (auto character : stringView.codePoints()) {
-+            if (!isDefaultIgnorableCodePoint(character) && !candidate->unicharToGlyph(character))
++    auto coversCluster = [&](const SkTypeface& face) {
++        for (auto character : codePoints) {
++            if (!isDefaultIgnorableCodePoint(character) && !face.unicharToGlyph(character))
 +                return false;
 +        }
 +        return true;
 +    };
 +    sk_sp<SkTypeface> typeface;
-+    if (isEmoji) {
-+        auto candidate = manager.matchFamilyStyle("Noto Color Emoji", style);
-+        if (coversCluster(candidate))
-+            typeface = WTF::move(candidate);
-+    }
-+    // Text presentation prefers an outline font; color-only characters can
-+    // still fall back to emoji if no outline face covers their cluster.
-+    for (unsigned pass = 0; pass < 2 && !typeface; ++pass) {
-+        for (int i = 0; i < manager.countFamilies(); ++i) {
-+            SkString family;
-+            manager.getFamilyName(i, &family);
-+            auto candidate = manager.matchFamilyStyle(family.c_str(), style);
-+            if (!coversCluster(candidate) || (!pass && FontPlatformData::skiaTypefaceHasAnySupportedColorTable(*candidate)))
-+                continue;
++    for (int i = 0; i < manager.countFamilies(); ++i) {
++        SkString family;
++        manager.getFamilyName(i, &family);
++        auto candidate = manager.matchFamilyStyle(family.c_str(), style);
++        if (candidate && coversCluster(*candidate)) {
 +            typeface = WTF::move(candidate);
 +            break;
 +        }
 +    }
-+#elif OS(ANDROID) || PLATFORM(WIN)
-     // FIXME: handle locale.
-     Vector<const char*, 1> bcp47;
-     if (isEmoji)
-@@ -179,7 +217,9 @@ bool FontCache::isSystemFontForbiddenForEditing(const String&)
++#else
+     bool isEmoji = (codePointsIterator != codePoints.end() && *codePointsIterator == emojiVariationSelector) || preferColoredFont == PreferColoredFont::Yes;
+@@ -144,4 +172,5 @@ RefPtr<Font> FontCache::systemFallbackForCharacterCluster(const FontDescription&
+     auto typeface = m_skiaSystemFallbackFontCache.fontForCharacterCluster(isEmoji ? "und-Zsye"_s : description.computedLocale(), stringView);
+ #endif
++#endif
+     if (!typeface)
+         return nullptr;
+@@ -179,7 +208,9 @@ bool FontCache::isSystemFontForbiddenForEditing(const String&)
  
  Ref<Font> FontCache::lastResortFallbackFont(const FontDescription& fontDescription)
  {
@@ -801,7 +770,7 @@ Painting, compositing and text on SOS2.
      const auto defaultFontName = "Times New Roman"_s;
  #else
      const auto defaultFontName = "serif"_s;
-@@ -451,7 +491,7 @@ void FontCache::platformInvalidate()
+@@ -451,7 +482,7 @@ void FontCache::platformInvalidate()
  void FontCache::platformPurgeInactiveFontData()
  {
      m_harfBuzzFontCache.clear();

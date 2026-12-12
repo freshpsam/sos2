@@ -1,6 +1,7 @@
 #include "file_server.h"
 #include "fs.h"
 #include "network_server.h"
+#include "page_host.h"
 #include "platform.h"
 #include "remote_desktop.h"
 #include "vm.h"
@@ -51,8 +52,8 @@ enum {
 _Static_assert(STEP_BYTES <= USER_FILE_IO_MAX && STEP_LEAST <= RING_BYTES,
                "a step is one file call");
 _Static_assert(COMMAND_BYTES > LINE_MAX, "a whole line and its end fit");
-_Static_assert(MEMP_NUM_TCP_PCB_LISTEN >= 2 + SESSIONS,
-               "the remote desktop's listener, the server's and a session's each");
+_Static_assert(MEMP_NUM_TCP_PCB_LISTEN >= 3 + SESSIONS,
+               "VNC, FTP, Telnet and one data listener per FTP session");
 
 enum phase { FREE, USER, PASS, READY };
 /* The data connection: none, listened for (PASV), to make (PORT), being
@@ -830,6 +831,7 @@ static void execute(struct session *s, const char *verb, const char *argument) {
             s->failed = true;
         } else {
             s->phase = READY;
+            page_host_remote_changed();
             s->deadline = loop_time_us() + IDLE_US;
             reply(s, "230 Logged in\r\n");
         }
@@ -1028,15 +1030,16 @@ static void control_lost(void *argument, err_t error) {
     s->failed = true;
 }
 
-/* A connection, taken from the device's own subnet while a session is free;
- * lwIP aborts one refused. */
+/* Take a control connection while a session is free. Its peer also owns
+ * the session's active and passive data connections. */
 static err_t control_accepted(void *argument, struct tcp_pcb *pcb, err_t error) {
     (void)argument;
     if (error != ERR_OK || !pcb) return ERR_VAL;
     struct session *s = 0;
     for (unsigned i = 0; i < SESSIONS && !s; ++i)
         if (state.sessions[i].phase == FREE) s = &state.sessions[i];
-    if (!remote_desktop_password()[0] || !s || !network_admit(pcb)) return ERR_MEM;
+    if (!remote_desktop_password()[0] || !s) return ERR_MEM;
+    network_configure_client(pcb);
     memset(s, 0, sizeof(*s));
     ++state.open;
     s->control = pcb;
@@ -1067,19 +1070,33 @@ static void session_end(struct session *s) {
         network_close(s->control);
     }
     if (s->held) pbuf_free(s->held);
-    if (s->ring) vm_cpu_free(s->ring, RING_PAGES);
+    if (s->ring) {
+        vm_cpu_free(s->ring, RING_PAGES);
+        page_host_remote_changed();
+    }
     memset(s, 0, sizeof(*s));
     --state.open;
 }
 
+const char *file_server_peer(unsigned slot) {
+    if (slot >= SESSIONS) return 0;
+    const struct session *s = &state.sessions[slot];
+    return s->phase == READY && !s->failed ? ip4addr_ntoa(&s->peer) : 0;
+}
+
+void file_server_disconnect(void) {
+    for (unsigned i = 0; i < SESSIONS; ++i)
+        if (state.sessions[i].phase != FREE) state.sessions[i].failed = true;
+}
+
 void file_server_poll(bool addressed) {
     if (!state.ready) return;
-    bool enabled = remote_desktop_password()[0] != 0;
+    bool enabled = addressed && remote_desktop_password()[0];
     network_listen(&state.listener, enabled, FILE_SERVER_PORT, control_accepted, 0);
     for (unsigned i = 0; i < SESSIONS && state.open; ++i) {
         struct session *s = &state.sessions[i];
         if (s->phase == FREE) continue;
-        if (!enabled || !addressed) s->failed = true;
+        if (!enabled) s->failed = true;
         else if (loop_time_us() >= s->deadline) {
             reply(s, "421 Timeout\r\n");
             s->failed = true;

@@ -1,6 +1,6 @@
 #include "desktop_wifi.h"
 #include "wifi_setup.h"
-#include "remote_desktop.h"
+#include "network.h"
 #include "page_host.h"
 #include "display.h"
 #include "screen_keyboard.h"
@@ -10,7 +10,6 @@
 enum {
     BACK = 1,
     SCAN,
-    REMOTE,
     CONNECT,
     FORGET,
     PASSWORD,
@@ -23,20 +22,9 @@ enum {
     CARD = 100
 };
 
-/* Bands across the width under the top bar, in the desktop's measures
- * (page_host.h). The list: the title with the status under it, which has
- * the address once connected (while the remote desktop is on, whatever the
- * network is: a viewer connects to it), and on the right Remote, then Scan
- * Networks; the saved network across the width; then the nearby networks
- * as cards, as many columns as fit cards CARD_MIN wide and as many rows as
- * fit above a line of small text (the page of several) over Previous and
- * Next. A network's page: its name with the status under it and, for a
- * network with both, WPA2 and WPA3 on the right; then the password and Show
- * on one row; then Connect (or Forget) and Back, to the list, which the
- * keyboard (from y 266) leaves in view. Previous and Next, and Connect and
- * Back, are a pair: each half the width between the margins, a group's
- * space apart. Remote is the remote desktop's switch (remote_desktop.h):
- * while on, its label shows the password once ready. */
+/* The saved network spans the screen. Nearby networks use the same
+ * paged card grid as open browser pages. The network detail controls
+ * stay above the touch keyboard. */
 enum {
     HEADER_Y = SURFACE_TOP + DESKTOP_GAP,
     TITLE_Y = HEADER_Y + 2,
@@ -46,14 +34,11 @@ enum {
     SAVED_Y = HEADER_Y + CONTROL_HEIGHT + DESKTOP_SPACE,
     CARD_HEIGHT = PAGE_CARD_HEIGHT,
     CARD_PITCH = PAGE_CARD_PITCH,
-    PAGING_Y = SURFACE_TOP + USER_SURFACE_HEIGHT - DESKTOP_SPACE - CONTROL_HEIGHT,
-    NOTE_Y = PAGING_Y - DESKTOP_GAP - 7, /* small text, a gap above the buttons */
+    GRID_ROWS = (SCREEN_HEIGHT - DESKTOP_SPACE - SAVED_Y + DESKTOP_GAP) / CARD_PITCH,
     LABEL_Y = SAVED_Y,
     FIELD_Y = LABEL_Y + 7 + DESKTOP_GAP,
     ACTION_Y = FIELD_Y + CONTROL_HEIGHT + DESKTOP_SPACE,
-    /* Most cards a page shows: the widest desktop's columns in every row
-     * above Previous and Next, as without a saved network. */
-    CARDS_MAX = PAGE_CARD_COLUMNS(USER_SURFACE_WIDTH_MAX) * ((PAGING_Y - SAVED_Y) / CARD_PITCH)
+    CARDS_MAX = PAGE_CARD_COLUMNS * GRID_ROWS
 };
 
 static unsigned screen_w(void) { return page_host_surface_width(); }
@@ -62,20 +47,13 @@ static bool visible, detail, editing, reveal, all;
 
 static unsigned right_x(void) { return screen_w() - DESKTOP_MARGIN - RIGHT_WIDTH; }
 
-/* Remote, on the list, left of Scan Networks. */
-static unsigned remote_x(void) { return right_x() - BUTTON_PITCH; }
-
-/* The title, a network's name and the status: all but the right-hand
- * buttons and a gap. */
-static unsigned status_width(void) {
-    return (detail ? right_x() : remote_x()) - DESKTOP_SPACE - DESKTOP_MARGIN;
-}
+static unsigned status_width(void) { return right_x() - DESKTOP_SPACE - DESKTOP_MARGIN; }
 
 /* A pair's buttons: the first from the left margin, the second to the right
  * one. */
-static unsigned pair_width(void) { return (screen_w() - 2 * DESKTOP_MARGIN - DESKTOP_SPACE) / 2; }
+static unsigned pair_width(void) { return (screen_w() - 2 * DESKTOP_MARGIN - DESKTOP_GAP) / 2; }
 
-static unsigned pair_second_x(void) { return screen_w() - DESKTOP_MARGIN - pair_width(); }
+static unsigned pair_second_x(void) { return DESKTOP_MARGIN + pair_width() + DESKTOP_GAP; }
 
 /* The password field, then Show, a gap apart. */
 static unsigned password_width(void) { return screen_w() - 2 * DESKTOP_MARGIN - BUTTON_PITCH; }
@@ -87,7 +65,6 @@ static int pressed = -1;
 static char password[64];
 static struct wifi_network selected, pressed_network;
 static const char *message;
-static char ip_address[16];
 static void render_password(struct framebuffer *, unsigned, unsigned);
 static void render_status(struct framebuffer *, unsigned, unsigned);
 
@@ -117,12 +94,10 @@ static void clear_password(void) {
  * nearby networks down a row). */
 struct drawn_screen {
     bool valid, detail, forget, edit_password, saved, previous, next;
-    unsigned cards, grid_y, per_page;
+    unsigned cards, grid_y, grid_height, per_page;
     struct wifi_network saved_network, card[CARDS_MAX];
 };
 static struct drawn_screen drawn;
-
-bool desktop_wifi_visible(void) { return visible; }
 
 bool desktop_wifi_editing(void) { return visible && detail && editing; }
 
@@ -251,16 +226,13 @@ static int hit(unsigned x, unsigned y) {
     bool header = y >= HEADER_Y && y < HEADER_Y + CONTROL_HEIGHT, right = x >= right_x();
     if (!drawn.detail) {
         if (header && right) return SCAN;
-        if (header && x >= remote_x() && x < remote_x() + BUTTON_WIDTH) return REMOTE;
         if (drawn.saved && y >= SAVED_Y && y < SAVED_Y + CARD_HEIGHT) return SAVED;
-        if (y >= drawn.grid_y && y < PAGING_Y) {
-            int index = page_host_card_at(x, y, drawn.grid_y);
-            if (index >= 0 && (unsigned)index < drawn.cards) return CARD + index;
-        }
-        if (y >= PAGING_Y && y < PAGING_Y + CONTROL_HEIGHT) {
-            if (x < DESKTOP_MARGIN + pair_width() && drawn.previous) return PREVIOUS;
-            if (x >= pair_second_x() && drawn.next) return NEXT;
-        }
+        if (y < drawn.grid_y || y >= drawn.grid_y + drawn.grid_height) return -1;
+        int direction = page_host_arrow_at(x);
+        if (direction < 0 && drawn.previous) return PREVIOUS;
+        if (direction > 0 && drawn.next) return NEXT;
+        int index = page_host_card_at(x, y, drawn.grid_y);
+        if (index >= 0 && (unsigned)index < drawn.cards) return CARD + index;
     } else {
         if (header && right && both_modes())
             return x < right_x() + BUTTON_WIDTH ? WPA2 : x >= right_x() + BUTTON_PITCH ? WPA3 : -1;
@@ -283,8 +255,6 @@ static void action(unsigned action) {
         clear_password();
         editing = false;
         detail = false;
-    } else if (action == REMOTE) {
-        if (!remote_desktop_set(!remote_desktop_on())) message = "Remote desktop unavailable";
     } else if (action == SCAN) {
         if (wifi_setup_scan()) page = 0;
         else message = "Wi-Fi is busy or unavailable";
@@ -367,6 +337,11 @@ void desktop_wifi_key(const struct user_event *event, char text) {
         return;
     }
     if (!editing || security == WIFI_OPEN) return;
+    if (screen_keyboard_paste(event)) {
+        message = page_host_paste_field(password, sizeof(password), &length, &cursor, &all);
+        page_host_redraw();
+        return;
+    }
     if (event->code == 30 && (event->modifiers & USER_KEY_CTRL)) {
         all = true;
         redraw_password();
@@ -463,9 +438,7 @@ static void render_password(struct framebuffer *s, unsigned x, unsigned y) {
     wifi_secret_clear(line, sizeof(line));
 }
 
-/* A message, else the state; none once connected with an address, which
- * shows instead ("Connected" would say less). */
-static const char *status_text(bool address) {
+static const char *status_text(void) {
     const struct wifi_setup_view *v = wifi_setup_view();
     if (message) return message;
     if (v->message) return v->message;
@@ -473,7 +446,11 @@ static const char *status_text(bool address) {
         case WIFI_RADIO_STARTING: return "Starting Wi-Fi...";
         case WIFI_RADIO_SCANNING: return "Scanning...";
         case WIFI_RADIO_CONNECTING: return "Connecting...";
-        case WIFI_RADIO_CONNECTED: return address ? 0 : "Getting IP address...";
+        case WIFI_RADIO_CONNECTED:
+            if (detail && (!same_name(&selected, &v->radio.current) ||
+                           !(v->radio.current.modes & (1u << security))))
+                return "Not connected";
+            return network_address() ? "Connected" : "Getting IP address...";
         case WIFI_RADIO_IDLE:
             return v->has_saved || v->radio.scan_generation ? "Select a network" : "Ready";
         case WIFI_RADIO_FAILED: return v->radio.message ? v->radio.message : "Could not connect";
@@ -481,74 +458,30 @@ static const char *status_text(bool address) {
     }
 }
 
-/* Under the title or the network's name, on one line: the address once
- * connected, then any message (a failed attempt that fell back to the saved
- * network, say), otherwise the status. A hardware failure longer than the
- * room keeps its start. */
 static void render_status(struct framebuffer *s, unsigned x, unsigned y) {
     if (!visible) return;
-    gfx_rect(s, x, y, status_width(), STATUS_HEIGHT, 0x17232c);
-    /* A viewer connects to the address over any network, an Ethernet too. */
-    bool address = ip_address[0] &&
-                   (wifi_setup_view()->radio.state == WIFI_RADIO_CONNECTED || remote_desktop_on());
-    const char *text = status_text(address);
-    int left = (int)x, right = (int)(x + status_width());
-    if (address) {
-        gfx_text(s, left, (int)y + 4, "IP:", 1, 0xb9c9d0);
-        gfx_text(s, left + 24, (int)y + 4, ip_address, 1, 0xf1f5f6);
-        left += 24 + gfx_text_width(ip_address, 1) + 12;
-    }
-    if (!text || right <= left) return;
-    gfx_text_within(s, left, (int)y + 4, text, 1, 0xf1f5f6, (unsigned)(right - left));
-}
-
-void desktop_wifi_network_status(const char *address) {
-    char next[16] = {0};
-    unsigned n = 0;
-    if (address)
-        while (n < sizeof(next) - 1 &&
-               ((address[n] >= '0' && address[n] <= '9') || address[n] == '.')) {
-            next[n] = address[n];
-            ++n;
-        }
-    if (address && address[n]) next[0] = 0;
-    if (strcmp(next, ip_address)) {
-        memcpy(ip_address, next, sizeof(next));
-        if (visible) redraw_status();
-    }
-}
-
-/* Small text above Previous and Next, which the cards end a gap above: the
- * page, and that the scan list overflowed. */
-static void paging_notes(struct framebuffer *s, unsigned page_number, unsigned pages, bool truncated) {
-    char text[64], *o = text;
-    if (pages > 1) {
-        o = decimal(stpcpy(o, "PAGE "), page_number);
-        o = decimal(stpcpy(o, " OF "), pages);
-        if (truncated) o = stpcpy(o, " / ");
-    }
-    *o = 0;
-    if (truncated) strcpy(o, "SOME NETWORKS COULD NOT BE LISTED");
-    gfx_text(s, DESKTOP_MARGIN, NOTE_Y, text, 1, 0xb9c9d0);
+    gfx_rect(s, x, y, status_width(), STATUS_HEIGHT, DESKTOP_BACKGROUND);
+    gfx_text_within(s, (int)x, (int)y + 4, status_text(), 1, DESKTOP_TEXT, status_width());
 }
 
 void desktop_wifi_render(struct framebuffer *s) {
     if (!visible) return;
     const struct wifi_setup_view *v = wifi_setup_view();
     unsigned w = screen_w();
-    gfx_rect(s, 0, SURFACE_TOP, w, USER_SURFACE_HEIGHT, 0x17232c);
     if (!detail) {
         gfx_text(s, DESKTOP_MARGIN, TITLE_Y, "WI-FI", 2, 0xf1f5f6);
-        const char *remote = remote_desktop_password();
-        if (!remote[0]) remote = remote_desktop_on() ? "VNC WAIT" : "REMOTE";
-        page_host_button(s, remote_x(), HEADER_Y, BUTTON_WIDTH, remote, false);
+        if (v->radio.scan_truncated) {
+            const char *note = "SOME NETWORKS COULD NOT BE LISTED";
+            gfx_text(s, right_x() - DESKTOP_SPACE - (unsigned)gfx_text_width(note, 1),
+                     TITLE_Y + 4, note, 1, DESKTOP_MUTED);
+        }
         page_host_button(s, right_x(), HEADER_Y, RIGHT_WIDTH, "SCAN NETWORKS", false);
         if (v->has_saved) card(s, DESKTOP_MARGIN, SAVED_Y, w - 2 * DESKTOP_MARGIN, &v->saved, true);
         /* Saving a profile takes its network out of the list, which can end
          * the last page: show the new last one. */
-        unsigned count = listed_count(v), cols = page_host_card_columns(), cw = page_host_card_width(),
+        unsigned count = listed_count(v),
                  grid = v->has_saved ? SAVED_Y + CARD_PITCH : SAVED_Y,
-                 per_page = cols * ((NOTE_Y - grid) / CARD_PITCH);
+                 rows = GRID_ROWS - v->has_saved, per_page = PAGE_CARD_COLUMNS * rows;
         if (page && page * per_page >= count) page = count ? (count - 1) / per_page : 0;
         drawn = (struct drawn_screen){.valid = true,
                                       .saved = v->has_saved,
@@ -556,22 +489,21 @@ void desktop_wifi_render(struct framebuffer *s) {
                                       .previous = page != 0,
                                       .next = (page + 1) * per_page < count,
                                       .grid_y = grid,
+                                      .grid_height = PAGE_GRID_HEIGHT(rows),
                                       .per_page = per_page};
         for (unsigned i = 0; i < per_page && page * per_page + i < count; ++i) {
             const struct wifi_network *network = listed_network(v, page * per_page + i);
-            card(s, page_host_card_x(i % cols), grid + (i / cols) * CARD_PITCH, cw, network, false);
+            struct page_column col = page_host_card_column(i % PAGE_CARD_COLUMNS);
+            card(s, col.x, grid + i / PAGE_CARD_COLUMNS * CARD_PITCH, col.width, network, false);
             drawn.card[drawn.cards++] = *network;
         }
         /* The status says "Scanning..."; only a finished scan's empty result shows here. */
         if (no_networks(v))
-            gfx_text(s, DESKTOP_MARGIN, (int)grid + 4,
+            gfx_text(s, PAGE_GRID_LEFT, (int)grid + 4,
                      v->has_saved && v->radio.count ? "NO OTHER NETWORKS FOUND"
                                                     : "NO NETWORKS FOUND",
                      1, 0xb9c9d0);
-        if (drawn.previous)
-            page_host_button(s, DESKTOP_MARGIN, PAGING_Y, pair_width(), "PREVIOUS", false);
-        if (drawn.next) page_host_button(s, pair_second_x(), PAGING_Y, pair_width(), "NEXT", false);
-        paging_notes(s, page + 1, count ? (count + per_page - 1) / per_page : 1, v->radio.scan_truncated);
+        page_host_arrows(s, drawn.grid_y, drawn.grid_height, drawn.previous, drawn.next);
     } else {
         /* The name, escaped: at the title's size where it fits on one line,
          * else smaller on up to two. */
@@ -606,7 +538,8 @@ void desktop_wifi_render(struct framebuffer *s) {
                      "OPEN NETWORK / NO PASSWORD", 1, 0xb9c9d0);
         page_host_button(s, DESKTOP_MARGIN, ACTION_Y, pair_width(),
                          drawn.forget ? "FORGET" : "CONNECT", false);
-        page_host_button(s, pair_second_x(), ACTION_Y, pair_width(), "BACK", false);
+        page_host_button(s, pair_second_x(), ACTION_Y, w - DESKTOP_MARGIN - pair_second_x(),
+                         "BACK", false);
     }
     render_status(s, DESKTOP_MARGIN, STATUS_Y);
 }

@@ -8,7 +8,7 @@
  * its BSS and stay within a direct ARM branch of its functions. */
 #define APP_PAYLOAD (USER_IMAGE_BASE + 0x01000000u)
 
-void new_app(const char *id);
+void create_app(const char *id);
 bool read_project(const char *id, struct app_launcher *launcher);
 void build_app(const char *id);
 void delete_app(const char *id);

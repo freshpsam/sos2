@@ -21,8 +21,8 @@ Open work; the other documents describe what exists.
    databases on disk, one copy for all of a site's pages: each page now
    keeps its own in memory. Service workers that see another process's
    updates, and navigations the network redirects matched to registrations
-   again. On ARM32, AVIF images, VP8 and VP9 video and brotli's encoder,
-   which the phones' boot partitions have no room for. Draw WebGL on the
+   again. Add AVIF images, VP8 and VP9 video and brotli's encoder on ARM32
+   within the Nexus 5's 22 MiB boot partition. Draw WebGL on the
    tablet's GPU, as the phones do on theirs. Popups in their opener's
    process, so that `window.open()` returns a window the opener can script:
    each opens as a page of its own now, and the call returns null. Add

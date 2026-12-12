@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <pthread.h>
 #include <sys/types.h>
-#include <user_abi.h>
+#include <sos2.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -15,6 +15,11 @@ extern "C" {
  * first thread's stack, a web page's engine options, the process id, the CPU
  * count and the surface's size. */
 const struct user_start *sos2_start(void);
+
+/* The remote Shell's character stream. Read waits like sos2_event_read.
+ * Write returns how many bytes were queued, zero while the client is slow. */
+int sos2_terminal_read(void *data, unsigned size, uint32_t timeout_us);
+int sos2_terminal_write(const void *data, unsigned size);
 
 int sos2_memory_info(struct user_memory_info *info);
 #ifdef __LP64__
@@ -64,11 +69,9 @@ int sos2_browser_command(struct user_browser_command *command);
 int sos2_browser_state(const struct user_browser_state *state);
 int sos2_browser_open(const struct user_browser_command *command);
 int sos2_browser_notice(const char *text, size_t length);
-/* The system's clipboard, UTF-8 text that any program may set (length
- * bytes, USER_CLIPBOARD_MAX at most; 0 empties it) or read: up to size bytes
- * into buffer, the result the text's whole length, which may be more. */
+/* The browser sets the system clipboard (UTF-8, at most USER_CLIPBOARD_MAX
+ * bytes, 0 empties it). The shared read call is in <sos2.h>. */
 int sos2_clipboard_write(const char *text, size_t length);
-int sos2_clipboard_read(char *buffer, size_t size);
 /* The USB gamepads' first count slots (USER_GAMEPAD_MAX at most) into pads,
  * and how many it filled: none while the process is not on screen. There is
  * no event: a program polls, as often as it draws. */

@@ -24,7 +24,7 @@ static const struct {
 };
 
 /* The keys on a 480 by 480 plan, which the keyboard's own size stretches
- * (sx, sy): a bar with HIDE from y 266, then four rows of keys 40 high, 6
+ * (sx, sy): a bar with PASTE and HIDE from y 266, then four rows of keys 40 high, 6
  * apart, the last ending 6 above the bottom. */
 enum {
     PLAN = 480,
@@ -32,7 +32,8 @@ enum {
     BAR_Y = PLAN_TOP + 2,
     ROW_Y = 296,
     ROW_PITCH = 46,
-    KEY_H = 40
+    KEY_H = 40,
+    KEY_V = 47
 };
 
 static bool key_at(unsigned id, bool symbols, bool shift, struct screen_key *key) {
@@ -94,13 +95,15 @@ static bool key_at(unsigned id, bool symbols, bool shift, struct screen_key *key
             key->code = 28;
             strcpy(key->label, "ENTER");
         }
-    } else if (id == 33) {
-        key->x = 400;
+    } else if (id == 33 || id == SCREEN_PASTE_ID) {
+        bool paste = id == SCREEN_PASTE_ID;
+        key->x = paste ? 320 : 400;
         key->y = BAR_Y;
         key->w = 76;
         key->h = ROW_Y - 4 - BAR_Y;
-        key->action = SCREEN_HIDE;
-        strcpy(key->label, "HIDE");
+        key->action = paste ? SCREEN_PASTE : SCREEN_HIDE;
+        if (paste) key->code = KEY_V;
+        strcpy(key->label, paste ? "PASTE" : "HIDE");
     } else return false;
     if (symbols && shift && id < 19) {
         key->code = extra_symbols[id].code;
@@ -156,18 +159,18 @@ static bool screen_keyboard_hit(const struct screen_keyboard *keyboard, uint32_t
     for (unsigned id = 0; screen_keyboard_key(keyboard, id, key); ++id)
         if (x >= (unsigned)key->x && x < (unsigned)(key->x + key->w) && y >= (unsigned)key->y &&
             y < (unsigned)(key->y + key->h))
-            return true;
+            return key->action != SCREEN_PASTE || keyboard->paste_available;
     return false;
 }
 
 static void emit_key(const struct screen_key *key, unsigned flags, screen_keyboard_emit emit,
                      void *context) {
     if (!emit) return;
-    struct user_event event = {.type = USER_EVENT_KEY,
-                               .code = key->code,
-                               .flags = flags,
-                               .modifiers =
-                                   (flags & USER_EVENT_DOWN) && key->shift ? USER_KEY_SHIFT : 0};
+    struct user_event event = {.type = USER_EVENT_KEY, .code = key->code, .flags = flags};
+    if (flags & USER_EVENT_DOWN) {
+        if (key->action == SCREEN_PASTE) event.modifiers = USER_KEY_CTRL;
+        else if (key->shift) event.modifiers = USER_KEY_SHIFT;
+    }
     emit(context, &event, flags & USER_EVENT_DOWN ? key->text : 0);
 }
 
@@ -217,7 +220,7 @@ bool screen_keyboard_handle(struct screen_keyboard *keyboard, const struct point
                 keyboard->symbols = !keyboard->symbols;
                 keyboard->shift = false;
             } else {
-                if (!keyboard->symbols) keyboard->shift = false;
+                if (!keyboard->symbols && key.action != SCREEN_PASTE) keyboard->shift = false;
                 if (!backspace) {
                     emit_key(&key, USER_EVENT_DOWN, emit, context);
                     emit_key(&key, 0, emit, context);
@@ -271,16 +274,23 @@ void screen_keyboard_render(const struct screen_keyboard *keyboard, struct frame
              font_scale(keyboard, 1), 0xb9c9d0);
     struct screen_key key;
     for (unsigned id = 0; screen_keyboard_key(keyboard, id, &key); ++id) {
+        bool disabled = key.action == SCREEN_PASTE && !keyboard->paste_available;
         bool accent =
             key.id == keyboard->pressed || (key.action == SCREEN_SHIFT && keyboard->shift);
-        uint32_t fill = accent ? 0x61e0bd : key.code == 28 ? 0x396d67 : 0x344952;
+        uint32_t fill = disabled ? 0x22363f : accent ? 0x61e0bd
+                        : key.code == 28 ? 0x396d67 : 0x344952;
         gfx_rect(screen, key.x - origin_x, key.y - origin_y, key.w, key.h, fill);
         unsigned scale = font_scale(keyboard, strlen(key.label) > 3 ? 1 : 2);
         int width = gfx_text_width(key.label, scale);
         gfx_text(screen, key.x + (key.w - width) / 2 - origin_x,
                  key.y + (key.h - 7 * (int)scale) / 2 - origin_y, key.label, scale,
-                 accent ? 0x102820 : 0xf4f8fa);
+                 disabled ? 0xb9c9d0 : accent ? 0x102820 : 0xf4f8fa);
     }
+}
+
+bool screen_keyboard_paste(const struct user_event *event) {
+    return event->code == KEY_V && (event->modifiers & USER_KEY_CTRL) &&
+           !(event->modifiers & (USER_KEY_ALT | USER_KEY_META));
 }
 
 char screen_keyboard_text(const struct user_event *event) {

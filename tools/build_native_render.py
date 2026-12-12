@@ -21,8 +21,6 @@ RECORDS=json.loads((ROOT/'tools/browser/native-render.lock.json').read_text())['
 
 def fetch():
     for record in RECORDS:download(record['url'],DOWNLOADS/record['archive'],record['sha256'])
-    from browser_fonts import fetch as fetch_fonts
-    fetch_fonts()
 
 
 def prepare(record):

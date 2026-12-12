@@ -58,12 +58,12 @@ One scheme names everything that crosses to the kernel:
 
 - A call is `SYS_<OBJECT>_<VERB>`, or `SYS_<OBJECT>_<NOUN>` where it only
   reads or sets that noun. The objects are PROCESS, CLOCK, RANDOM, THREAD,
-  MEMORY, FILE (a handle), PATH (a name), VOLUME, NET, SURFACE, EVENT,
+  MEMORY, FILE (a handle), PATH (a name), VOLUME, NET, SURFACE, EVENT, TERMINAL,
   HAPTIC, CLIPBOARD, GAMEPAD, AUDIO, GPU, UPDATE and BROWSER. `SYS_GPU` and
   `SYS_UPDATE`, which Mesa and Update alone call, take their verb as a
   first argument, an operation.
 - What streams is opened, closed, read and written: OPEN, CLOSE, READ and
-  WRITE mean the same for files, connections, events and sound.
+  WRITE mean the same for files, connections, events, terminals and sound.
 - INFO describes a thing; STATUS is the state of a stream the process
   opened.
 - A constant is `USER_<OBJECT>_<NAME>`, a structure
@@ -344,12 +344,12 @@ while many programs use the network.
 
 ## Surface and events
 
-A process draws one surface: `surface_width` pixels wide (640 to 1152, 853
-on a 16:9 screen, fixed for the boot; the start block has it) and 432 tall
-(`USER_SURFACE_HEIGHT`), under the desktop's top bar. Pixels are 32-bit
-`0xXXRRGGBB`, the top byte ignored, top row first, rows the surface's width
-apart. The kernel
-keeps its own copy of what was presented, and scales it to the screen.
+A desktop process draws one surface under the top bar. The start block
+gives its width in `surface_width`, fixed for the boot at 640 to 1152
+pixels (853 on a 16:9 screen). Its height is 432 pixels
+(`USER_SURFACE_HEIGHT`). Each row holds `surface_width` 32-bit
+`0xXXRRGGBB` pixels, top row first. The kernel ignores the top byte,
+keeps a copy of the presented pixels and scales them to the screen.
 
 | No. | Call | Arguments | Result |
 | --- | --- | --- | --- |
@@ -361,6 +361,14 @@ keeps its own copy of what was presented, and scales it to the screen.
 | 53 | `SYS_CLIPBOARD_WRITE` | text, length | 0 |
 | 54 | `SYS_CLIPBOARD_READ` | buffer, size | the text's length |
 | 55 | `SYS_GAMEPAD_READ` | `struct user_gamepad *`, count | slots stored |
+| 58 | `SYS_TERMINAL_READ` | buffer, size, timeout in µs | bytes read |
+| 59 | `SYS_TERMINAL_WRITE` | data, size | bytes queued |
+
+Only the [Telnet Shell](architecture.md#telnet) uses the two terminal calls.
+Its start block gives zero for both surface dimensions. It reads bytes
+with the same timeout rules as `SYS_EVENT_READ`. Writes may be partial
+and return zero while the send buffer is full. Other processes get
+`USER_ENOSYS` from both calls.
 
 - **`SYS_SURFACE_PRESENT`** shows a frame: `pixels`, always the address of
   a whole surface's buffer, and up to 12 rectangles of it
@@ -373,8 +381,11 @@ keeps its own copy of what was presented, and scales it to the screen.
 - A process's first frame must be the whole surface. Rectangles lie inside
   the surface and are not empty (`USER_EINVAL`).
 - **`SYS_SURFACE_KEYBOARD`** asks for the touch keyboard (1) or puts it
-  away (0). While it is up, 218 rows of the surface show above it; a
-  surface event tells.
+  away (0). While it is up, 218 rows of the surface show above it. A
+  surface event reports the change. **Paste** beside **Hide** sends
+  **Ctrl+V** to the focused program. For raw events, handle the
+  `USER_EVENT_KEY` press (`USER_EVENT_DOWN`, code 47, `USER_KEY_CTRL`)
+  and read the text with `sos2_clipboard_read`.
 - **`SYS_SURFACE_MULTITOUCH`** opts a native app in (1) or out (0) of
   per-contact events from built-in touchscreens. Mouse and remote input
   still send pointer events.
@@ -516,10 +527,16 @@ the top bar, reads events and keeps its files in its own `/data`.
 
 ## Shell
 
-Open **SHELL** beside **UPDATE**. Shell works without an app installation
-or a data disk. It starts in `/data/shell` and can access all persistent files,
+Tap **+** in the Shell dock above the app dock. Each tap opens a new
+Shell with its own working directory and private `/tmp`. Press **Home**
+to leave it running, then tap its numbered tile to resume it. **Close**
+or the `quit` command ends just that Shell.
+
+Shell works without an app installation or a data disk. It starts in
+`/data/shell` and can access all persistent files,
 including app projects and system settings. A RAM session loses changes at
-reboot. Use the on-screen or hardware keyboard to enter commands. Put
+reboot. Use the on-screen or hardware keyboard or connect to a separate
+[Shell over Telnet](architecture.md#telnet). Put
 quotes around a path with spaces, as in `mkdir "my project"`.
 
 | Command | What it does |
@@ -531,15 +548,21 @@ quotes around a path with spaces, as in `mkdir "my project"`.
 | `edit FILE` | Open a text file up to 32 KiB. If the file is missing, Shell creates it immediately. |
 | `rm FILE` | Remove a file. |
 | `cp FROM TO`, `mv FROM TO` | Copy a file, or move a file or folder within a volume. Choose an unused destination name. Shell follows the current folder if you move it. |
-| `new hello` | Create `/apps/hello` with the project folders and `src/app.json`. Existing projects are left alone. |
+| `create hello` | Create `/apps/hello` with the project folders and `src/app.json`. Existing projects are left alone. |
 | `build hello` | Build the project and enable its dock icon, or replace the previous build. |
 | `delete hello` | Erase the whole project, including source files and saved data. |
 | `rabbit` | Start the [Rabbit interpreter](rabbit.md) in this folder. Type `:quit` to return to Shell. |
 | `help`, `quit` | List commands or close Shell. |
 
-In the editor, type text directly. Tap **SAVE** to write the file or
-**QUIT** to return to Shell. If you have unsaved changes, tap
-**QUIT** twice to discard them. Use the arrow keys to move the cursor.
+Hold a finger on text in the browser and tap **Copy** in the side bar.
+Tap **Paste** on the touch keyboard or press **Ctrl+V**. At a Shell or
+Rabbit prompt, only the first line appears. Press Enter to submit it.
+In the editor, paste inserts multiple lines at the cursor using the file's
+line endings. If the edit would exceed 32 KiB, the file stays unchanged.
+Move with the arrow keys.
+Press **Ctrl+S** to save and **Ctrl+Q** to return to Shell. To discard
+unsaved changes, press **Ctrl+Q** twice. On a touchscreen you can also
+tap **SAVE** and **QUIT** on the status line.
 In a long directory listing, press Enter at the paging prompt for more
 or `q` to stop.
 
@@ -566,7 +589,7 @@ Both languages start at `main()`.
 For a C app, enter these commands.
 
 ```text
-new hello
+create hello
 cd /apps/hello/src
 edit main.c
 ```
@@ -584,11 +607,12 @@ int main(void) {
 }
 ```
 
-Tap **SAVE**, then **QUIT**. Run `build hello`, press **Home** and tap
+Press **Ctrl+S**, then **Ctrl+Q**. Run `build hello`, press **Home** and tap
 **hello** on the dock. Every project appears,
 including ones with only source files or a broken build. A muted icon
 does nothing when tapped. The dock shows ten apps per page.
-Tap `<` or `>` at either end of the row to turn pages.
+Tap `<` or `>` at either end of the row to turn pages. Both buttons stay
+visible and dim when there is no page in that direction.
 
 Changes to `src` leave the previous build usable. Shell can also change
 `bin` directly. For example, `mv /apps/hello/bin/program /data/shell/backup`
@@ -618,11 +642,11 @@ startup code, terminal, graphics, SOS2 interface and a subset of Newlib.
 The compiler reads system headers from `/lib/tcc`. See
 `tools/build_native_shell.py` for the on-device exports.
 
-For Rabbit, run `new greet`, then `edit /apps/greet/src/main.ra`.
-Enter `func main() { print("Hello"); }`, tap **SAVE** and **QUIT**, then
+For Rabbit, run `create greet`, then `edit /apps/greet/src/main.ra`.
+Enter `func main() { print("Hello"); }`, press **Ctrl+S** and **Ctrl+Q**, then
 run `build greet`. Shell checks the script and packages it and its imports
-with the interpreter. Rebuild after changing any module. To try the source
-directly, use `cd /apps/greet/src`, `rabbit` and `:run main`.
+with the interpreter. Press **Home** and tap **greet** on the dock to run
+`main()`. Rebuild after changing any module.
 
 ## How an app runs
 
@@ -688,9 +712,10 @@ It also brings in `user_abi.h` for the structures and constants.
 
 | Function | |
 | --- | --- |
-| `unsigned sos2_surface_width(void)` | The surface's width in pixels; its height is `USER_SURFACE_HEIGHT`. From the start block: no call. |
+| `unsigned sos2_surface_width(void)` | The surface width in pixels from the start block. The height is `USER_SURFACE_HEIGHT`. Both dimensions are zero in the Telnet Shell. |
 | `int sos2_surface_present(pixels, scroll, rects, count)` | Shows the buffer at `pixels`: with `count` rectangles (12 at most) only those, with a scroll (or `NULL`) the rows it moved first, with neither the whole surface. See [`SYS_SURFACE_PRESENT`](#surface-and-events). |
 | `int sos2_surface_keyboard(int wanted)` | Raises or lowers the touch keyboard. A surface event follows when the rows in view change. |
+| `int sos2_clipboard_read(char *buffer, size_t size)` | Copies up to `size` bytes of UTF-8 text without a terminator. Returns the total byte count. Pass `NULL, 0` to query the length. |
 | `int sos2_surface_multitouch(int wanted)` | Requests or releases per-contact touchscreen input. See [surface and events](#surface-and-events). |
 | `int sos2_event_read(struct user_event *events, unsigned count, uint32_t timeout_us)` | Stores up to `count` events and returns how many. With none waiting: 0 at once for a timeout of 0, else it waits up to `timeout_us`, or for `USER_THREAD_WAIT_FOREVER` until one arrives. |
 | `int sos2_haptic_tap(void)` | A buzz for a press on one of the app's own buttons, until 250 ms after the latest; `-EAGAIN` when no press waits. |
@@ -735,13 +760,15 @@ an app draws itself: the buffer is plain memory.
 
 The `terminal` library (`sdk/terminal`, `libterminal.a`) turns the surface
 into a text terminal of 12 × 18 pixel cells, 24 rows, in 16 colours, with
-the keyboard and the pointer. Rabbit and Shell use it. Files,
-connections and time stay the C library's and `<sos2.h>`'s.
+the keyboard and the pointer. Rabbit and Shell use it. A Shell opened
+over Telnet uses 80 columns and 24 rows of text without a pixel surface
+or pointer. Use the C library and `<sos2.h>` for files, connections and time.
 
 | Group | Functions |
 | --- | --- |
 | Start | `term_start()` before anything else. |
 | Keys | `term_getchar()` waits for a key; `term_keyboard()` returns one or -1. Both give ASCII or `TERM_KEY_*` codes (arrows, Home, End, Page Up and Down, Delete, Ctrl-C and others) from a US layout, and keep the touch keyboard up unless `term_touch_keyboard(0)`. |
+| Paste | On the device, **Paste** or **Ctrl+V** supplies the first line as printable ASCII, with spaces for tabs and no Enter. With `term_gestures(1)`, the app receives `TERM_KEY_PASTE` and can read the whole clipboard with `sos2_clipboard_read`. Rebuild existing terminal apps to pick up this behavior. |
 | Pointer | `term_mouse(&x, &y)` returns the buttons (a finger is the left one). With `term_gestures(1)`, taps and scrolls arrive as `TERM_KEY_TAP` (at `term_tap`'s cell), `TERM_KEY_SCROLL_UP`, `TERM_KEY_SCROLL_DOWN` and `TERM_KEY_RESIZE`. |
 | Text | `term_size(&cols, &rows)`, `term_visible_rows()`, `term_color(fg, bg)` (`TERM_COLOR_*`), `term_cursor(col, row)`, `term_clear(row)`, `term_putchar`, `term_putchar_at`, `term_print`, `term_print_at`. |
 | Pixels | `term_display(&width, &height)` and `term_fill(x, y, w, h, rgb)` draw under the cells. |
@@ -790,6 +817,7 @@ rules.
 | Function | |
 | --- | --- |
 | `const struct user_start *sos2_start(void)` | The [start block](#a-process). |
+| `int sos2_terminal_read(void *data, unsigned size, uint32_t timeout_us)`, `int sos2_terminal_write(const void *data, unsigned size)` | The [Telnet Shell](architecture.md#telnet) uses these calls to receive and send bytes. See [surface and events](#surface-and-events). |
 | `int sos2_memory_info(struct user_memory_info *)` | The process's memory and what is left. |
 | `void sos2_memory_sync(const void *code, size_t size)` | Makes code just written visible to every CPU, for a JIT (64-bit systems only). |
 | `int sos2_thread_wait(uint32_t *word, uint32_t expected, uint32_t timeout_us)` | Futex wait: 0, `-EAGAIN` or `-ETIMEDOUT`. |
@@ -800,7 +828,7 @@ rules.
 | `int sos2_gpu(unsigned operation, uintptr_t argument)` | [`SYS_GPU`](#gpu). |
 | `int sos2_update(unsigned operation, void *data, uint32_t size)` | [`SYS_UPDATE`](#system-programs), available only to Update. |
 | `int sos2_browser_command(struct user_browser_command *)`, `int sos2_browser_state(const struct user_browser_state *)`, `int sos2_browser_open(const struct user_browser_command *)`, `int sos2_browser_notice(const char *, size_t)` | The engine's, [above](#system-programs); an app gets no commands and keeps its name for a title, but may open pages and show notices. |
-| `int sos2_clipboard_write(const char *text, size_t length)`, `int sos2_clipboard_read(char *buffer, size_t size)` | The system's clipboard, [`SYS_CLIPBOARD_WRITE` and `SYS_CLIPBOARD_READ`](#surface-and-events). |
+| `int sos2_clipboard_write(const char *text, size_t length)` | The browser uses [`SYS_CLIPBOARD_WRITE`](#surface-and-events) for Copy. The read function is in `<sos2.h>`. |
 | `int sos2_gamepad_read(struct user_gamepad *pads, unsigned count)` | The USB gamepads, [`SYS_GAMEPAD_READ`](#surface-and-events). |
 
 `struct sos2_device` with `sos2_device_register` lets a library serve a
@@ -837,6 +865,7 @@ Shell's TinyCC compiler accepts C.
 | Icon | 48 × 48 |
 | Package | Up to 2,147,483,647 bytes on provisioned userdata, within available space |
 | Apps in the dock | Ten per page. Use `<` and `>` to see more projects. |
+| Shells in the dock | Up to nine per page. **+** follows the open Shells and comes first on an empty dock. |
 | Surface | 640-1152 × 432 pixels; 218 rows above the touch keyboard |
 | Rectangles a frame | 12 |
 | Queued events | 128 |

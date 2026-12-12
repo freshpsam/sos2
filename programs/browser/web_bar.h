@@ -1,10 +1,9 @@
 #pragma once
 // A web page's side bar: the left columns of the page's surface, the top
-// bar's dark band turned on its side, with four square buttons from the top,
-// Back, Refresh, Copy and Paste. Back is dim while the page has no earlier
-// address (web_browser.h), Copy while nothing is selected (a finger held on
-// text selects it, web_input.cpp), Paste outside a field. Copy and Paste
-// use the system's clipboard, which pages and apps share. The bar is this
+// bar's dark band turned on its side, with Back, Refresh and Copy. Back is
+// dim while the page has no earlier address (web_browser.h), Copy while
+// nothing is selected (a finger held on text selects it, web_input.cpp).
+// Copy writes the system clipboard. Paste is on the keyboard. The bar is this
 // program's own: it draws it into every frame's surface, takes the taps on
 // it, and lays the page out in the columns to its right, the page's view.
 // The kernel knows none of it; it shows the surface's rows above the touch
@@ -61,8 +60,8 @@ public:
     void draw(SkCanvas &, int height, WebCore::Page &);
 
 private:
-    enum class Button { None, Back, Refresh, Copy, Paste };
-    static constexpr int buttons = 4;
+    enum class Button { None, Back, Refresh, Copy };
+    static constexpr int buttons = 3;
     static Button buttonAt(int x, int y);
     static bool available(Button, WebCore::Page &);
 

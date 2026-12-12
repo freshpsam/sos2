@@ -1,8 +1,4 @@
-/* Rabbit 1.0 interpreter and prompt (docs/rabbit.md). The prompt lists
- * (:list) and runs (:run) scripts in the working folder. The terminal and its
- * keys come from sdk/terminal; files, sockets and time from the C library
- * and <sos2.h>. */
-#include <dirent.h>
+/* Rabbit 1.0 interpreter for the Shell prompt and built apps (docs/rabbit.md). */
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -864,11 +860,10 @@ typedef struct {
 } fn_t;
 
 static fn_t fns[MAX_FN];
-/* A :run script can call only functions defined or imported by that run. */
-static int nfn, first_fn;
+static int nfn;
 
 static int find_fn(int name_si) {
-    for (int i = nfn - 1; i >= first_fn; i--) {
+    for (int i = nfn - 1; i >= 0; i--) {
         if (seq(fns[i].name, name_si)) {
             return i;
         }
@@ -1340,52 +1335,6 @@ static int file_read(const char *path, char *buf, int len) {
     return done;
 }
 
-static int by_name(const void *a, const void *b) {
-    return strcmp(*(char *const *)a, *(char *const *)b);
-}
-
-/* Call each with the names of the files in a directory, in order. */
-static int file_list(const char *path, void (*each)(const char *name)) {
-    DIR *directory = opendir(path);
-    if (!directory) {
-        return -1;
-    }
-    char **names = 0;
-    size_t count = 0, room = 0;
-    int result = 0;
-    for (struct dirent *entry; !result && (entry = readdir(directory));) {
-        if (entry->d_type != DT_REG) {
-            continue;
-        }
-        if (count == room) {
-            char **more = realloc(names, (room = room ? room * 2 : 32) * sizeof(*names));
-            if (!more) {
-                result = -1;
-            } else {
-                names = more;
-            }
-        }
-        if (!result && !(names[count] = strdup(entry->d_name))) {
-            result = -1;
-        }
-        if (!result) {
-            ++count;
-        }
-    }
-    closedir(directory);
-    if (count) {
-        qsort(names, count, sizeof(*names), by_name);
-    }
-    for (size_t i = 0; i < count; ++i) {
-        if (!result) {
-            each(names[i]);
-        }
-        free(names[i]);
-    }
-    free(names);
-    return result;
-}
-
 static uint64_t now_us(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -1501,10 +1450,10 @@ static int net_close(int sd) {
     return 0;
 }
 
-#define IMPORT_CANON_PATH (FILE_PATH_MAX + 1)
-#define IMPORT_RAW_PATH (IMPORT_CANON_PATH + 511 + 3) /* base + literal + .ra */
-static char base_dir[IMPORT_CANON_PATH];
-static char saved_dirs[MAX_IMP][IMPORT_CANON_PATH];
+#define IMPORT_DIR_CAPACITY (FILE_PATH_MAX + 2) /* directory, trailing slash and NUL */
+#define IMPORT_RAW_PATH (IMPORT_DIR_CAPACITY + 511 + 3) /* base + literal + .ra */
+static char base_dir[IMPORT_DIR_CAPACITY];
+static char saved_dirs[MAX_IMP][IMPORT_DIR_CAPACITY];
 static char import_path[IMPORT_RAW_PATH];
 static int imported[MAX_IMP], nimported;
 static int importing[MAX_IMP], nimporting;
@@ -2803,8 +2752,9 @@ static int repl_read(void) {
                 len--;
             }
             srcbuf[len] = '\0';
-            memmove(srcbuf, srcbuf + p, (size_t)(len - p + 1));
-            return len - p;
+            if (!strcmp(srcbuf + p, ":quit")) return -1;
+            term_print("Unknown command. Type :quit to return to Shell.\n");
+            return 0;
         }
         if (len >= RABBIT_FILE_CAPACITY) {
             goto too_long;
@@ -2912,28 +2862,59 @@ static void repl_submit(int len) {
     err_msg = NULL;
 }
 
-/* The file a prompt command names: name.ra, in the prompt's directory unless
- * the name starts at the root. Return 0 when there is no name or it is too
- * long. */
-static int command_path(const char *name, char *path) {
-    int n = (int)strlen(name);
-    const char *prefix = name[0] == '/' ? "" : base_dir;
-    const char *suffix = n > 3 && strcmp(name + n - 3, ".ra") == 0 ? "" : ".ra";
-    if (!n || strlen(prefix) + n + strlen(suffix) > FILE_PATH_MAX) {
-        term_print(n ? "Name too long\n" : "Which script? Give its name\n");
-        return 0;
+static void init_interpreter(void) {
+    /* Preallocate the strings used for type names and formatting. */
+    static const struct {
+        const char *name;
+        int *slot;
+    } symbols[] = {
+        {"nil", &s_nil}, {"true", &s_true}, {"false", &s_false},
+        {"main", &s_main}, {"int", &s_tint}, {"float", &s_tfloat},
+        {"bool", &s_tbool}, {"string", &s_tstring}, {"array", &s_tarray},
+        {"", &s_empty}
+    };
+    for (unsigned i = 0; i < sizeof(symbols) / sizeof(symbols[0]); i++) {
+        *symbols[i].slot = pstr(symbols[i].name);
     }
-    strcpy(path, prefix);
-    strcat(path, name);
-    strcat(path, suffix);
-    normalize_import_path(path);
-    return 1;
+
+    gc_pool_base = pool_pos;
+    gc_set_triggers();
 }
 
-/* :run. The script's functions, its main() and what it imports are loaded
- * for the run alone, over the prompt's own, and unloaded after it: the prompt
- * keeps its functions and variables, and a script changed since runs as it
- * now is. */
+static void reset_interpreter(const char *directory) {
+    file_root = directory;
+    prompt_start = MAX_NODE;
+    tp = ntok = cur_line = parsing_prompt = repl_mode = 0;
+    pool_pos = narr = arr_pool_pos = ntroot = nnod = nfn = 0;
+    nvar = scope = var_base = nimported = nimporting = ret_flag = 0;
+    err_msg = NULL;
+    init_interpreter();
+}
+
+int rabbit_prompt(const char *directory) {
+    /* Relative imports start in Shell's working directory. */
+    if (strlen(directory) > FILE_PATH_MAX) {
+        term_print("Import path too long\n");
+        return 1;
+    }
+    strcpy(base_dir, directory);
+    if (base_dir[1]) strcat(base_dir, "/");
+
+    reset_interpreter(directory);
+    repl_mode = 1;
+    stack_floor = (const char *)__builtin_frame_address(0) - STACK_BUDGET;
+    term_print("Rabbit 1.0\n"
+               "Submit with ; or a blank line. Exit with :quit.\n");
+    while (!ret_flag) {
+        int len = repl_read();
+        if (len < 0) break;
+        if (len) repl_submit(len);
+    }
+    for (int sd = 0; sd < SOCKETS; ++sd) net_close(sd);
+    file_root = NULL;
+    return 0;
+}
+
 static int read_script(const char *path) {
     int file_size;
     int type = file_info(path, &file_size);
@@ -2961,194 +2942,6 @@ static int read_script(const char *path) {
     srcbuf[len] = '\0';
 
     return len;
-}
-
-static void run_file(const char *path) {
-    static char prompt_dir[IMPORT_CANON_PATH];
-    int len = read_script(path);
-    if (len < 0) return;
-
-    /* Checkpoint as repl_submit does. Nested imports are relative to the file. */
-    gc_run();
-    int pm = pool_pos, nm = nnod, fm = nfn, im = nimported;
-    first_fn = fm;
-    /* Keep the prompt's import strings rooted across script collections.
-     * Reparse its modules from disk even if the prompt loaded them earlier. */
-    int roots = ntroot;
-    for (int i = 0; i < im; ++i) troot_push(VSTR(imported[i]), 0);
-    nimported = 0;
-    strcpy(prompt_dir, base_dir);
-    extract_dir(path);
-    tokenize(srcbuf, len);
-    if (!err_msg) {
-        tp = 0;
-        parse_file(0);
-    }
-    if (err_msg) {
-        show_error();
-        pool_pos = pm;
-    } else {
-        int mi = find_fn(s_main);
-        if (mi < 0) {
-            term_print("no main() function\n");
-        } else if (fns[mi].nparam != 0) {
-            term_print("main() takes no args\n");
-        } else {
-            term_run(1);
-            call_fn(mi, NULL, 0, 0);
-            term_run(0);
-            if (err_msg) {
-                show_error();
-            }
-        }
-    }
-    /* The next collection takes the script's strings with it. */
-    nnod = nm;
-    nfn = fm;
-    first_fn = 0;
-    for (int i = 0; i < im; ++i) imported[i] = troots[roots + i].s;
-    ntroot = roots;
-    nimported = im;
-    strcpy(base_dir, prompt_dir);
-    tp = ntok = cur_line = 0;
-    err_msg = NULL;
-}
-
-/* :list. The scripts in the prompt's directory, by the names :run takes,
- * in rows as wide as the console. */
-static int list_column, list_columns;
-
-static void list_name(const char *name) {
-    int n = (int)strlen(name) - 3;
-    if (n <= 0 || strcmp(name + n, ".ra") != 0) {
-        return;
-    }
-    if (list_column && list_column + 2 + n > list_columns) {
-        term_putchar('\n');
-        list_column = 0;
-    }
-    if (list_column) {
-        term_print("  ");
-        list_column += 2;
-    }
-    for (int i = 0; i < n; i++) {
-        term_putchar(name[i]);
-    }
-    list_column += n;
-}
-
-static void list_command(void) {
-    int rows;
-    term_size(&list_columns, &rows);
-    list_column = 0;
-    if (file_list(base_dir, list_name) < 0 || !list_column) {
-        term_print("No scripts yet");
-    }
-    term_putchar('\n');
-}
-
-/* A prompt command, ":" aside: its word, and the name after it. */
-static void command(char *line) {
-    char *name = line;
-    while (*name && *name != ' ' && *name != '\t') {
-        name++;
-    }
-    if (*name) {
-        *name++ = '\0';
-        while (*name == ' ' || *name == '\t') {
-            name++;
-        }
-    }
-    static char path[FILE_PATH_MAX + 1];
-    if (strcmp(line, "list") == 0 && !*name) {
-        list_command();
-    } else if (strcmp(line, "run") == 0) {
-        if (command_path(name, path)) {
-            run_file(path);
-        }
-    } else {
-        term_print("Unknown command. Try :list, :run name or :quit\n");
-    }
-}
-
-static int run_repl(void) {
-    repl_mode = 1;
-    /* Relative imports and the commands' names resolve against the working
-     * directory. The canonical form is "/a/b"; add the trailing slash
-     * extract_dir() keeps. */
-    if (!getcwd(base_dir, sizeof(base_dir))) {
-        term_print("Cannot resolve working directory\n");
-        return 1;
-    }
-    int n = (int)strlen(base_dir);
-    if (n > 1) {
-        if (n >= (int)sizeof(base_dir) - 1) {
-            term_print("Import path too long\n");
-            return 1;
-        }
-        base_dir[n++] = '/';
-        base_dir[n] = '\0';
-    }
-    term_print("Rabbit 1.0: ; submits; a blank line ends blocks.\n"
-               ":list shows the scripts, :run name runs one, :quit closes.\n");
-    for (;;) {
-        int len = repl_read();
-        if (len < 0) {
-            return 0;
-        }
-        if (!len) {
-            continue;
-        }
-        if (strcmp(srcbuf, ":quit") == 0) {
-            return 0;
-        }
-        if (srcbuf[0] == ':') {
-            command(srcbuf + 1);
-            continue;
-        }
-        repl_submit(len);
-        if (ret_flag) {
-            return 0;
-        }
-    }
-}
-
-static void init_interpreter(void) {
-    /* Preallocate the strings used for type names and formatting. */
-    static const struct {
-        const char *name;
-        int *slot;
-    } symbols[] = {
-        {"nil", &s_nil}, {"true", &s_true}, {"false", &s_false},
-        {"main", &s_main}, {"int", &s_tint}, {"float", &s_tfloat},
-        {"bool", &s_tbool}, {"string", &s_tstring}, {"array", &s_tarray},
-        {"", &s_empty}
-    };
-    for (unsigned i = 0; i < sizeof(symbols) / sizeof(symbols[0]); i++) {
-        *symbols[i].slot = pstr(symbols[i].name);
-    }
-
-    gc_pool_base = pool_pos;
-    gc_set_triggers();
-}
-
-static void reset_interpreter(const char *directory) {
-    file_root = directory;
-    prompt_start = MAX_NODE;
-    tp = ntok = cur_line = parsing_prompt = repl_mode = 0;
-    pool_pos = narr = arr_pool_pos = ntroot = nnod = nfn = first_fn = 0;
-    nvar = scope = var_base = nimported = nimporting = ret_flag = 0;
-    err_msg = NULL;
-    init_interpreter();
-}
-
-int rabbit_prompt(const char *directory) {
-    reset_interpreter(directory);
-    stack_floor = (const char *)__builtin_frame_address(0) - STACK_BUDGET;
-    int result = run_repl();
-    for (int sd = 0; sd < SOCKETS; ++sd) net_close(sd);
-    file_root = NULL;
-    return result;
 }
 
 /* All AST references are indexes, including the strings in the pool.

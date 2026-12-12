@@ -39,7 +39,6 @@ enum {
     BAR_HEIGHT = 10,
     STATUS_Y = BAR_Y + BAR_HEIGHT + DESKTOP_SPACE,
     STATUS_LINE = 20,
-    PANEL = 0x0f181d,
     PRESSED = 0x4a6c78,
     STALL_MS = 30000,
     REDIRECTS = 5,
@@ -285,7 +284,7 @@ static int render_status(void) {
 /* A download, then a system's boot-image write and read-back, as a fraction
  * of the bar. */
 static void render_bar(void) {
-    gfx_rect(&screen, DESKTOP_MARGIN, BAR_Y, content_width, BAR_HEIGHT, PANEL);
+    gfx_rect(&screen, DESKTOP_MARGIN, BAR_Y, content_width, BAR_HEIGHT, DESKTOP_PANEL);
     uint64_t done = 0, all = 0;
     if (job == INSTALLING) {
         done = net.body;
@@ -306,7 +305,7 @@ static void render_bar(void) {
 static void render_release(int y, const char *title, const char *value, const char *detail) {
     int width = content_width - WIDE_BUTTON - DESKTOP_SPACE;
     int x = DESKTOP_MARGIN + DESKTOP_INSET, room = width - 2 * DESKTOP_INSET;
-    gfx_rect(&screen, DESKTOP_MARGIN, y, width, RELEASE_HEIGHT, PANEL);
+    gfx_rect(&screen, DESKTOP_MARGIN, y, width, RELEASE_HEIGHT, DESKTOP_PANEL);
     gfx_text(&screen, x, y + 10, title, 1, DESKTOP_MUTED);
     if (detail)
         gfx_text(&screen, x + room - gfx_text_width(detail, 1), y + 10, detail, 1, DESKTOP_MUTED);

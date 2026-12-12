@@ -31,6 +31,9 @@ enum {
     TERM_KEY_SCROLL_UP,
     TERM_KEY_SCROLL_DOWN,
     TERM_KEY_RESIZE,
+    /* With gestures on, the editor reads the whole paste in one operation.
+     * Outside the range of bytes received by a text terminal. */
+    TERM_KEY_PASTE = 0x100,
 };
 
 /* The 16 colors, as term_color numbers them. */
@@ -46,7 +49,8 @@ void term_start(void);
 
 /* Keys. term_getchar waits for one and term_keyboard returns the next one or
  * -1, both with the touch keyboard up unless term_touch_keyboard(0) said that
- * the program has nothing to type just now. */
+ * the program has nothing to type just now. Paste supplies the first line
+ * as printable ASCII, or TERM_KEY_PASTE with term_gestures(1). */
 int term_getchar(void);
 int term_keyboard(void);
 void term_touch_keyboard(int wanted);

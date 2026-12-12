@@ -1,13 +1,22 @@
 # Rabbit
 
-Rabbit is the SOS2 interpreter for the Rabbit 1.0 language. You can enter
-statements at its prompt or run a script. A script is a `.ra` file of
-function definitions and imports. Execution starts at `main()`.
+Rabbit is the SOS2 interpreter for the Rabbit 1.0 language. Use the prompt
+to try statements and functions. To run a program, [build it as an app](#running-an-app)
+and open it from the dock.
 
 ## The prompt
 
-Enter `rabbit` in [Shell](manual.md#shell) to open the prompt. Use `print` to display an expression's value: try
-`print(2 + 3);` and press Enter. The `...` prompt means input continues.
+Enter `rabbit` in [Shell](manual.md#shell) to open the prompt. Use `print`
+to display an expression's value.
+
+```text
+>>> var n = 2;
+>>> print(n + 3);
+5
+>>> :quit
+```
+
+The `...` prompt means input continues.
 After a block or function, enter a blank line or append `;` to its closing
 brace. Ctrl-C discards what you have typed, for example after an unclosed
 bracket or quote.
@@ -16,39 +25,18 @@ Prompt variables and function definitions persist. Pass prompt variables to
 functions as arguments. A parse error discards the submission. A runtime
 error leaves earlier changes in place. Ctrl-C stops running code.
 
-| Command     | Action                                                    |
-| ----------- | --------------------------------------------------------- |
-| `:list`     | List the scripts                                          |
-| `:run name` | Run `name.ra`: load it, call its `main()`, unload it      |
-| `:quit`     | Close Rabbit. So do Ctrl-D and a top-level `return expr;` |
+Type `:quit`, press Ctrl-D or use a top-level `return expr;` to return to
+Shell. A new prompt starts with fresh variables and functions.
 
-`:run` leaves the prompt as it was: the script's functions, and those of the
-modules it imports, replace the prompt's only while it runs. To keep a
-file's functions at the prompt, `import` it there.
+## Running an app
 
-Create a script with `edit double.ra` in Shell. Type `rabbit`, then
-`:run double`. The prompt reads the source each time, and file operations
-stay within the folder where you started Rabbit. Use `:quit` to return
-to Shell. A new prompt starts with fresh variables.
-
-To use the dock, run `new double`, then `cp double.ra /apps/double/src/main.ra`.
-Put imported modules in the same folder. Then `build double` packages the
-script and its imports with the interpreter. Opening the app runs `main()`
-and waits for a key when the script ends. Rebuild to pick up edits.
-
-```text
->>> :list
-No scripts yet
->>> :list
-double
->>> :run double
-2
-4
-6
-```
-
-The second `:list` is after `double.ra`, the script under
-[Language](#language), was saved in Shell.
+1. In Shell, run `create double`, then `edit /apps/double/src/main.ra`.
+2. Enter the [example below](#language). Press **Ctrl+S**, then **Ctrl+Q**,
+   or tap **SAVE** and **QUIT** on the status line.
+3. Run `build double`. Shell packages `main.ra` and its imports with the
+   interpreter. Rebuild after editing any source file.
+4. Press **Home** and tap **double** on the dock. The app runs `main()`,
+   prints `2`, `4` and `6`, then waits for a key.
 
 ## Language
 
@@ -233,7 +221,9 @@ bounded. Prompt declarations occupy storage until Rabbit closes.
   pixels high. The touch keyboard covers the lower rows: it comes up while
   the prompt or `input()` waits for typing and while a script polls
   `keyboard()`, and the console then shows the 12 rows around the cursor.
-  Its HIDE key puts it away until the next tap on the console.
+  **Paste** or **Ctrl+V** supplies the first line of printable ASCII from
+  the clipboard. At the prompt or in `input()`, press Enter to submit it.
+  **Hide** puts the keyboard away until the next tap on the console.
 - **Files.** At the prompt, `load` and `save` use the working folder.
   In a dock app, they start in the app's private `/data`. For `double`,
   Shell sees those files in `/apps/double/data`. Removing the files in

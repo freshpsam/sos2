@@ -1,12 +1,15 @@
 /* The terminal (sos2/terminal.h) on a program's surface: 12 by 18 pixel
  * cells in the desktop's 5x7 font (kernel/graphics.c) at twice its size, 24
- * rows of 53 or more. */
+ * rows of 53 or more. A Shell over Telnet uses a text stream instead. */
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <sos2.h>
 #include <sos2/graphics.h>
+#include <sos2/system.h>
 #include <sos2/terminal.h>
 
 enum {
@@ -50,6 +53,9 @@ static struct {
 } keys[KEYS];
 
 static unsigned key_head, key_count;
+/* Keep pasted text out of the fixed-size key queue. */
+static char *paste;
+static unsigned paste_at, paste_length;
 /* The touch keyboard: asked for, or put away with its own HIDE key, which
  * holds until the next tap on the console. */
 static bool keyboard_on, keyboard_refused, keyboard_unwanted;
@@ -60,6 +66,81 @@ static int mouse_x, mouse_y, buttons;
 static bool finger, moved;
 static int press_x, press_y, drag_y, tap_col, tap_row;
 int term_stop;
+
+/* A Shell with no surface uses an 80 by 24 character terminal. Only this
+ * renderer emits escapes. File contents and program output are plain text. */
+static char output[512];
+static unsigned used;
+
+static void flush_output(void) {
+    for (unsigned sent = 0; sent < used;) {
+        int n = sos2_terminal_write(output + sent, used - sent);
+        if (n < 0) _exit(1);
+        if (!n) usleep(2000);
+        sent += (unsigned)n;
+    }
+    used = 0;
+}
+
+static void send_byte(char c) {
+    if (used == sizeof(output)) flush_output();
+    output[used++] = c;
+}
+
+static void send_text(const char *s) {
+    while (*s) send_byte(*s++);
+}
+
+static void position(int x, int y) {
+    char text[32];
+    snprintf(text, sizeof(text), "\033[%d;%dH", y + 1, x + 1);
+    send_text(text);
+}
+
+static void write_cells(const char *s, int x, int y) {
+    if (x < 0 || x >= cols || y < 0 || y >= ROWS) return;
+    send_text("\0337");
+    position(x, y);
+    for (; *s && x < cols; ++s, ++x) send_byte(*s >= ' ' && *s <= '~' ? *s : ' ');
+    send_text("\0338");
+}
+
+/* ANSI cursor keys. A sequence may arrive a byte at a time. */
+static int terminal_key(uint8_t c) {
+    static enum { PLAIN, ESCAPE, SEQUENCE } state;
+    static unsigned number;
+    if (c == TERM_KEY_ESC) {
+        state = ESCAPE;
+        return 0;
+    }
+    if (state == PLAIN) return c;
+    if (state == ESCAPE) {
+        state = c == '[' || c == 'O' ? SEQUENCE : PLAIN;
+        number = 0;
+        return 0;
+    }
+    if (c >= '0' && c <= '9') {
+        if (number < 100) number = number * 10 + c - '0';
+        return 0;
+    }
+    if (c >= 0x20 && c < 0x40) return 0;
+    state = PLAIN;
+    switch (c) {
+        case 'A': return TERM_KEY_UP;
+        case 'B': return TERM_KEY_DOWN;
+        case 'C': return TERM_KEY_RIGHT;
+        case 'D': return TERM_KEY_LEFT;
+        case 'H': return TERM_KEY_HOME;
+        case 'F': return TERM_KEY_END;
+        case '~':
+            switch (number) {
+                case 1: case 7: return TERM_KEY_HOME;
+                case 3: return TERM_KEY_DELETE;
+                case 4: case 8: return TERM_KEY_END;
+            }
+    }
+    return 0;
+}
 
 static uint64_t now_us(void) {
     struct timespec t;
@@ -108,6 +189,12 @@ static void scroll(void) {
 }
 
 static void emit(char c) {
+    if (!width) {
+        if (c == '\n') send_text("\r\n");
+        else if (c == '\b') send_text("\b \b");
+        else send_byte(c >= ' ' && c <= '~' ? c : ' ');
+        return;
+    }
     if (c == '\b') {
         if (col > 0 && col < cols) --col;
         else {
@@ -217,6 +304,7 @@ static int key_code(const struct user_event *event) {
     else if (code >= 30 && code <= 38) c = "asdfghjkl"[code - 30];
     else if (code >= 44 && code <= 50) c = "zxcvbnm"[code - 44];
     if (c) {
+        if (c == 'v' && (event->modifiers & USER_KEY_CTRL)) return TERM_KEY_PASTE;
         if (event->modifiers & USER_KEY_CTRL) return c - 'a' + 1;
         return shift != !!(event->modifiers & USER_KEY_CAPS_LOCK) ? c - 'a' + 'A' : c;
     }
@@ -327,6 +415,19 @@ static void handle(const struct user_event *event) {
 /* Read the waiting input, after waiting up to wait_us for some if none is
  * there. */
 static void read_events(uint32_t wait_us) {
+    if (!width) {
+        flush_output();
+        if (key_count == KEYS) return;
+        uint8_t bytes[KEYS];
+        int n = sos2_terminal_read(bytes, KEYS - key_count, wait_us);
+        if (n < 0) _exit(1);
+        for (int i = 0; i < n; ++i) {
+            int code = terminal_key(bytes[i]);
+            if (code == TERM_KEY_CTRL_C && running) term_stop = 1;
+            else if (code) key(code);
+        }
+        return;
+    }
     struct user_event events[16];
     int count = sos2_event_read(events, 16, wait_us);
     while (count > 0) {
@@ -340,6 +441,7 @@ static void read_events(uint32_t wait_us) {
 static void pump(void) {
     read_events(0);
     pumped_at = now_us();
+    if (!width) return;
     if (keyboard_on && pumped_at - keys_wanted_at > KEYBOARD_US) {
         (void)sos2_surface_keyboard(0);
         keyboard_on = false;
@@ -348,7 +450,7 @@ static void pump(void) {
 }
 
 static void want_keys(void) {
-    if (keyboard_unwanted) return;
+    if (!width || keyboard_unwanted) return;
     keys_wanted_at = now_us();
     if (!keyboard_on && !keyboard_refused) {
         (void)sos2_surface_keyboard(1);
@@ -370,26 +472,66 @@ void term_run(int on) {
     term_stop = 0;
 }
 
+/* A paste must never issue commands at a Shell or Rabbit prompt. Only
+ * present the first line, with no Enter, escape sequences or control keys. */
+static void paste_line(void) {
+    int size = sos2_clipboard_read(NULL, 0);
+    if (size <= 0) return;
+    char *line = malloc(size);
+    if (!line) return;
+    int n = sos2_clipboard_read(line, size);
+    if (n > size) n = 0; /* The clipboard grew between reads. */
+    int i = 0;
+    for (; i < n && line[i] != '\r' && line[i] != '\n'; ++i) {
+        if (line[i] == '\t') line[i] = ' ';
+        if ((unsigned char)line[i] < 32 || (unsigned char)line[i] > 126) {
+            free(line);
+            return;
+        }
+    }
+    if (!i) {
+        free(line);
+        return;
+    }
+    paste = line;
+    paste_at = 0;
+    paste_length = i;
+}
+
+static int next_key(void) {
+    while (!paste) {
+        if (!key_count) return -1;
+        int code = keys[key_head].code;
+        if (code == TERM_KEY_TAP) {
+            tap_col = keys[key_head].col;
+            tap_row = keys[key_head].row;
+        }
+        key_head = (key_head + 1) % KEYS;
+        --key_count;
+        if (code != TERM_KEY_PASTE || gestures) return code;
+        paste_line();
+    }
+    int code = paste[paste_at++];
+    if (paste_at == paste_length) {
+        free(paste);
+        paste = NULL;
+    }
+    return code;
+}
+
 int term_keyboard(void) {
     want_keys();
     term_poll();
-    if (!key_count) return -1;
-    int code = keys[key_head].code;
-    if (code == TERM_KEY_TAP) {
-        tap_col = keys[key_head].col;
-        tap_row = keys[key_head].row;
-    }
-    key_head = (key_head + 1) % KEYS;
-    --key_count;
-    return code;
+    return next_key();
 }
 
 /* Shows what was printed, then sleeps until input arrives. */
 int term_getchar(void) {
     for (;;) {
         want_keys();
-        pump();
-        if (key_count) return term_keyboard();
+        if (!paste) pump();
+        int code = next_key();
+        if (code >= 0) return code;
         if (term_stop) return TERM_KEY_CTRL_C;
         read_events(USER_THREAD_WAIT_FOREVER);
     }
@@ -427,10 +569,19 @@ void term_cursor(int to_col, int to_row) {
     if (!cursor_visible) return;
     col = to_col < cols ? to_col : cols - 1;
     row = line_start = to_row < ROWS ? to_row : ROWS - 1;
+    if (!width) position(col, row);
 }
 
 void term_clear(int at_row) {
     if (at_row >= ROWS) return;
+    if (!width) {
+        if (at_row < 0) send_text("\033[2J\033[H");
+        else {
+            position(0, at_row);
+            send_text("\033[2K");
+        }
+        return;
+    }
     if (at_row >= 0) {
         clear_row(at_row);
         if (line_start < at_row && at_row <= row) line_start = at_row;
@@ -448,23 +599,37 @@ void term_print(const char *s) {
 
 /* Positioned output leaves the cursor where it was. */
 void term_putchar_at(char c, int at_col, int at_row) {
+    if (!width) {
+        char one[] = {c, 0};
+        write_cells(one, at_col, at_row);
+        return;
+    }
     if (at_col >= 0 && at_col < cols && at_row >= 0 && at_row < ROWS) put(c, at_col, at_row);
 }
 
 void term_print_at(const char *s, int at_col, int at_row) {
+    if (!width) {
+        write_cells(s, at_col, at_row);
+        return;
+    }
     if (at_col < 0) return;
     for (; *s && at_col < cols; ++s, ++at_col) term_putchar_at(*s, at_col, at_row);
 }
 
 void term_display(int *width_pixels, int *height_pixels) {
     *width_pixels = width;
-    *height_pixels = HEIGHT;
+    *height_pixels = width ? HEIGHT : 0;
 }
 
 void term_fill(int x, int y, int w, int h, uint32_t rgb) { fill(x, y, w, h, rgb & 0xffffff); }
 
 void term_start(void) {
     width = (int)sos2_surface_width();
+    if (!width) {
+        cols = 80;
+        atexit(flush_output);
+        return;
+    }
     cols = width / CELL_W;
     screen = (struct framebuffer){.pixels = canvas,
                                   .width = (uint32_t)width,

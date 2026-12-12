@@ -14,13 +14,15 @@ page on SOS2's own kernel, with no Linux.
 
 ## Using it
 
-- The desktop is the browser shell: **WI-FI** on its top bar with the
-  status beside it, an address field, the open pages as cards,
-  the system programs **SHELL** and **UPDATE** above the app dock,
-  and a touch keyboard.
-- **SHELL** opens a [command prompt](docs/manual.md#shell). Run `new hello`,
-  then `edit /apps/hello/src/main.ra`. Type `func main() { print("Hello"); }`,
-  tap **SAVE** and **QUIT**, then run `build hello`. Press **Home** and open
+- The desktop's top bar has **WI-FI**, **REMOTE**, **UPDATE** and status
+  text. Below the address field are open browser pages, the Shell dock
+  and the app dock. Each list has its own `<` and `>` buttons.
+- Tap **+** in the Shell dock to open a new
+  [command prompt](docs/manual.md#shell). Tap a numbered Shell to resume it.
+  Run `create hello`, then `edit /apps/hello/src/main.ra`.
+  Type `func main() { print("Hello"); }`,
+  press **Ctrl+S** then **Ctrl+Q**, and run `build hello`. On a touchscreen,
+  tap the same shortcuts in the editor. Press **Home** and open
   **hello** from the dock. For C, use [main.c](docs/manual.md#building-and-installing).
   Every project has an icon. A muted icon means
   the project has no runnable build. Use `<` and `>` to page through apps ten at a time.
@@ -29,19 +31,26 @@ page on SOS2's own kernel, with no Linux.
 - Shell sees system files in `/bin`, program data in `/data/<program>`
   and projects in `/apps/<id>`. Every process has a private `/tmp`
   that disappears when it exits.
-- VNC starts automatically. To connect from the same network, use the
-  address and the password on the **WI-FI** screen. An installed device
-  keeps its password across restarts. Tap the password to turn VNC off. [Remote desktop](docs/architecture.md#remote-desktop).
-- Files move to and from the device by FTP while VNC is on: any user name,
-  the VNC password. [File transfer](docs/architecture.md#file-transfer).
+- [VNC](docs/architecture.md#remote-desktop), [FTP](docs/architecture.md#file-transfer)
+  and [Telnet](docs/architecture.md#telnet) start together. Clients on other
+  subnets can connect if they can reach the device. Use the address and
+  password on **REMOTE**. This screen also shows the ports and connected
+  clients. **TURN OFF** disconnects everyone and **TURN ON** restarts all
+  three services. An installed device keeps the password across restarts.
+- Use `telnet ADDRESS` for a separate Shell, or any user name for FTP.
+  **Restrict access to trusted networks.** FTP and Telnet send the shared password in
+  plain text. Telnet gives full Shell access, including changes to built apps.
 - Screens are landscape and 480 pixels tall. Hold the phones and the tablet
   sideways, top to the left.
 - Each page or app is an isolated process. Its top bar has **Close**,
   **Home**, the title, the UTC time and the battery. Home shows the desktop
   (Alt+Home in QEMU). A web page also has a side bar on the left with
-  **Back**, **Refresh**, **Copy** and **Paste**; hold a finger on text to
-  select it. The power button toggles standby.
-- Pages get HTML, CSS, JavaScript, images, Latin text and emoji over
+  **Back**, **Refresh** and **Copy**. Hold a finger on text to select it.
+  The power button toggles standby.
+- To paste into a field, Shell or the editor, tap **Paste** beside **Hide**
+  on the touch keyboard or press **Ctrl+V**. Shell and Rabbit take the
+  first line and wait for Enter. The editor accepts multiple lines.
+- Pages get HTML, CSS, JavaScript, images, Latin text and web fonts over
   verified HTTPS, with cookies and web storage. They draw on the CPU.
   WebGL 1 and 2 draw on the CPU or the phones' GPUs
   ([WebGL](docs/gpu.md#webgl)).
