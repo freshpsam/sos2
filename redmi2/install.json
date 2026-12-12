@@ -1,0 +1,28 @@
+{
+  "release": "2026-12-12 19:48 de10179",
+  "board": "redmi2-wt88047",
+  "boot_cmdline": "lk2nd.pass-simplefb=autorefresh,relocate sos2.storage=installed",
+  "wifi_firmware": true,
+  "wifi_profile": false,
+  "first_install": "a fresh installation replaces all existing userdata. Back up your files and verify the image hashes before flashing.",
+  "flash": [
+    "fastboot erase userdata",
+    "fastboot flash userdata userdata.img",
+    "fastboot flash boot flash-boot.img",
+    "fastboot reboot"
+  ],
+  "files": {
+    "flash-boot.img": {
+      "bytes": 22171648,
+      "sha256": "94111c14fc050a9028c1b0d271dc502d07ee2ca16cad679e410c4340a794755a"
+    },
+    "sos2-redmi2.update": {
+      "bytes": 22175744,
+      "sha256": "64dbb53f134f3bc81bbffe3630254a113a053a3b857a7a070a1191311b4ba21c"
+    },
+    "userdata.img": {
+      "bytes": 2097152,
+      "sha256": "9fda1fd259d9b37a619249d4f7b82f321b4ab24c8d58699326e53cd3e08e0a94"
+    }
+  }
+}
