@@ -17,15 +17,11 @@ import struct
 import sys
 
 import android_boot
+import runtime_bundle
 import system_image
-from android_boot import PAGE_SIZE, align, android_ramdisk, parse_dtb, with_jsc_options
-from android_boot import qcom_resource_bundle as resource_bundle
+from android_boot import PAGE_SIZE, align
 from host_tools import write_outputs
 from runtime_bundle import PackagingError
-from system_image import install_outputs, sorz, unpack_resources, validate_release
-# These helpers were first exposed by the lk2nd packager. Keep existing host scripts working.
-from system_image import (apply_filters, arm32_runs, arm64_branches, arm_branches, branch_filters,
-                          filters_valid, fresh_userdata, sorb, thumb_branches)
 from targets import TARGETS
 
 
@@ -54,12 +50,8 @@ BOARD = TARGETS['redmi2'].board.encode('ascii')
 INSTALL_FILES = ('flash-boot.img', TARGETS['redmi2'].update_file)
 
 
-def validate_arm32_kernel(kernel, elf, base=ARM32_KERNEL_ADDRESS, limit=TAGS_ADDRESS, device="Redmi 2"):
-    return android_boot.validate_arm32_kernel(kernel, elf, base, limit, device)
-
-
 def validate_dtb(data):
-    nodes = parse_dtb(data)
+    nodes = android_boot.parse_dtb(data)
     root = nodes["/"]
     if root.get("compatible") != b"wingtech,wt88047\0qcom,msm8916\0":
         raise PackagingError("DTB must target wingtech,wt88047 and qcom,msm8916")
@@ -91,7 +83,7 @@ def validate_dtb(data):
 
 def compress_resources(data):
     """sorz(data), within lk2nd's ramdisk window."""
-    packed=sorz(data)
+    packed=system_image.sorz(data)
     if align(len(packed),PAGE_SIZE)>RAMDISK_LIMIT-RAMDISK_ADDRESS:
         raise PackagingError(f'compressed resources need {align(len(packed),PAGE_SIZE)} bytes; lk2nd can load '
                              f'{RAMDISK_LIMIT-RAMDISK_ADDRESS} bytes of ramdisk at 0x{RAMDISK_ADDRESS:08x}')
@@ -100,7 +92,7 @@ def compress_resources(data):
 
 def boot_payload(kernel, elf, dtb):
     """The checked kernel with its DTB appended, and the kernel's allocation."""
-    image_size = validate_arm32_kernel(kernel, elf)
+    image_size = android_boot.validate_arm32_kernel(kernel, elf, ARM32_KERNEL_ADDRESS, TAGS_ADDRESS, "Redmi 2")
     validate_dtb(dtb)
     payload = kernel + dtb
     # lk2nd copies the appended DTB and page padding as part of the raw payload.
@@ -109,11 +101,9 @@ def boot_payload(kernel, elf, dtb):
     return payload, image_size
 
 
-def android_image(payload, cmdline, ramdisk, kernel_address=ARM32_KERNEL_ADDRESS,
-                  ramdisk_address=RAMDISK_ADDRESS, second_address=0x80F00000,
-                  tags_address=TAGS_ADDRESS, name=b"sos2-redmi2"):
-    return android_boot.android_image(payload, cmdline, ramdisk, kernel_address, ramdisk_address,
-                                     second_address, tags_address, name)
+def redmi2_image(payload, cmdline, ramdisk):
+    return android_boot.android_image(payload, cmdline, ramdisk, ARM32_KERNEL_ADDRESS,
+                                      RAMDISK_ADDRESS, 0x80F00000, TAGS_ADDRESS, b"sos2-redmi2")
 
 
 def make_boot_image(kernel, elf, dtb, resources=None,extra_files=None,ram_only=False,release=None,jsc=None):
@@ -130,16 +120,17 @@ def make_boot_image(kernel, elf, dtb, resources=None,extra_files=None,ram_only=F
         if resources is None:
             raise PackagingError('RAM-only mode requires the protected ARM32 browser bundle')
         cmdline+=b' sos2.storage=ram'
-    cmdline = with_jsc_options(cmdline, jsc)
+    cmdline = android_boot.with_jsc_options(cmdline, jsc)
     payload, image_size = boot_payload(kernel, elf, dtb)
     if extra_files and resources is None:raise PackagingError('Wi-Fi provisioning requires native browser resources')
     if release is not None and resources is None:raise PackagingError('a release name requires a resource bundle')
-    expanded=resource_bundle(resources,extra_files,ram_only,release) if resources is not None else None
+    expanded = (android_boot.qcom_resource_bundle(resources, extra_files, ram_only, release)
+                if resources is not None else None)
     ramdisk=compress_resources(expanded) if expanded is not None else b''
     kernel_address = ARM32_KERNEL_ADDRESS
     image_format = "Android boot v0; uncompressed ARM32 zImage-shaped image followed by one DTB"
     entry_requirement = "32-bit ARM-state entry with device tree in r2"
-    image = android_image(payload, cmdline, ramdisk)
+    image = redmi2_image(payload, cmdline, ramdisk)
     if len(image) > BOOT_PARTITION_SPACE:
         raise PackagingError(f'boot.img needs {len(image)} bytes; the boot partition holds '
                              f'{BOOT_PARTITION_SPACE} after lk2nd')
@@ -192,36 +183,29 @@ def make_boot_image(kernel, elf, dtb, resources=None,extra_files=None,ram_only=F
     return image, manifest
 
 
-def update_header(release, boot, board=BOARD):
-    return system_image.update_header(release, boot, board)
-
-
 def make_install_files(kernel, elf, dtb, ramdisk, release, jsc=None):
     """The installed system from a RAM image's compressed resources: lk2nd's
     boot partition gets the same boot image with sos2.storage=installed, which
     keeps apps and data on userdata. The update package contains that same image."""
-    expanded = unpack_resources(ramdisk)
-    files = {}
-    for i in range(struct.unpack_from("<I", expanded, 12)[0]):
-        name, offset, length = struct.unpack_from("<128sII", expanded, 16 + i * 136)
-        files[name.split(b"\0", 1)[0]] = expanded[offset:offset + length]
+    files = runtime_bundle.bundle_files(system_image.unpack_resources(ramdisk))
     # The RAM image's resources, which keep it RAM-only; the installed boot
     # image's sos2.storage=installed gives the installed system its data
     # volume on userdata (fs.c, include/system_store.h).
     if files.get(b"/system/storage-mode") != b"RAM1":
         raise PackagingError("the installed system needs RAM-only resources")
-    if files.get(b"/system/release") != validate_release(release):
+    if files.get(b"/system/release") != system_image.validate_release(release):
         raise PackagingError("the resources must name the same release")
     payload, _ = boot_payload(kernel, elf, dtb)
     # relocate as for the RAM image: lk2nd loads the ramdisk to 0x82000000.
     cmdline = CMDLINE + b",relocate sos2.storage=installed"
-    cmdline = with_jsc_options(cmdline, jsc)
-    boot = android_image(payload, cmdline, ramdisk)
+    cmdline = android_boot.with_jsc_options(cmdline, jsc)
+    boot = redmi2_image(payload, cmdline, ramdisk)
     if len(boot) > BOOT_PARTITION_SPACE:
         raise PackagingError(f"flash-boot.img needs {len(boot)} bytes; the boot partition holds "
                              f"{BOOT_PARTITION_SPACE} after lk2nd")
-    return install_outputs(release, BOARD, INSTALL_FILES, boot, b"/system/wifi-profile" in files, cmdline,
-                           wifi_firmware=any(name.startswith(b"/firmware/wcnss/") for name in files))
+    return system_image.install_outputs(
+        release, BOARD, INSTALL_FILES, boot, b"/system/wifi-profile" in files, cmdline,
+        wifi_firmware=any(name.startswith(b"/firmware/wcnss/") for name in files))
 
 
 def main(argv=None):
@@ -272,7 +256,7 @@ def main(argv=None):
         outputs = [(args.output, image),
                    (manifest_path, (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))]
         if args.install_dir:
-            files = make_install_files(kernel, elf, dtb, android_ramdisk(image), args.release, args.jsc)
+            files = make_install_files(kernel, elf, dtb, android_boot.android_ramdisk(image), args.release, args.jsc)
             args.install_dir.mkdir(parents=True, exist_ok=True)
             outputs += [(args.install_dir/name, data) for name, data in files.items()]
         args.output.parent.mkdir(parents=True, exist_ok=True)

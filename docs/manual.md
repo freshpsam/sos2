@@ -527,7 +527,7 @@ the top bar, reads events and keeps its files in its own `/data`.
 
 ## Shell
 
-Tap **+** in the Shell dock above the app dock. Each tap opens a new
+Tap **+** in the Shell dock below the app dock. Each tap opens a new
 Shell with its own working directory and private `/tmp`. Press **Home**
 to leave it running, then tap its numbered tile to resume it. **Close**
 or the `quit` command ends just that Shell.

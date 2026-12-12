@@ -79,9 +79,9 @@ enum {
     DOCK_SLOTS = 10,
     SHELL_SLOTS = DOCK_SLOTS - 1,
     BAND_TOP = LIST_BOTTOM + DESKTOP_GAP,
-    SHELL_Y = LIST_BOTTOM + DESKTOP_SPACE,
-    DOCK_HEIGHT = (SCREEN_HEIGHT - SHELL_Y - 2 * DESKTOP_SPACE) / 2,
-    DOCK_Y = SHELL_Y + DOCK_HEIGHT + DESKTOP_SPACE,
+    APP_Y = LIST_BOTTOM + DESKTOP_SPACE,
+    DOCK_HEIGHT = (SCREEN_HEIGHT - APP_Y - 2 * DESKTOP_SPACE) / 2,
+    SHELL_Y = APP_Y + DOCK_HEIGHT + DESKTOP_SPACE,
     TAP_WINDOW_US = 250000,
     TAP_CREDITS = 4,
     VOLUME_SHOWN_US = 2000000,
@@ -945,7 +945,7 @@ static bool desktop_pointer(const struct pointer_event *event) {
         int hit = -1;
         if (panel == PANEL_REMOTE) {
             if (desktop_remote_switch_at(x, y)) hit = ACTION_TOGGLE_REMOTE;
-        } else if (y >= DOCK_Y && y < DOCK_Y + DOCK_HEIGHT) hit = launcher_hit(APP_DOCK, x);
+        } else if (y >= APP_Y && y < APP_Y + DOCK_HEIGHT) hit = launcher_hit(APP_DOCK, x);
         else if (y >= SHELL_Y && y < SHELL_Y + DOCK_HEIGHT) hit = launcher_hit(SHELL_DOCK, x);
         else if (y >= ADDRESS_Y && y < ADDRESS_Y + CONTROL_HEIGHT) {
             if (x >= DESKTOP_MARGIN && x < DESKTOP_MARGIN + address_width()) hit = ACTION_ADDRESS;
@@ -1025,8 +1025,8 @@ void page_host_wheel(const struct pointer_event *point, int32_t dx, int32_t dy) 
 static void desktop_wheel(const struct pointer_event *point, int32_t dx, int32_t dy) {
     if (panel) {
         if (panel == PANEL_DESKTOP && !address_edit && dy) {
-            enum desktop_list list = point->y >= DOCK_Y ? APP_DOCK
-                                     : point->y >= SHELL_Y ? SHELL_DOCK : WEB_LIST;
+            enum desktop_list list = point->y >= SHELL_Y ? SHELL_DOCK
+                                     : point->y >= APP_Y ? APP_DOCK : WEB_LIST;
             turn_page(list, dy < 0 ? 1 : -1);
         }
         return;
@@ -1917,8 +1917,8 @@ static void dock_tile(struct framebuffer *s, unsigned tile, unsigned y,
 static void launcher_render(struct framebuffer *screen) {
     gfx_rect(screen, 0, BAND_TOP, (int)screen_width, SCREEN_HEIGHT - BAND_TOP, 0x1c2c35);
     struct pager shells = pager(SHELL_DOCK), apps = pager(APP_DOCK);
+    page_host_arrows(screen, APP_Y, DOCK_HEIGHT, apps.back, apps.next);
     page_host_arrows(screen, SHELL_Y, DOCK_HEIGHT, shells.back, shells.next);
-    page_host_arrows(screen, DOCK_Y, DOCK_HEIGHT, apps.back, apps.next);
     unsigned index = 0, shown = 0;
     for (const struct page *p = pages; p && shown < shells.count; p = p->next) {
         if (!p->shell_number || index++ < shells.first) continue;
@@ -1936,7 +1936,7 @@ static void launcher_render(struct framebuffer *screen) {
         for (const char *p = app->id; *p; ++p) hue = hue * 31 + *p;
         uint32_t color = app->runnable ? colors[hue % (sizeof(colors) / sizeof(*colors))] : 0x36464d;
         char glyph[] = {app->icon, 0};
-        dock_tile(screen, i, DOCK_Y, glyph, 6, app->name,
+        dock_tile(screen, i, APP_Y, glyph, 6, app->name,
                   color, app->runnable, running(app));
     }
 }

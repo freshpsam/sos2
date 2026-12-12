@@ -25,6 +25,11 @@ class Display(unittest.TestCase):
 
 
 class Releases(unittest.TestCase):
+    def test_system_bundle_rejects_embedded_apps(self):
+        bundle = system_image.sorb({b'/apps/example/program': b'program'})
+        with self.assertRaisesRegex(system_image.PackagingError, 'apps belong on userdata'):
+            system_image.device_files(bundle, 'arm32')
+
     def test_first_install_files_required(self):
         for device, target in TARGETS.items():
             with self.subTest(device=device):

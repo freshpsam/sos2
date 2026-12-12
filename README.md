@@ -15,8 +15,8 @@ page on SOS2's own kernel, with no Linux.
 ## Using it
 
 - The desktop's top bar has **WI-FI**, **REMOTE**, **UPDATE** and status
-  text. Below the address field are open browser pages, the Shell dock
-  and the app dock. Each list has its own `<` and `>` buttons.
+  text. Below the address field are open browser pages, the app dock
+  and the Shell dock. Each list has its own `<` and `>` buttons.
 - Tap **+** in the Shell dock to open a new
   [command prompt](docs/manual.md#shell). Tap a numbered Shell to resume it.
   Run `create hello`, then `edit /apps/hello/src/main.ra`.

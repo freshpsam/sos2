@@ -92,6 +92,14 @@ std::optional<std::pair<int64_t, int64_t>> readStamp(sqlite3 *db) {
     return std::pair(application.number(0), version.number(0));
 }
 
+// The profile needs its full set of tables. Only an empty database gets
+// a schema, and pages never extend a stored database on open.
+bool hasTables(sqlite3 *db) {
+    Statement tables(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN "
+                         "('local_items','cookies','versions','caches','cache_records','file_locks')");
+    return tables.step() == SQLITE_ROW && tables.number(0) == 6;
+}
+
 // What every connection to the database sets.
 void configure(sqlite3 *db) {
     sqlite3_busy_timeout(db, 5000);
@@ -361,7 +369,7 @@ struct Store::Impl {
     std::string path, durable;
     sqlite3 *db = nullptr;
     Status status = Status::Retry;
-    bool checked = false, stamped = false, unsaved = false;
+    bool checked = false, unsaved = false;
     Clock::time_point attempted, refreshed, firstUnsaved, lastChange, retryAt, looked;
     std::chrono::seconds retryDelay{3};
     std::string session;
@@ -861,22 +869,47 @@ struct Store::Impl {
         if (status == Status::Ready && !read() && status == Status::Ready) status = Status::Retry;
     }
 
+    // Check and create under the same write lock: another page can have
+    // initialized the database while this one waited for it.
+    bool openSchema() {
+        auto stamp = readStamp(db);
+        if (!stamp) return false;
+        if (*stamp == ourStamp) return hasTables(db);
+        if (*stamp != std::pair<int64_t, int64_t>()) return false;
+        {
+            Statement tables(db, "SELECT count(*) FROM sqlite_master");
+            if (tables.step() != SQLITE_ROW || tables.number(0)) return false;
+        }
+        if (!exec(
+                "CREATE TABLE local_items(origin TEXT NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,ordinal INTEGER NOT NULL,PRIMARY KEY(origin,key));"
+                "CREATE TABLE cookies(name TEXT NOT NULL,value TEXT NOT NULL,domain TEXT NOT NULL,path TEXT NOT NULL,host_only INTEGER NOT NULL,secure INTEGER NOT NULL,http_only INTEGER NOT NULL,same_site INTEGER NOT NULL,expires INTEGER NOT NULL,created INTEGER NOT NULL,session TEXT NOT NULL,PRIMARY KEY(name,domain,path));"
+                "CREATE TABLE versions(version INTEGER PRIMARY KEY AUTOINCREMENT,scope TEXT NOT NULL UNIQUE);"
+                // The Cache API's caches and their records (web_cachestorage.cpp).
+                // A deleted cache loses its name; its records go once the
+                // process that deleted it no longer uses it, or at the next
+                // boot. A record is found by its URL without the query (key),
+                // then by its URL and what the Vary header of its response
+                // makes it depend on (vary). Its request, response and body
+                // are in /data/caches/<id>, so the database holds only that.
+                "CREATE TABLE caches(id INTEGER PRIMARY KEY AUTOINCREMENT,partition TEXT NOT NULL,name BLOB,UNIQUE(partition,name));"
+                "CREATE TABLE cache_records(id INTEGER PRIMARY KEY AUTOINCREMENT,cache INTEGER NOT NULL,key TEXT NOT NULL,url TEXT NOT NULL,vary BLOB,size INTEGER NOT NULL);"
+                "CREATE INDEX cache_records_key ON cache_records(cache,key);"
+                // The locks pages hold on files of the origin private file
+                // system (web_filesystem.cpp), each owner named by its
+                // process's temporary directory.
+                "CREATE TABLE file_locks(path TEXT NOT NULL,owner TEXT NOT NULL,exclusive INTEGER NOT NULL,PRIMARY KEY(path,owner));"))
+            return false;
+        return exec(("PRAGMA application_id=" + std::to_string(ourStamp.first) +
+                     ";PRAGMA user_version=" + std::to_string(ourStamp.second))
+                        .c_str());
+    }
+
     Status initialize() {
         if (!exec("PRAGMA trusted_schema=OFF;PRAGMA temp_store=MEMORY;")) return failed();
         if (!checked) {
             Statement check(db, "PRAGMA quick_check");
             if (check.step() != SQLITE_ROW) return failed();
             if (check.text(0) != "ok") return Status::Broken;
-            auto stamp = readStamp(db);
-            if (!stamp) return failed();
-            if (*stamp == std::pair<int64_t, int64_t>()) {
-                Statement tables(
-                    db, "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'");
-                if (tables.step() != SQLITE_ROW) return failed();
-                if (tables.number(0)) return Status::Broken;
-            } else if (*stamp != ourStamp)
-                return Status::Broken;
-            else stamped = true;
             checked = true;
         }
         // A rollback journal still keeps a page that stops mid-write from
@@ -889,31 +922,10 @@ struct Store::Impl {
                   "PRAGMA cache_size=1536;") ||
             !exec("BEGIN IMMEDIATE"))
             return failed();
-        if (!exec(
-                "CREATE TABLE IF NOT EXISTS local_items(origin TEXT NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,ordinal INTEGER NOT NULL,PRIMARY KEY(origin,key));"
-                "CREATE TABLE IF NOT EXISTS cookies(name TEXT NOT NULL,value TEXT NOT NULL,domain TEXT NOT NULL,path TEXT NOT NULL,host_only INTEGER NOT NULL,secure INTEGER NOT NULL,http_only INTEGER NOT NULL,same_site INTEGER NOT NULL,expires INTEGER NOT NULL,created INTEGER NOT NULL,session TEXT NOT NULL,PRIMARY KEY(name,domain,path));"
-                "CREATE TABLE IF NOT EXISTS versions(version INTEGER PRIMARY KEY AUTOINCREMENT,scope TEXT NOT NULL UNIQUE);"
-                // The Cache API's caches and their records (web_cachestorage.cpp).
-                // A deleted cache loses its name; its records go once the
-                // process that deleted it no longer uses it, or at the next
-                // boot. A record is found by its URL without the query (key),
-                // then by its URL and what the Vary header of its response
-                // makes it depend on (vary). Its request, response and body
-                // are in /data/caches/<id>, so the database holds only that.
-                "CREATE TABLE IF NOT EXISTS caches(id INTEGER PRIMARY KEY AUTOINCREMENT,partition TEXT NOT NULL,name BLOB,UNIQUE(partition,name));"
-                "CREATE TABLE IF NOT EXISTS cache_records(id INTEGER PRIMARY KEY AUTOINCREMENT,cache INTEGER NOT NULL,key TEXT NOT NULL,url TEXT NOT NULL,vary BLOB,size INTEGER NOT NULL);"
-                "CREATE INDEX IF NOT EXISTS cache_records_key ON cache_records(cache,key);"
-                // The locks pages hold on files of the origin private file
-                // system (web_filesystem.cpp), each owner named by its
-                // process's temporary directory.
-                "CREATE TABLE IF NOT EXISTS file_locks(path TEXT NOT NULL,owner TEXT NOT NULL,exclusive INTEGER NOT NULL,PRIMARY KEY(path,owner));"
-                // An origin without items needs no version: a page that saw one
-                // reloads, and AUTOINCREMENT never hands that version out again.
-                "DELETE FROM versions WHERE scope<>'' AND scope NOT IN (SELECT origin FROM local_items);") ||
-            // Once only: a page that opens and changes nothing writes nothing.
-            (!stamped && !exec(("PRAGMA application_id=" + std::to_string(ourStamp.first) +
-                                ";PRAGMA user_version=" + std::to_string(ourStamp.second))
-                                   .c_str()))) {
+        // An origin without items needs no version: a page that saw one
+        // reloads, and AUTOINCREMENT never hands that version out again.
+        if (!openSchema() ||
+            !exec("DELETE FROM versions WHERE scope<>'' AND scope NOT IN (SELECT origin FROM local_items);")) {
             auto result = failed();
             exec("ROLLBACK");
             return result;
@@ -923,7 +935,6 @@ struct Store::Impl {
             return Status::Retry;
         }
         if (!commit(true)) return failed();
-        stamped = true;
         return Status::Ready;
     }
 
@@ -1314,7 +1325,7 @@ sqlite3 *connect(const std::string &path) {
     // is left to the Store, which creates its tables.
     if (exec(db, "PRAGMA trusted_schema=OFF;PRAGMA temp_store=MEMORY;"
                  "PRAGMA synchronous=OFF;PRAGMA max_page_count=1536;") &&
-        readStamp(db) == ourStamp)
+        readStamp(db) == ourStamp && hasTables(db))
         return db;
     sqlite3_close(db);
     return nullptr;

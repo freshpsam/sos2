@@ -160,6 +160,9 @@ tablet installs replace Android userdata.
   commit. Pages share it through kernel file
   locks (`sdk/runtime/sqlite_vfs.c`), seeing each other's changes within
   250 ms. The first page after boot restores it from `/data/saved`.
+  The browser creates tables only in a new, empty database. If a saved
+  database has a different format or lacks required tables, the browser
+  leaves it untouched and its storage features are unavailable.
 - Changes are saved 3 s after the last one, or 30 s after the first unsaved
   one, by one page at a time, from a thread of its own
   (`programs/browser/web_state.cpp`). A save writes the changed 32 KiB pieces
@@ -479,9 +482,10 @@ Each opens with what it changes.
 
 - Browser pages and nearby Wi-Fi networks use two columns at every screen
   width. The desktop shows six browser cards per page in three rows below
-  the address field and **OPEN**. Each Shell dock page shows up to nine
-  numbered sessions followed by **+** to start another. The app dock holds ten
-  projects per page. A green bar marks running programs, including **UPDATE**.
+  the address field and **OPEN**. The app dock below the cards holds ten
+  projects per page. The Shell dock at the bottom shows up to nine numbered
+  sessions per page followed by **+** to start another. A green bar marks
+  running programs, including **UPDATE**.
 - The browser list, both docks and nearby Wi-Fi networks each have their
   own `<` and `>` buttons. The buttons are 36 pixels wide and span the full
   height of the card grid or dock. They dim at the ends of the list.

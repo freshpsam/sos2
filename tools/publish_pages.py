@@ -183,9 +183,7 @@ def publish(only=()):
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(temp)/'index'))
         if remote:
             git('read-tree', ref, env=env)
-            # Drop obsolete public download directories from the generated site.
-            catalogs = {'apps-' + t.arch for t in TARGETS.values()}
-            git('rm', '--cached', '-r', '--quiet', '--ignore-unmatch', '--', *current, *sorted(catalogs), env=env)
+            git('rm', '--cached', '-r', '--quiet', '--ignore-unmatch', '--', *current, env=env)
         else:
             git('read-tree', '--empty', env=env)
         for path, content in entries.items():

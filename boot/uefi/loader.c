@@ -222,7 +222,7 @@ static bool find_system(EFI_HANDLE image, unsigned char *scratch, struct system_
             }
             bool typed = !memcmp(entry, install_type, 16);
             bool named = partition_named(entry, PC_INSTALL_NAME);
-            if (typed != named || partition_named(entry, "sos2-system")) ambiguous = true;
+            if (typed != named) ambiguous = true;
             if (typed) {
                 if (system) ambiguous = true;
                 system = entry;

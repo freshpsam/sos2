@@ -177,7 +177,7 @@ bool disk_partition_install(disk_read_sector read, void *context, uint64_t secto
     for (unsigned i = 0; i < entries; ++i) {
         const unsigned char *p = table + i * ENTRY;
         bool typed = !memcmp(p, type, 16), named = label(p + 56, PC_INSTALL_NAME);
-        if (typed != named || label(p + 56, "sos2-system")) return false;
+        if (typed != named) return false;
         if (!typed) continue;
         if (size || le64(p + 32) != first || le64(p + 48)) return false;
         size = (le64(p + 40) - first + 1) & ~(uint64_t)7;

@@ -231,8 +231,10 @@ SHELL_RESOURCES = (
 
 def device_files(bundle, arch):
     """Check system executables and keep the local app namespace out of boot."""
-    files = {name: data for name, data in bundle_files(bundle).items() if not name.startswith(b'/apps/')}
+    files = bundle_files(bundle)
     hint = f'run make ARCH={arch} engine'
+    if any(name.startswith(b'/apps/') for name in files):
+        raise PackagingError(f'apps belong on userdata, not in a system bundle; {hint}')
     for name in (b'/bin/update', b'/bin/shell', *APP_RUNTIMES, *SHARED_CODE):
         static_executable(files.get(name, b''), ELF[arch], name.decode(), hint)
     for resource in SHELL_RESOURCES:
