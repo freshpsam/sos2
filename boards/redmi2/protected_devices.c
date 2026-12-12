@@ -316,7 +316,8 @@ static const struct wifi_radio radio = {.start = start,
                                         .send = send,
                                         .drained = drained};
 
-void redmi2_wifi_init(struct net_device *out) {
+void board_network_init(const struct platform_devices *devices, struct net_device *out) {
+    (void)devices;
     opened = radio_ready = false;
     channel_deadline = 0;
     power_release = (struct wcnss_power_release){0};

@@ -42,12 +42,10 @@ QEMU_FLAGS := $(COMMON_FLAGS) -mcpu=cortex-a15
 #                            expanded under the boot cache's MMU into the browser's
 #                            arena, beside a framebuffer the kernel maps; the PMIC
 #                            keeps the time
-#   SOS2_LOADER_FRAMEBUFFER  the bootloader's framebuffer is the screen, which the
-#                            CPU draws
 #   SOS2_CPU_SLEEP           idle secondary CPUs support board-specific sleep
-REDMI2_FAMILY := -DSOS2_DEVICE=1 -DSOS2_PHONE=1 -DSOS2_CPU_SLEEP=1
-GTA7LITE_FAMILY := -DSOS2_DEVICE=1 -DSOS2_LOADER_FRAMEBUFFER=1 -DSOS2_CPU_SLEEP=1
-NEXUS5_FAMILY := -DSOS2_DEVICE=1 -DSOS2_PHONE=1 -DSOS2_LOADER_FRAMEBUFFER=1 -DSOS2_CPU_SLEEP=1
+REDMI2_FAMILY := -DSOS2_DEVICE=1 -DSOS2_PHONE=1 -DSOS2_CPU_SLEEP=1 $(TARGET_FLAGS_redmi2)
+GTA7LITE_FAMILY := -DSOS2_DEVICE=1 -DSOS2_CPU_SLEEP=1 $(TARGET_FLAGS_gta7lite)
+NEXUS5_FAMILY := -DSOS2_DEVICE=1 -DSOS2_PHONE=1 -DSOS2_CPU_SLEEP=1 $(TARGET_FLAGS_nexus5)
 REDMI2_PROTECTED_CFLAGS := $(COMMON_FLAGS) -mcpu=cortex-a53 -DSOS2_BOARD_REDMI2=1 -DSOS2_GPU_ADRENO=1 -DSOS2_GPU_ADRENO_LPAE=1 $(REDMI2_FAMILY) -Iboards/redmi2 -Iboards/qcom -Ithird_party/jitterentropy
 include tools/wifi.mk
 REDMI2_PROTECTED_CFLAGS += $(WIFI_CRYPTO_FLAGS)
@@ -59,7 +57,7 @@ USB_HOST_SOURCES := kernel/usb/hid.c kernel/usb/host.c kernel/usb/desktop.c
 
 LIBRARIES := third_party/littlefs/lfs.c third_party/lzma/LzmaDec.c \
     $(wildcard third_party/lwip/src/core/*.c third_party/lwip/src/core/ipv4/*.c) third_party/lwip/src/netif/ethernet.c
-ARM32_SOURCES := arch/arm32/mmu.c arch/arm32/machine.c arch/arm32/timer.c arch/arm32/boot_cache.c arch/arm32/smp.c
+ARM32_SOURCES := arch/arm32/mmu.c arch/arm32/machine.c arch/arm32/virt_machine.c arch/arm32/timer.c arch/arm32/boot_cache.c arch/arm32/smp.c
 # QEMU's randomness is virtio's (entropy.c), its disk virtio's (block.c) and
 # its sound virtio's (virtio_snd.c); the devices measure CPU jitter, keep
 # their data on the eMMC (emmc_store.c) and play sound through their boards'
@@ -69,7 +67,7 @@ QEMU_SOURCES := $(wildcard kernel/*.c) \
     kernel/audio/audio.c kernel/audio/virtio_snd.c $(ARM32_SOURCES) $(LIBRARIES)
 # What only QEMU's machines have, which the devices' kernels leave out:
 # virtio's devices and QEMU's board glue.
-QEMU_ONLY := kernel/input.c kernel/virtio_gpu.c kernel/qemu_board.c \
+QEMU_ONLY := arch/arm32/virt_machine.c kernel/input.c kernel/virtio_gpu.c kernel/qemu_board.c \
     kernel/protection/block.c kernel/protection/entropy.c kernel/net/virtio_net.c kernel/audio/virtio_snd.c
 # An ARM32 phone's kernel ($(call PHONE_KERNEL,board)): the shared kernel
 # without QEMU's virtio devices, the board's drivers, the Qualcomm ones the
@@ -78,7 +76,7 @@ QEMU_ONLY := kernel/input.c kernel/virtio_gpu.c kernel/qemu_board.c \
 PHONE_KERNEL = $(filter-out $(QEMU_ONLY),$(wildcard kernel/*.c kernel/protection/*.c kernel/net/*.c)) \
     $(wildcard boards/$(1)/*.c) boards/qcom/qup_i2c.c boards/qcom/scm.c boards/qcom/sdhci.c boards/qcom/smd.c kernel/audio/audio.c \
     $(USB_HOST_SOURCES) kernel/usb/ehci.c \
-    $(ARM32_SOURCES) $(LIBRARIES) $(wildcard third_party/jitterentropy/src/*.c) $(WIFI_SOURCES) \
+    $(filter-out $(QEMU_ONLY),$(ARM32_SOURCES)) $(LIBRARIES) $(wildcard third_party/jitterentropy/src/*.c) $(WIFI_SOURCES) \
     $(HOSTAP_SOURCES) $(WIFI_MBEDTLS_SOURCES)
 PHONE_SOURCES := $(call PHONE_KERNEL,redmi2)
 QEMU_OBJECTS := $(patsubst %.c,build/resources-arm32/%.o,$(QEMU_SOURCES)) \
@@ -168,13 +166,13 @@ X86_SOURCES := $(filter-out $(ARM32_SOURCES),$(QEMU_SOURCES)) $(addprefix arch/x
 # Linux boot protocol front arch/x86/linux_boot.S, which tools/package_v86.py
 # puts before the kernel's bytes in a bzImage, with the Bochs display, PS/2,
 # an NE2000 and an IDE disk (v86_devices.c).
-PC_FAMILY := -DSOS2_DEVICE=1 -DSOS2_LOADER_FRAMEBUFFER=1
+PC_FAMILY := -DSOS2_DEVICE=1
 PC_X64_DEVICES := $(addprefix boards/pc/,e1000e.c hda.c igc.c pc_devices.c pc_log.c usb_storage.c xhci.c) \
     kernel/usb/host.c
 PC_X86_DEVICES := $(addprefix boards/pc/,ata.c ne2k.c ps2.c v86_devices.c)
 PC_ONLY := kernel/protection/emmc_store.c kernel/usb/hid.c \
     $(filter-out $(PC_X64_DEVICES) $(PC_X86_DEVICES),$(wildcard boards/pc/*.c))
-PC_FLAGS := $(X64_FLAGS) -DSOS2_BOARD_PC=1 $(PC_FAMILY) -Iboards/pc
+PC_FLAGS := $(X64_FLAGS) -DSOS2_BOARD_PC=1 $(PC_FAMILY) -Iboards/pc $(TARGET_FLAGS_x64)
 PC_SOURCES := $(filter-out $(QEMU_ONLY),$(X64_SOURCES)) $(PC_ONLY) $(PC_X64_DEVICES)
 PC_OBJECTS := $(patsubst %.c,build/pc-x64/%.o,$(PC_SOURCES)) \
     $(patsubst %,build/pc-x64/arch/x64/%.o,boot entry)
@@ -186,7 +184,7 @@ build/pc-x64/%.o: %.S Makefile tools/build.mk | $(X64_TOOLS)
 	$(X64_CC) $(PC_FLAGS) -c $< -o $@
 build/pc-x64/kernel.elf: $(PC_OBJECTS) arch/x64/kernel.ld
 	$(X64_CC) $(PC_FLAGS) -nostdlib -Wl,-T,arch/x64/kernel.ld,-e,uefi_start,-Map,$(@:.elf=.map),--build-id=none,-z,noexecstack,-z,max-page-size=4096 $(PC_OBJECTS) -lgcc -o $@
-PC_X86_FLAGS := $(X86_FLAGS) -DSOS2_BOARD_PC=1 $(PC_FAMILY) -Iboards/pc
+PC_X86_FLAGS := $(X86_FLAGS) -DSOS2_BOARD_PC=1 $(PC_FAMILY) -Iboards/pc $(TARGET_FLAGS_x86)
 PC_X86_SOURCES := $(filter-out $(QEMU_ONLY),$(X86_SOURCES)) $(PC_ONLY) $(PC_X86_DEVICES)
 PC_X86_OBJECTS := $(patsubst %.c,build/pc-x86/%.o,$(PC_X86_SOURCES)) \
     $(patsubst %,build/pc-x86/arch/x86/%.o,boot entry)
@@ -284,6 +282,9 @@ build/host/mkfs build/host/fs-image:
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_CFLAGS) $(HOST_TOOL_FLAGS) -MM -MP -MT $@ $(filter %.c,$^) > $@.d
 	$(HOST_CC) $(HOST_CFLAGS) $(HOST_TOOL_FLAGS) $(filter %.c,$^) -o $@
+
+# Only the updater consumes the board ID from the target table.
+$(filter %/kernel/protection/system_update.o %/kernel/protection/emmc_store.o,$(PHONE_OBJECTS) $(GTA7LITE_OBJECTS) $(NEXUS5_OBJECTS) $(PC_OBJECTS) $(PC_X86_OBJECTS)): $(TARGETS_MK)
 
 -include $(QEMU_OBJECTS:.o=.d) $(PHONE_OBJECTS:.o=.d) $(ARM64_OBJECTS:.o=.d) $(X64_OBJECTS:.o=.d) \
     $(GTA7LITE_OBJECTS:.o=.d) $(NEXUS5_OBJECTS:.o=.d) $(PC_OBJECTS:.o=.d) $(PC_X86_OBJECTS:.o=.d) \

@@ -5,14 +5,7 @@
 #include "haptics.h"
 #include "smp.h"
 #include "spinlock.h"
-#ifdef SOS2_BOARD_GTA7LITE
-#include "gta7lite.h"
-#include "fastboot.h"
-#endif
-#ifdef SOS2_BOARD_NEXUS5
-#include "nexus5.h"
-#include "fastboot.h"
-#endif
+#include "board_drivers.h"
 
 static struct framebuffer *panic_screen;
 static uint32_t panicking; /* CPU 0 has begun to stop the system. */
@@ -153,32 +146,6 @@ _Noreturn void panic(const char *message) {
         barrier();
         display_flush_error();
     }
-#ifdef SOS2_BOARD_GTA7LITE
-    /* LK leaves the watchdog running, and its reset would take the message.
-     * On CPU 0 the USB link stays up, started now if it was not yet, and
-     * taken back from a USB device's host: the computer can restart the
-     * tablet, or flash a fixed system. */
-    if (!affinity) gta7lite_usb_reclaim();
-    bool usb = !affinity && !gta7lite_usb_init();
-    if (usb) {
-        fastboot_panic();
-        gta7lite_usb_connect();
-    }
-    for (;;) {
-        gta7lite_watchdog_feed();
-        if (usb) gta7lite_usb_poll();
-        for (uint64_t at = arch_counter(); arch_counter() - at < frequency / 1000;) { }
-    }
-#elif defined(SOS2_BOARD_NEXUS5)
-    /* On CPU 0 the USB link stays up, started now if it was not yet: the
-     * computer can restart the phone into its bootloader. Its waits read the
-     * timer, as the vibrator's do. */
-    if (!affinity && frequency && nexus5_usb_rescue()) {
-        fastboot_panic();
-        for (;;) nexus5_usb_poll();
-    }
+    if (board_drivers.panic_recovery) board_drivers.panic_recovery(affinity, frequency);
     for (;;) arch_wait_event();
-#else
-    for (;;) arch_wait_event();
-#endif
 }

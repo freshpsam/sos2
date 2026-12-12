@@ -7,20 +7,17 @@ A PC starts the x64 system (docs/x64.md) from a GPT stick:
                         FAT32
   sos2-system           the system image (include/boot/pc_image.h): the
                         kernel's ELF and the resources, engine included, as
-                        a SORZ ramdisk (tools/package_redmi2.py's format),
+                        a SORZ ramdisk (tools/system_image.py),
                         which updates rewrite as the phones' boot partition
-  sos2-data             the app store and the data volume
-                        (include/system_store.h), which SOS2 formats at its
-                        first start
-As on the phones, the images build in no apps: the system's updater
-installs them, and --apps-dir writes the bundle's apps as packages for its
-architecture with their index.txt. --storage ram makes a stick whose
+  sos2-cache            system-update staging
+  sos2-data             provisioned littlefs for apps and data. At first boot
+                        it grows to the final partition's extent.
+Updater installs packages from the separate x64 catalog. --storage ram makes a stick whose
 system keeps its data in RAM only. --install-dir writes what
 tools/publish_pages.py publishes: the installed stick image, xz-compressed
 (sos2-x64.img.xz), the updater's file (sos2-x64.update: the system image
 after its 4 KiB header) and install.json. Writes to --output-dir:
-  sos2-x64.img  the stick, for QEMU (make x64-run) or a USB stick of 322 MiB
-                or more
+  sos2-x64.img  the local stick, sized by --disk-mib, for QEMU or USB media
 """
 
 import argparse
@@ -33,27 +30,28 @@ import sys
 import uuid
 import zlib
 
-import package_redmi2 as resources
-from package_redmi2 import PackagingError
+from host_tools import write_outputs
+from runtime_bundle import ELF_X64, PackagingError, static_executable
+from system_image import compressed_files, fresh_userdata, installed_files, update_header
+from targets import TARGETS
 
 SECTOR = 512
 PAGE = 4096
 MIB = 1 << 20
 
-# The systems' programs' ELF class and machine, by name: the stick's, and
-# x86's for v86 (tools/package_v86.py), which takes its resources from here.
-ELF = {'x64': resources.ELF_X64, 'x86': resources.ELF_X86}
 # The stick: partitions on mebibyte boundaries after the primary GPT. The
 # system partition is the PC's SYSTEM_BOOT_LIMIT (include/system_store.h);
-# the data partition holds the app store's 61 MiB and a 131 MiB volume.
+# the update cache holds a full system image and data occupies the rest.
 ESP_START, ESP_SIZE = 1 * MIB, 64 * MIB
-SYSTEM_START, SYSTEM_SIZE = 65 * MIB, 64 * MIB
-DATA_START, DATA_SIZE = 129 * MIB, 192 * MIB
-STICK_SIZE = DATA_START + DATA_SIZE + MIB
+SYSTEM_START, SYSTEM_SIZE = ESP_START + ESP_SIZE, TARGETS['x64'].boot_limit
+CACHE_START, CACHE_SIZE = SYSTEM_START + SYSTEM_SIZE, SYSTEM_SIZE
+DATA_START = CACHE_START + CACHE_SIZE
+STICK_SIZE = 322 * MIB  # compact distribution image; the local stick can be sized to its medium
 GPT_ENTRIES, GPT_ENTRY = 128, 128
 ESP_TYPE = uuid.UUID('c12a7328-f81f-11d2-ba4b-00a0c93ec93b')
 SYSTEM_TYPE = uuid.UUID('a0b7863c-00a6-4c31-a459-4351dbd60d96')
-DATA_TYPE = uuid.UUID('b794ceb6-7f8b-4a76-a489-ba092cf83ebe')
+CACHE_TYPE = uuid.UUID('b794ceb6-7f8b-4a76-a489-ba092cf83ebe')
+DATA_TYPE = uuid.UUID('0f8d5c18-7f04-4af2-98d5-937c32e075a7')  # SOS2_DATA_GUID_BYTES
 # Unique GUIDs derive from the release, so a build is reproducible.
 GUID_NAMESPACE = uuid.UUID('67d224da-2897-4388-a45d-1e1468cc1879')
 # include/boot/pc_image.h
@@ -79,31 +77,15 @@ def align(value, alignment):
 
 
 def pc_resources(bundle, release, arch):
-    """The SORZ resources and the apps they leave out, as packages by id: the
-    arch's bundle, checked, without its apps, with the release's name and
+    """Compress the checked system resources with the release name and
     a RAM-only storage policy unless the command line names another."""
-    files = resources.bundle_files(bundle)
-    if b'/system/wifi-profile' in files:
-        raise PackagingError('the input bundle contains a Wi-Fi profile')
-    for name in (b'/bin/sos2-updater', b'/bin/sos2-filer', *resources.runtime_bundle.SHARED_CODE):
-        resources.static_executable(files.get(name, b''), ELF[arch], name.decode(), f'run make ARCH={arch} engine')
-    packages = resources.app_packages(files, elf=ELF[arch])
-    for name in [name for name in files if name.startswith(b'/apps/')]:
-        del files[name]
-    if b'/system/release' in files or b'/system/storage-mode' in files:
-        raise PackagingError('the input bundle already names a release or a storage policy')
-    files[b'/system/release'] = resources.validate_release(release)
-    files[b'/system/storage-mode'] = b'RAM1'
-    data = resources.sorb(files)
-    if len(data) > 256 * MIB:
-        raise PackagingError('expanded native resources exceed the kernel limit')
-    return resources.sorz(data), packages
+    return compressed_files(installed_files(bundle, release, arch))
 
 
 def system_image(kernel, ramdisk, command_line):
     """include/boot/pc_image.h: the header, the kernel's ELF and the
     resources, each on a 4 KiB boundary."""
-    resources.static_executable(kernel, ELF['x64'], 'the kernel', 'run make x64')
+    static_executable(kernel, ELF_X64, 'the kernel', 'run make x64')
     if len(command_line) > COMMAND_LINE_MAX:
         raise PackagingError(f'the command line exceeds {COMMAND_LINE_MAX} bytes')
     kernel_offset = PC_IMAGE_HEADER
@@ -247,19 +229,28 @@ def release_guid(release, name):
     return uuid.uuid5(GUID_NAMESPACE, f'{release}/{name}')
 
 
-def stick(loader, image, release):
+def data_size(disk_size, start):
+    """Use the remaining whole MiB before the backup GPT for userdata."""
+    if disk_size % MIB or not start + 3 * MIB <= disk_size < 2**32 * SECTOR:
+        raise PackagingError(f'disk size must be {start // MIB + 3} to 2097151 MiB')
+    return disk_size - MIB - start
+
+
+def stick(loader, image, release, userdata, size=STICK_SIZE):
     """The stick image: GPT, the EFI partition with the loader, the system
-    image in sos2-system and an empty sos2-data, as {offset: bytes}."""
+    image in sos2-system, an update cache and provisioned sos2-data, as {offset: bytes}."""
     def guid(name):
         return release_guid(release, name)
-    regions = gpt(STICK_SIZE // SECTOR, [
+    regions = gpt(size // SECTOR, [
         (ESP_TYPE, guid('esp'), ESP_START, ESP_SIZE, 'EFI system partition'),
         (SYSTEM_TYPE, guid('system'), SYSTEM_START, SYSTEM_SIZE, 'sos2-system'),
-        (DATA_TYPE, guid('data'), DATA_START, DATA_SIZE, 'sos2-data')], guid('disk'))
+        (CACHE_TYPE, guid('cache'), CACHE_START, CACHE_SIZE, 'sos2-cache'),
+        (DATA_TYPE, guid('data'), DATA_START, data_size(size, DATA_START), 'sos2-data')], guid('disk'))
     volume = zlib.crc32(release.encode())
     for offset, data in fat32(ESP_SIZE // SECTOR, ESP_START // SECTOR,
                               {LOG_PATH: log_file(), 'EFI/BOOT/BOOTX64.EFI': loader}, volume).items():
         regions[ESP_START + offset] = data
+    regions[DATA_START] = userdata
     regions[SYSTEM_START] = image
     return regions
 
@@ -300,26 +291,14 @@ def install_files(release, image, stick_image):
     system image after update_header, and install.json."""
     stick_name = 'sos2-x64.img'
     outputs = {f'{stick_name}.xz': lzma.compress(stick_image, preset=6),
-               'sos2-x64.update': resources.update_header(release, image, b'x64') + image}
+               TARGETS['x64'].update_file: update_header(release, image, TARGETS['x64'].board.encode()) + image}
     outputs['install.json'] = manifest_file(
-        release, 'x64', outputs,
+        release, TARGETS['x64'].board, outputs,
         f'a first install writes {stick_name}, uncompressed, to a USB stick of at least {STICK_SIZE // MIB} MiB '
         '(everything on it is lost) and starts the PC from it, a 64-bit UEFI one with Secure Boot off; it is '
         'tried on QEMU\'s emulated PC (make x64-run), not yet on real PCs (docs/x64.md):',
         [f'xz -dk {stick_name}.xz', f'(then write {stick_name} to the stick with a disk imaging tool)'])
     return outputs
-
-
-def write_apps(directory, packages):
-    """The apps as packages for the updater, with their index.txt; packages
-    of apps no longer in the bundle are not this build's."""
-    directory.mkdir(parents=True, exist_ok=True)
-    resources.write_outputs([(directory / f'{app_id}.sos2app', package)
-                             for app_id, package in sorted(packages.items())] +
-                            [(directory / 'index.txt', resources.app_index(packages))])
-    for stale in directory.glob('*.sos2app'):
-        if stale.stem not in packages:
-            stale.unlink()
 
 
 def main(argv=None):
@@ -330,26 +309,26 @@ def main(argv=None):
     parser.add_argument('--release', required=True)
     parser.add_argument('--storage', choices=('ram', 'installed'), default='installed')
     parser.add_argument('--output-dir', type=Path, required=True)
-    parser.add_argument('--apps-dir', type=Path, help='write the app packages and index.txt here')
+    parser.add_argument('--disk-mib', type=int, default=4096, help='local stick capacity in MiB')
     parser.add_argument('--install-dir', type=Path, help='write the installed system for make publish here')
     args = parser.parse_args(argv)
     try:
-        ramdisk, packages = pc_resources(args.resources.read_bytes(), args.release, 'x64')
+        ramdisk = pc_resources(args.resources.read_bytes(), args.release, 'x64')
         kernel, loader = args.kernel.read_bytes(), args.loader.read_bytes()
         # The boot log only on an installed system: a RAM session leaves the
         # stick untouched (include/fs.h).
         line = b'sos2.storage=' + args.storage.encode()
         if args.storage == 'installed':
             line += b' ' + log_argument()
+        userdata = fresh_userdata()
+        size = args.disk_mib * MIB
         write_stick(args.output_dir / 'sos2-x64.img',
-                    stick(loader, system_image(kernel, ramdisk, line), args.release))
+                    stick(loader, system_image(kernel, ramdisk, line), args.release, userdata, size), size)
         if args.install_dir:
             installed = system_image(kernel, ramdisk, b'sos2.storage=installed ' + log_argument())
-            outputs = install_files(args.release, installed, disk_bytes(stick(loader, installed, args.release)))
+            outputs = install_files(args.release, installed, disk_bytes(stick(loader, installed, args.release, userdata)))
             args.install_dir.mkdir(parents=True, exist_ok=True)
-            resources.write_outputs([(args.install_dir / name, data) for name, data in outputs.items()])
-        if args.apps_dir:
-            write_apps(args.apps_dir, packages)
+            write_outputs([(args.install_dir / name, data) for name, data in outputs.items()])
     except (OSError, PackagingError) as error:
         sys.exit(f'package_pc: {error}')
     print('PC stick:', args.output_dir / 'sos2-x64.img')

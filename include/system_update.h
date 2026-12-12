@@ -3,14 +3,10 @@
 #include "fdt.h"
 #include "vm.h"
 
-/* SYS_UPDATE (include/user_abi.h), the system updater's service. A device
- * started from its installed system (include/system_store.h) installs a
- * downloaded update (sos2-redmi2.update or sos2-gta7lite.update), a whole
- * boot image, into its boot partition, and apps into its app store
- * (include/app_store.h); QEMU and a RAM session only check files. Restart
- * works everywhere. */
-/* At boot, after the resources and before the app store: an installed system
- * (sos2.storage=installed) opens its eMMC regions. */
+/* SYS_UPDATE (include/user_abi.h) installs apps on mounted SOS2 userdata.
+ * An installed system with boot and cache regions also stages, verifies
+ * and installs system updates. Restart works everywhere. */
+/* An installed system opens its storage regions before mounting userdata. */
 void system_update_init(const struct platform_devices *);
 /* USER_UPDATE_INFO and USER_UPDATE_APPS, answered on the syscall path without
  * I/O. */
@@ -32,8 +28,8 @@ int32_t system_update_restart(bool download_mode);
 const char *system_update_running_release(void);
 #ifdef SOS2_BOARD_GTA7LITE
 /* fastboot's download and flash of the installed boot image, in place of a
- * downloaded update. Begin reserves RAM for an image of `size` bytes;
- * receive fills it from read, a piece at a time; install checks it is the
+ * downloaded update. Begin reserves the update state for an image of `size` bytes;
+ * receive streams it to cache; install checks it is the
  * tablet's installed image (tools/package_gta7lite.py) and writes it as an
  * update is written, the first sector last, reporting progress as it goes.
  * Each returns NULL or why it failed; the eMMC must be free of the service
@@ -47,10 +43,8 @@ const char *system_update_boot_receive(bool (*read)(void *data, uint32_t size));
 const char *system_update_boot_install(void (*progress)(uint32_t done, uint32_t total,
                                                         bool checking));
 /* A download no flash will write (another command came, or its reply or
- * the eMMC failed): its RAM released, unless its install is writing. */
+ * the eMMC failed): discard the staged download unless the install is writing. */
 void system_update_boot_abandon(void);
-/* The pages a download holds for fastboot, which no process owns. */
-unsigned system_update_boot_held_pages(void);
 #endif
 
 #endif

@@ -113,7 +113,7 @@ def configure():
     if unifdef:options.update(USE_SYSTEM_UNIFDEF='ON',UNIFDEF_EXECUTABLE=unifdef)
     # WebGL links libgles, the GL library's stubs.
     options.update(SOS2_GLES_LIBRARY=str(gles.LIBRARY))
-    signature=hashlib.sha256((json.dumps([options,arch.prefix()])+digest(arch.CMAKE_TOOLCHAIN)).encode()).hexdigest()
+    signature=hashlib.sha256((json.dumps([options,arch.prefix()])+''.join(digest(p) for p in arch.CMAKE_INPUTS)).encode()).hexdigest()
     destination=BASE/'webcore-build'
     # Generated header copies outlive CMake's cache, and stale ones from
     # another WebKit version get compiled: a new version starts empty.
@@ -164,8 +164,8 @@ def pack_web():
         for style in ('','-Bold'):
             name=family+style+'.ttf';files['/fonts/'+name]=subset(fonts/'ttf'/name,'latin')
     files.update(font_resources())
-    from build_native_apps import SOURCES_SUFFIX,files as app_files,signature
-    programs=signature();files.update(app_files())
+    from system_programs import SOURCES_SUFFIX,files as system_files,signature
+    programs=signature();files.update(system_files())
     destination=BASE/'native-web.bundle'
     bundle(destination,files)
     destination.with_name(destination.name+SOURCES_SUFFIX).write_text(programs+'\n')

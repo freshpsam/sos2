@@ -1,4 +1,7 @@
 #include "kernel_board.h"
+#include "board_drivers.h"
+#include "redmi2_battery.h"
+#include "redmi2_vibrator.h"
 #include "platform.h"
 #include "display.h"
 #include "page_host.h"
@@ -201,3 +204,15 @@ void board_standby_sleep(void) {
     redmi2_idle_devices_poll();
     if (sleep_us == STANDBY_IDLE_US) standby_key_check();
 }
+
+enum { TAP_MV = 3000 };
+_Static_assert(TAP_MV >= REDMI2_VIBRATOR_MIN_MV && TAP_MV <= REDMI2_VIBRATOR_MAX_MV &&
+                   TAP_MV % 100 == 0,
+               "TAP_MV is not a PM8916 vibrator level");
+
+static bool vibrator_init(void) { return redmi2_vibrator_init(TAP_MV); }
+
+const struct board_drivers board_drivers = {
+    .battery_read = redmi2_battery_read, .battery_cell = &redmi2_battery_cell,
+    .vibrator_init = vibrator_init, .vibrator_run = redmi2_vibrator_run,
+};

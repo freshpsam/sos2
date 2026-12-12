@@ -55,7 +55,8 @@ static const struct wifi_radio radio = {.start = start,
                                         .send = gta7lite_wifi_radio_send,
                                         .drained = gta7lite_wifi_radio_drained};
 
-void gta7lite_wifi_init(struct net_device *out) {
+void board_network_init(const struct platform_devices *devices, struct net_device *out) {
+    (void)devices;
     radio_ready = false;
     wifi_device_init(&radio, out);
 }

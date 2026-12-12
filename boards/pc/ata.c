@@ -162,8 +162,7 @@ static bool adopt(const struct platform_devices *d, uint64_t *sectors) {
             struct drive drive = {channels[i / 2][0], channels[i / 2][1], (uint8_t)(i % 2), false,
                                   0};
             struct disk_partition data;
-            if (identify(&drive) && disk_partition_named(read_sector, &drive, drive.sectors,
-                                                         SYSTEM_CACHE_NAME, &data)) {
+            if (identify(&drive) && disk_partition_find(read_sector, &drive, drive.sectors, &data)) {
                 found = drive;
                 ++count;
             }
@@ -209,7 +208,8 @@ static bool flush(void) {
     return stop();
 }
 
-const struct emmc_card emmc_card = {.adopt = adopt,
+const struct emmc_card emmc_card = {.layout = EMMC_DATA_DISK,
+                                    .adopt = adopt,
                                     .serving = serving,
                                     .read = read,
                                     .write = write,

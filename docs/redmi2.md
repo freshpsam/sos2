@@ -41,7 +41,7 @@ The phone's WCN3620 (Pronto v2) has a native [driver](#loader-and-hardware).
   card at the top; without one, the radio stays idle until you scan.
 - A network is saved only once it connects; a wrong password keeps the
   previous one. A RAM session keeps it until reboot; persistent storage, an
-  installed phone's included, keeps it in `/settings/wifi`, unencrypted. Its
+  installed phone's included, keeps it in `/data/settings/wifi`, unencrypted. Its
   page can **Show** the password or **Forget** the network.
 - Failures show their reason on the Wi-Fi screen; transport, DMA or entropy
   failures need a reboot.
@@ -73,23 +73,24 @@ with every other device built (`PUBLISH=redmi2` publishes the phone alone).
 | --- | --- |
 | `flash-boot.img` | The RAM image's whole system, with `sos2.storage=installed` |
 | `sos2-redmi2.update` | The same image, for the [updater](#updates) |
+| `userdata.img` | A 2 MiB SOS2 userdata seed for a fresh install |
 | `install.json` | The release, the files' sizes and SHA-256s, the commands below |
 
-Check the SHA-256s against `install.json`, start lk2nd's fastboot and run:
+A fresh installation erases Android userdata. Back up your files, check the
+image hashes in `install.json`, and run these commands in lk2nd fastboot.
 
 ```sh
+fastboot erase userdata
+fastboot flash userdata userdata.img
 fastboot flash boot flash-boot.img     # lk2nd writes it after its own 512 KiB
 fastboot reboot
 ```
 
-This replaces what lk2nd starts from the boot partition, such as MIUI's kernel
-(flashing MIUI's `boot.img` brings it back); lk2nd and the other partitions
-stay. lk2nd loads the whole image at power-on. Data goes in the 320 MiB cache
-partition, which Android treats as disposable: 1 MiB unused, the
-[app store](#apps), then the 259 MiB [data volume](#persistent-storage)
-(`include/system_store.h`), set up at the first start whatever the partition
-held. SOS2 finds `boot` and `cache` by name in a validated GPT and writes only
-inside them. If the eMMC fails, the phone runs as a RAM session.
+lk2nd keeps its first 512 KiB of boot. SOS2 grows the marked littlefs to the
+stock userdata partition's capacity. It stores active apps under `/apps` and
+profiles and settings under `/data`. The 320 MiB cache stages system updates.
+Later system updates preserve userdata. A missing or unprovisioned userdata
+partition gives an installed phone a RAM session.
 
 ## Updates
 
@@ -99,13 +100,13 @@ shows the running release (UTC build time, commit, `+` if uncommitted).
 1. **CHECK FOR UPDATES** reads the app list and the release published in
    `https://freshpsam.github.io/sos2/redmi2/sos2-redmi2.update`.
 2. **INSTALL SYSTEM** (**REINSTALL** for the running release) downloads the
-   boot image, about 24 MB, into RAM. The kernel checks it, then writes it and
+   boot image, about 24 MB, into cache. The kernel checks it, then writes it and
    reads it back, its first sector cleared first and written last.
 3. **RESTART** starts the new release.
 
 A failed download keeps the running release. Closing the updater does not stop
 a write; a power loss during one leaves lk2nd in fastboot, where flashing `flash-boot.img` finishes the job. A
-RAM session or QEMU shows updates but installs nothing. Updates are not
+RAM session can check for updates. QEMU can install apps on its persistent disk. Updates are not
 signed: SHA-256s guard against damage, and whoever can publish to the Pages
 site can install software on the phone. `make publish` refuses builds with a
 Wi-Fi profile (Pages is public) or without the Wi-Fi firmware (the phone could
@@ -114,8 +115,8 @@ not update again).
 ## Apps
 
 Images build in no apps. Native apps such as the calculator are packages,
-`<id>.sos2app` (`include/app_store.h`). `make redmi2` writes them to
-`build/apps-arm32` with an `index.txt`. `make publish` uploads them under
+`<id>.sos2app` (`include/app_store.h`). `make apps ARCH=arm32` writes them to
+`build/apps-arm32` with an `index.txt`. `make publish-apps ARCH=arm32` uploads them under
 `apps-arm32/` on Pages. The Redmi 2 and Nexus 5 share the
 [ARM32 app index](https://freshpsam.github.io/sos2/apps-arm32/index.txt).
 
@@ -126,8 +127,9 @@ After **CHECK FOR UPDATES** the updater lists every published or installed app.
 - **REMOVE** takes it out and deletes its files.
 - A running app is neither updated nor removed; one built for another system
   ABI waits for a matching system or app update.
-- The store holds ten apps, each written to the half of its slot not in use,
-  so an interrupted install keeps the previous version.
+- The launcher supports ten apps. Updates stream into a second directory on
+  userdata and switch versions after verification. A package can be up to
+  2,147,483,647 bytes, subject to available space and the executable limits.
 
 ## Packaging options
 
@@ -152,11 +154,9 @@ After **CHECK FOR UPDATES** the updater lists every published or installed app.
 The persistent image (started with `fastboot boot`) keeps profiles on one GPT
 partition, which no SOS2 tool creates. The kernel accepts only a single
 partition named `sos2-data`, type GUID `0f8d5c18-7f04-4af2-98d5-937c32e075a7`,
-4 KiB aligned, 2 MiB to 1 GiB, in a valid primary GPT, holding a littlefs
-volume written by `build/host/mkfs`. Otherwise the boot has no storage. An
-[installed](#installing) phone never looks for it: its volume follows the app
-store in the cache partition, and the kernel formats it when it does not
-mount. The eMMC driver
+4 KiB aligned, at least 2 MiB, in a valid primary GPT, holding a marked SOS2
+littlefs written by `build/host/mkfs`. It grows to the partition's capacity.
+An [installed](#installing) phone uses the stock `userdata` partition. The eMMC driver
 (`boards/redmi2/emmc.c`) adopts the controller as lk2nd leaves it and moves
 single 512-byte sectors by PIO, without DMA, erase or partition switches. Any
 failure stops storage for the boot; writes are never retried.

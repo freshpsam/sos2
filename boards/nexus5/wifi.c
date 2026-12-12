@@ -548,7 +548,8 @@ static const struct wifi_radio radio = {.start = start,
                                         .drained = drained,
                                         .no_pmf = true};
 
-void nexus5_wifi_init(struct net_device *out) {
+void board_network_init(const struct platform_devices *devices, struct net_device *out) {
+    (void)devices;
     radio_ready = false;
     wifi_device_init(&radio, out);
 }

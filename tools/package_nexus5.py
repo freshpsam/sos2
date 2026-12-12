@@ -5,24 +5,23 @@ The stock bootloader (HHZ20h, unlocked) starts what `fastboot boot` sends it:
 an Android boot v0 image of 2 KiB pages with the ARM32 kernel, a raw image
 with a zImage-shaped header whose end word points at the device tree appended
 to it (boards/nexus5/boot.dts, which the bootloader picks by qcom,msm-id), and
-the resources, engine included, as a SORZ ramdisk (tools/package_redmi2.py's
+the resources, engine included, as a SORZ ramdisk (tools/system_image.py's
 format), which the kernel expands at boot. The header has the bootloader put
 the kernel at 0x8000, its copy of the device tree at 0x02700000 and the
 ramdisk at 0x02900000, as for hammerhead's own images (the ramdisk ends below
 the firmware's memory hole at 0x07B00000, which holds the splash). The
 installed system (include/system_store.h) is the same image with
 sos2.storage=installed, which the 22 MiB boot partition holds whole and which
-keeps its app store and data volume in the cache partition
-(boards/nexus5/emmc.c). As on the Redmi 2, the images build in no apps: the
-system's updater installs them, and --apps-dir writes the bundle's apps as
-ARM32 packages with their index.txt, the Redmi 2's too. With
+keeps its apps and data on an explicitly provisioned userdata partition
+(boards/nexus5/emmc.c). Updater installs apps from the ARM32 catalog shared
+with the Redmi 2. With
 --wifi-firmware, the image carries the Wi-Fi chip's firmware and its board's
 calibration from the stock system partition (boards/nexus5/wifi.c); with
 --wifi-profile too, a profile made by tools/redmi2_wifi.py, which the phone
 joins at boot (the image then holds the network's key: keep it private).
 Writes boot.img and boot.img.json to --output-dir, and with --install-dir
 what tools/publish_pages.py publishes there: flash-boot.img, sos2-nexus5.update
-(the updater's file) and install.json. See docs/nexus5.md.
+(the updater's file), a fresh userdata.img and install.json. See docs/nexus5.md.
 """
 
 import argparse
@@ -30,10 +29,14 @@ import hashlib
 import json
 from pathlib import Path
 import struct
+import subprocess
 import sys
 
-import package_redmi2 as resources
-from package_redmi2 import PackagingError
+from android_boot import align, android_image, parse_dtb, qcom_resource_bundle, validate_arm32_kernel, with_jsc_options
+from host_tools import write_outputs
+from runtime_bundle import PackagingError, bundle_files
+from system_image import app_ids, install_outputs, sorb, sorz
+from targets import TARGETS
 from redmi2_wifi import WifiError, profile_bytes
 
 KERNEL_ADDRESS = 0x00008000
@@ -42,12 +45,12 @@ RAMDISK_ADDRESS = 0x02900000  # BOOT_RAMDISK_BASE in include/boot_bundle.h
 RAMDISK_LIMIT = 0x07B00000    # BOOT_RAMDISK_END: the firmware's memory hole
 SECOND_ADDRESS = 0x00F00000
 PAGE_SIZE = 2048
-BOOT_PARTITION_SIZE = 22 * 1024 * 1024  # hammerhead's: SYSTEM_BOOT_LIMIT in include/system_store.h
+BOOT_PARTITION_SIZE = TARGETS['nexus5'].boot_limit
 MSM_ID = struct.pack('>3I', 126, 150, 0x20002)
 CMDLINE = b'sos2.storage=ram'
 INSTALLED_CMDLINE = b'sos2.storage=installed'
-BOARD = b'lge-hammerhead'  # the kernel's (kernel/protection/system_update.c)
-INSTALL_FILES = ('flash-boot.img', 'sos2-nexus5.update')
+BOARD = TARGETS['nexus5'].board.encode('ascii')
+INSTALL_FILES = ('flash-boot.img', TARGETS['nexus5'].update_file)
 # The BCM4339's firmware and its board's calibration (NVRAM text), as
 # Android 6's /system/vendor/firmware/fw_bcmdhd.bin and
 # /system/etc/wifi/bcmdhd.cal.
@@ -55,9 +58,9 @@ WIFI_FIRMWARE = ('fw_bcmdhd.bin', 'bcmdhd.cal')
 
 
 def check_dtb(dtb):
-    """One FDT v17 blob (tools/package_redmi2.py's parse_dtb) whose root names
+    """One FDT v17 blob (tools/android_boot.py) whose root names
     hammerhead and its qcom,msm-id, by which the bootloader picks it."""
-    root = resources.parse_dtb(dtb)['/']
+    root = parse_dtb(dtb)['/']
     if b'lge,hammerhead' not in root.get('compatible', b'').split(b'\0') or root.get('qcom,msm-id') != MSM_ID:
         raise PackagingError("--dtb lacks hammerhead's compatible or qcom,msm-id")
 
@@ -81,9 +84,9 @@ def wifi_firmware(folder):
 
 
 def boot_image(payload, cmdline, ramdisk):
-    """An Android boot v0 image (tools/package_redmi2.py's android_image) with
+    """An Android boot v0 image (tools/android_boot.py) with
     hammerhead's addresses; the boot partition must hold it."""
-    image = resources.android_image(payload, cmdline, ramdisk, KERNEL_ADDRESS, RAMDISK_ADDRESS,
+    image = android_image(payload, cmdline, ramdisk, KERNEL_ADDRESS, RAMDISK_ADDRESS,
                                     SECOND_ADDRESS, TAGS_ADDRESS, b'sos2-nexus5')
     if len(image) > BOOT_PARTITION_SIZE:
         raise PackagingError(f'the {len(image)}-byte boot image exceeds the {BOOT_PARTITION_SIZE}-byte boot partition')
@@ -105,23 +108,22 @@ def main(argv=None):
     parser.add_argument('--adreno-firmware-dir', type=Path,
                         help="the pinned A330 firmware pair and its notices (tools/adreno_firmware.py)")
     parser.add_argument('--install-dir', type=Path,
-                        help='write the installed system, its update and install.json here')
-    parser.add_argument('--apps-dir', type=Path, help='write the apps as packages, with index.txt, here')
+                        help='write the boot image, fresh userdata seed, system update and install.json here')
     parser.add_argument('--output-dir', type=Path, required=True)
     args = parser.parse_args(argv)
     try:
         kernel, elf, dtb = args.kernel.read_bytes(), args.elf.read_bytes(), args.dtb.read_bytes()
-        allocation = resources.validate_arm32_kernel(kernel, elf, KERNEL_ADDRESS, TAGS_ADDRESS, 'Nexus 5')
+        allocation = validate_arm32_kernel(kernel, elf, KERNEL_ADDRESS, TAGS_ADDRESS, 'Nexus 5')
         check_dtb(dtb)
         # The bootloader copies the kernel and its appended DTB, in whole
         # pages, into the kernel's allocation.
-        if resources.align(len(kernel) + len(dtb), PAGE_SIZE) > allocation:
+        if align(len(kernel) + len(dtb), PAGE_SIZE) > allocation:
             raise PackagingError("the kernel's allocation must hold the bootloader's copy of it and its DTB")
         bundle = args.resources.read_bytes()
-        expanded = resources.resource_bundle(bundle, ram_only=True, release=args.release, strip_apps=True)
+        expanded = qcom_resource_bundle(bundle, ram_only=True, release=args.release, strip_apps=True)
         if args.wifi_profile and not args.wifi_firmware:
             raise PackagingError('a Wi-Fi profile needs the Wi-Fi firmware')
-        files = resources.bundle_files(expanded)
+        files = bundle_files(expanded)
         if b'/system/wifi-profile' in files:
             raise PackagingError('input bundle already contains a Wi-Fi profile; supply it with --wifi-profile')
         if (args.wifi_firmware or args.adreno_firmware_dir) and any(name.startswith(b'/firmware/') for name in files):
@@ -145,16 +147,16 @@ def main(argv=None):
                 except (ValueError, WifiError) as error:
                     raise PackagingError(f'{args.wifi_profile}: {error}') from error
         if args.wifi_firmware or args.adreno_firmware_dir:
-            expanded = resources.sorb(files)
+            expanded = sorb(files)
         del files
-        ramdisk = resources.sorz(expanded)
-        if RAMDISK_ADDRESS + resources.align(len(ramdisk), PAGE_SIZE) > RAMDISK_LIMIT:
+        ramdisk = sorz(expanded)
+        if RAMDISK_ADDRESS + align(len(ramdisk), PAGE_SIZE) > RAMDISK_LIMIT:
             raise PackagingError(f'the {len(ramdisk)}-byte ramdisk does not fit between 0x{RAMDISK_ADDRESS:08x} '
                                  f'and the firmware at 0x{RAMDISK_LIMIT:08x}')
-        cmdline = resources.with_jsc_options(CMDLINE, args.jsc)
+        cmdline = with_jsc_options(CMDLINE, args.jsc)
         image = boot_image(kernel + dtb, cmdline, ramdisk)
         # The installed system shares the RAM image's resources, policy included.
-        installed_cmdline = resources.with_jsc_options(INSTALLED_CMDLINE, args.jsc)
+        installed_cmdline = with_jsc_options(INSTALLED_CMDLINE, args.jsc)
         installed = boot_image(kernel + dtb, installed_cmdline, ramdisk)
         manifest = {
             'target': 'Nexus 5 (LG hammerhead, MSM8974), stock bootloader HHZ20h',
@@ -168,7 +170,7 @@ def main(argv=None):
             'expanded_bytes': len(expanded),
             'boot_image_bytes': len(image),
             'cmdline': cmdline.decode('ascii'),
-            'apps_left_out': resources.app_ids(resources.bundle_files(bundle)),
+            'apps_left_out': app_ids(bundle_files(bundle)),
             'wifi_firmware': bool(args.wifi_firmware),
             'adreno_firmware': bool(args.adreno_firmware_dir),
             'wifi_profile': bool(args.wifi_profile),
@@ -181,15 +183,10 @@ def main(argv=None):
         if args.install_dir:
             # The updater's file is the image after its 4 KiB header
             # (kernel/protection/system_update.c).
-            outputs += [(args.install_dir / name, data) for name, data in
-                        resources.install_outputs(args.release, BOARD, INSTALL_FILES, installed,
-                                                  bool(args.wifi_profile), installed_cmdline,
-                                                  wifi_firmware=bool(args.wifi_firmware)).items()]
-        packages = {}
-        if args.apps_dir:
-            packages = resources.app_packages(resources.bundle_files(bundle))
-            outputs += [(args.apps_dir / f'{app_id}.sos2app', package) for app_id, package in packages.items()]
-            outputs.append((args.apps_dir / 'index.txt', resources.app_index(packages)))
+            files = install_outputs(args.release, BOARD, INSTALL_FILES, installed,
+                                    bool(args.wifi_profile), installed_cmdline,
+                                    wifi_firmware=bool(args.wifi_firmware))
+            outputs += [(args.install_dir / name, data) for name, data in files.items()]
         inputs = {path.resolve() for path in (args.kernel, args.elf, args.dtb, args.resources)}
         if args.wifi_profile:
             inputs.add(args.wifi_profile.resolve())
@@ -199,17 +196,12 @@ def main(argv=None):
             raise PackagingError('an output would overwrite an input file')
         for directory in {path.parent for path, _ in outputs}:
             directory.mkdir(parents=True, exist_ok=True)
-        resources.write_outputs(outputs)
-        if args.apps_dir:
-            # Packages of apps no longer in the bundle are not this build's.
-            for stale in args.apps_dir.glob('*.sos2app'):
-                if stale.stem not in packages:
-                    stale.unlink()
-    except (OSError, PackagingError) as error:
+        write_outputs(outputs)
+    except (OSError, subprocess.CalledProcessError, PackagingError) as error:
         parser.exit(1, f'{error}\n')
     print(f"{args.output_dir / 'boot.img'}: {len(image)} bytes, sha256 {manifest['sha256']['boot_image']}")
     if args.install_dir:
-        print(f"{args.install_dir / 'flash-boot.img'}: {len(installed)} bytes, and its update and install.json")
+        print(f"{args.install_dir / 'flash-boot.img'}: {len(installed)} bytes, with userdata.img, the update and install.json")
     if not args.wifi_firmware:
         print('No Wi-Fi firmware in the image: Wi-Fi reads it from the phone\'s Android system partition (docs/nexus5.md)')
 

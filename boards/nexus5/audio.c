@@ -203,7 +203,8 @@ unsigned nexus5_audio_volume(int step) {
     return volume;
 }
 
-bool nexus5_audio_init(struct audio_device *out) {
+bool board_audio_init(const struct platform_devices *devices, struct audio_device *out) {
+    (void)devices;
     state = DORMANT;
     *out = (struct audio_device){
         .poll = poll, .latency = latency, .pending = pending, .service = service};

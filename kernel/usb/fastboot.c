@@ -1,4 +1,5 @@
 #include "fastboot.h"
+#include "userdata_apps.h"
 #include <string.h>
 
 /* The protocol is AOSP's fastboot README: one command per bulk OUT transfer,
@@ -45,19 +46,26 @@ char *fastboot_hex32(char *p, uint32_t value) {
 static const char *variable(const char *name) {
     if (!strcmp(name, "version")) return "0.4";
     if (!strcmp(name, "product") || !strcmp(name, "serialno")) return device->product;
+    if (!strcmp(name, "sos2-userdata-blocks")) {
+        static char blocks[9];
+        lfs_t *fs = fs_userdata();
+        fastboot_hex32(blocks, fs ? fs->block_count : 0);
+        return blocks;
+    }
     return device->variable ? device->variable(name) : 0;
 }
 
 static void getvar(const char *name) {
-    static const char *const common[] = {"version", "product", "serialno"};
+    static const char *const common[] = {"version", "product", "serialno", "sos2-userdata-blocks"};
     if (strcmp(name, "all")) {
         const char *value = variable(name);
         (void)fastboot_reply(value ? "OKAY" : "FAIL", value ? value : "unknown variable");
         return;
     }
+    const unsigned count = sizeof(common) / sizeof(common[0]);
     const char *const *board = device->variables;
-    for (unsigned i = 0; i < 3 || (board && board[i - 3]); ++i) {
-        const char *listed = i < 3 ? common[i] : board[i - 3], *value = variable(listed);
+    for (unsigned i = 0; i < count || (board && board[i - count]); ++i) {
+        const char *listed = i < count ? common[i] : board[i - count], *value = variable(listed);
         if (!value) continue;
         char line[TEXT + 1];
         unsigned n = 0;

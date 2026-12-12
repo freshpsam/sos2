@@ -379,7 +379,7 @@ void wifi_device_init(const struct wifi_radio *r, struct net_device *out) {
     random_wanted = false;
     *out = (struct net_device){
         .online = online, .link = link, .poll = poll, .send = send_frame, .stop = stop,
-        .next_poll = next_poll};
+        .next_poll = next_poll, .random = wifi_device_random};
     const struct runtime_file *config = runtime_file_find("/system/wifi-profile");
     struct wifi_profile bootstrap;
     bool imported =

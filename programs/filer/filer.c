@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include "filer.h"
 #include <sos2/terminal.h>
@@ -22,6 +23,7 @@ enum {
     PATH = USER_PATH_MAX + 1, /* a path with its end */
     NAME = 64,                /* a typed name with its end */
     SIZE_COLS = 12,
+    SPACE_COLS = 20,
 };
 
 enum action { NEW_FILE, NEW_FOLDER, RENAME, DELETE, ACTIONS, ACCEPT, CANCEL, GO_UP, OPEN };
@@ -38,6 +40,7 @@ struct entry {
 };
 
 static char folder[PATH] = "/";
+static char capacity[64];
 static struct entry *entries;
 static int count, room;
 /* The rows in view, which the touch keyboard changes: the path's, the
@@ -78,9 +81,48 @@ static struct entry *add_entry(const char *name, bool is_folder) {
     return &entries[count++];
 }
 
+/* Return the unit separately so free and total can share a single suffix. */
+static const char *space_text(char out[SPACE_COLS], uint64_t bytes) {
+    static const char *const units[] = {" B", " KiB", " MiB", " GiB", " TiB"};
+    unsigned unit = 0;
+    uint64_t scale = 1;
+    while (unit + 1 < sizeof(units) / sizeof(units[0]) && bytes >= scale * 1024) {
+        scale *= 1024;
+        ++unit;
+    }
+    unsigned tenths = (unsigned)(bytes / scale) * 10 +
+                      (unsigned)(((bytes % scale) * 10 + scale / 2) / scale);
+    if (tenths % 10) snprintf(out, SPACE_COLS, "%u.%u", tenths / 10, tenths % 10);
+    else snprintf(out, SPACE_COLS, "%u", tenths / 10);
+    return units[unit];
+}
+
+/* The root lists several filesystems. Show the main data volume there.
+ * littlefs counts occupied blocks by walking the volume, so measure once
+ * per folder listing, including after an edit or deletion. */
+static void read_capacity(void) {
+    struct statvfs volume;
+    if (statvfs(folder[1] ? folder : "/data", &volume) || !volume.f_frsize) {
+        strcpy(capacity, "Space unknown");
+        return;
+    }
+    char total[SPACE_COLS], available[SPACE_COLS];
+    uint64_t block = volume.f_frsize;
+    const char *total_unit = space_text(total, block * volume.f_blocks);
+    if ((volume.f_flag & ST_RDONLY) && !volume.f_bavail)
+        snprintf(capacity, sizeof(capacity), "%s%s read-only", total, total_unit);
+    else {
+        const char *available_unit = space_text(available, block * volume.f_bavail);
+        if (available_unit == total_unit || !volume.f_bavail) available_unit = "";
+        snprintf(capacity, sizeof(capacity), "%s%s/%s%s free", available, available_unit,
+                 total, total_unit);
+    }
+}
+
 /* List the folder again, with the entry of this name selected if it is
  * there. */
 static void read_folder(const char *select) {
+    read_capacity();
     for (int i = 0; i < count; ++i) free(entries[i].name);
     count = 0;
     selected = -1;
@@ -176,7 +218,12 @@ static void print_within(const char *text, int col, int row, int cells, bool tai
 static void draw(void) {
     term_color(TERM_COLOR_BLACK, TERM_COLOR_LIGHT_GREY);
     term_clear(0);
-    print_within(message ? message : folder, 1, 0, cols - 2, !message);
+    int path_cells = cols - 2, capacity_cells = (int)strlen(capacity);
+    if (!message && path_cells >= capacity_cells + 3) {
+        term_print_at(capacity, cols - 1 - capacity_cells, 0);
+        path_cells -= capacity_cells + 2;
+    }
+    print_within(message ? message : folder, 1, 0, path_cells, !message);
 
     for (int row = 0; row < list_rows; ++row) {
         int index = top + row;

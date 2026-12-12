@@ -17,11 +17,12 @@
 struct disk {
     FILE *file;
     off_t base;
+    lfs_size_t blocks;
 };
 
 static int position(const struct lfs_config *c, lfs_block_t block, lfs_off_t off, lfs_size_t size) {
     struct disk *d = c->context;
-    return block < c->block_count && off <= 4096 && size <= 4096 - off &&
+    return block < d->blocks && off <= 4096 && size <= 4096 - off &&
                    !fseeko(d->file, d->base + (off_t)block * 4096 + off, SEEK_SET)
                ? 0
                : LFS_ERR_IO;
@@ -40,7 +41,7 @@ static int write_blocks(const struct lfs_config *c, lfs_block_t b, lfs_off_t o, 
 }
 
 static int erase_blocks(const struct lfs_config *c, lfs_block_t b) {
-    return b < c->block_count ? 0 : LFS_ERR_IO;
+    return b < ((struct disk *)c->context)->blocks ? 0 : LFS_ERR_IO;
 }
 
 static int sync_blocks(const struct lfs_config *c) {
@@ -150,23 +151,20 @@ static bool volume_bounds(struct disk *disk, bool stick, off_t *bytes) {
         return false;
     if (stick) {
         struct disk_partition part;
-        if (*bytes % 512 || !disk_partition_named(read_sector, disk->file, (uint64_t)*bytes / 512,
-                                                  SYSTEM_CACHE_NAME, &part) ||
-            part.sectors <= SYSTEM_DATA_START)
+        if (*bytes % 512 || !disk_partition_find(read_sector, disk->file, (uint64_t)*bytes / 512, &part))
             return false;
-        uint64_t sectors = part.sectors - SYSTEM_DATA_START;
-        if (sectors > SYSTEM_DATA_MAX) sectors = SYSTEM_DATA_MAX;
-        disk->base = (off_t)(part.start + SYSTEM_DATA_START) * 512;
-        *bytes = (off_t)(sectors & ~(uint64_t)7) * 512;
+        disk->base = (off_t)part.start * 512;
+        *bytes = (off_t)part.sectors * 512;
     }
-    return *bytes >= 2 * 1024 * 1024 && *bytes <= 1024ll * 1024 * 1024 && *bytes % 4096 == 0;
+    return *bytes >= 2 * 1024 * 1024 && *bytes <= (off_t)USERDATA_MAX_MIB * 1024 * 1024 &&
+           *bytes % 4096 == 0;
 }
 
 static int profile_file(lfs_t *fs, const char *profile, const char *operation, const char *guest,
                         const char *source) {
     if (!valid_path(guest)) return LFS_ERR_INVAL;
     char path[DISK_PATH];
-    snprintf(path, sizeof(path), "/profiles/%s%s", profile, guest);
+    snprintf(path, sizeof(path), "/data/profiles/%s%s", profile, guest);
     return copy_file(fs, operation, path, source);
 }
 
@@ -227,7 +225,7 @@ int main(int argc, char **argv) {
         fclose(f);
         return 1;
     }
-    struct disk disk = {f, 0};
+    struct disk disk = {.file = f};
     off_t bytes;
     if (!volume_bounds(&disk, stick, &bytes)) {
         fprintf(stderr, "invalid disk image or data volume\n");
@@ -236,6 +234,7 @@ int main(int argc, char **argv) {
     }
     unsigned char rd[512], wr[512], lookahead[128];
     lfs_t fs;
+    disk.blocks = bytes / 4096;
     struct lfs_config config = {.context = &disk,
                                 .read = read_blocks,
                                 .prog = write_blocks,
@@ -244,7 +243,7 @@ int main(int argc, char **argv) {
                                 .read_size = 512,
                                 .prog_size = 512,
                                 .block_size = 4096,
-                                .block_count = bytes / 4096,
+                                .block_count = 0,
                                 .block_cycles = -1,
                                 .cache_size = 512,
                                 .lookahead_size = 128,
@@ -253,7 +252,15 @@ int main(int argc, char **argv) {
                                 .lookahead_buffer = lookahead};
     int r = lfs_mount(&fs, &config);
     if (!r) {
-        r = stick ? import_files(&fs, argv[2], argv[3])
+        char marker[USERDATA_LAYOUT_BYTES];
+        struct lfs_info info;
+        if (lfs_getattr(&fs, "/", USERDATA_LAYOUT_ATTR, marker, sizeof(marker)) != sizeof(marker) ||
+            memcmp(marker, USERDATA_LAYOUT, sizeof(marker)) || fs.file_max != USERDATA_FILE_MAX ||
+            fs.block_count > disk.blocks || lfs_stat(&fs, "/apps", &info) || info.type != LFS_TYPE_DIR ||
+            lfs_stat(&fs, "/data", &info) || info.type != LFS_TYPE_DIR)
+            r = LFS_ERR_INVAL;
+        if (!r && writing && fs.block_count < disk.blocks) r = lfs_fs_grow(&fs, disk.blocks);
+        if (!r) r = stick ? import_files(&fs, argv[2], argv[3])
                   : profile_file(&fs, argv[2], argv[3], argv[4], writing ? argv[5] : NULL);
         int u = lfs_unmount(&fs);
         if (!r) r = u;

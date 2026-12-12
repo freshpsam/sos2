@@ -3,18 +3,8 @@
 #include "machine.h"
 #include "sha256.h"
 #include "wire.h"
-#ifdef SOS2_BOARD_REDMI2
-#include "redmi2_battery.h"
-#define board_battery_read redmi2_battery_read
-#define board_battery_cell (&redmi2_battery_cell)
-#elif defined(SOS2_BOARD_GTA7LITE)
-#include "gta7lite.h"
-#define board_battery_read gta7lite_battery_read
-#define board_battery_cell (&gta7lite_battery_cell)
-#elif defined(SOS2_BOARD_NEXUS5)
-#include "nexus5.h"
-#define board_battery_read nexus5_battery_read
-#endif
+#include "board_drivers.h"
+
 /* The battery icon's level and charger, read every 30 s with the screen on,
  * at once when it comes on, and never while it is off, when nothing shows
  * them. A reading that fails leaves the icon as it was, until three in a
@@ -25,7 +15,6 @@ static struct battery_view view;
 static uint64_t next_poll;
 static bool standby;
 
-#ifdef board_battery_cell
 /* The charge of a cell known only by its voltage, counted as Qualcomm's
  * voltage-mode BMS counts it. A reading falls short of the open-circuit
  * voltage of the charge counted so far by the current times the cell's
@@ -61,11 +50,11 @@ static struct {
     uint64_t at, start_until, kept_at, standby_since, standby_us;
 } gauge;
 
-static int64_t full_uah(void) { return (int64_t)board_battery_cell->capacity_mah * 1000; }
+static int64_t full_uah(void) { return (int64_t)board_drivers.battery_cell->capacity_mah * 1000; }
 
 /* The open-circuit voltage at a charge, linear between the table's 5%. */
 static int64_t ocv_at(int64_t charge) {
-    const uint16_t *ocv = board_battery_cell->ocv;
+    const uint16_t *ocv = board_drivers.battery_cell->ocv;
     int64_t full = full_uah();
     if (charge >= full) return ocv[0];
     if (charge <= 0) return ocv[20];
@@ -76,7 +65,7 @@ static int64_t ocv_at(int64_t charge) {
 
 /* The charge at an open-circuit voltage, linear between the table's 5%. */
 static int64_t charge_at(int64_t millivolts) {
-    const uint16_t *ocv = board_battery_cell->ocv;
+    const uint16_t *ocv = board_drivers.battery_cell->ocv;
     int64_t full = full_uah();
     if (millivolts >= ocv[0]) return full;
     for (unsigned i = 1; i < 21; ++i)
@@ -87,7 +76,7 @@ static int64_t charge_at(int64_t millivolts) {
 }
 
 static bool start_kept(void) {
-    const struct battery_cell *cell = board_battery_cell;
+    const struct battery_cell *cell = board_drivers.battery_cell;
     unsigned char data[KEPT_BYTES];
     uint32_t now;
     if (fs_settings_read(FS_SETTING_BATTERY, data, sizeof(data)) != KEPT_BYTES ||
@@ -108,7 +97,7 @@ static void keep(uint64_t now) {
     if (!rtc_read(&seconds)) return;
     memcpy(data, "SOBT", 4);
     put32(data + 4, 1);
-    put32(data + 8, board_battery_cell->capacity_mah);
+    put32(data + 8, board_drivers.battery_cell->capacity_mah);
     put32(data + 12, (uint32_t)gauge.charge_uah);
     put32(data + 16, seconds);
     put32(data + 20, crc32_ieee(data, 20));
@@ -117,7 +106,7 @@ static void keep(uint64_t now) {
 
 /* view still holds the previous reading. */
 static void count(const struct battery_view *reading, uint64_t now) {
-    const struct battery_cell *cell = board_battery_cell;
+    const struct battery_cell *cell = board_drivers.battery_cell;
     int64_t millivolts = reading->millivolts, full = full_uah(), current;
     bool changed = reading->charger != view.charger || reading->charging != view.charging;
     if (!gauge.known) {
@@ -178,22 +167,18 @@ static unsigned shown_level(bool charger) {
     return shown;
 }
 
-static void reset(void) { memset(&gauge, 0, sizeof(gauge)); }
-
-static void standby_changed(bool active) {
+static void count_standby(bool active) {
     if (active) gauge.standby_since = time_us();
     else gauge.standby_us += time_us() - gauge.standby_since;
 }
 
-static void failed(bool given_up) { (void)given_up; }
-
-static unsigned level_for(const struct battery_view *reading, uint64_t now) {
+static unsigned counted_level(const struct battery_view *reading, uint64_t now) {
     count(reading, now);
     if (!gauge.starting && gauge.charge_uah != gauge.kept_uah && now - gauge.kept_at >= KEEP_US)
         keep(now);
     return shown_level(reading->charger);
 }
-#elif defined(board_battery_read)
+
 /* A gauge's level steadied so that the icon does not jump: off a charger it
  * only falls and on one it only rises, and a step of 5% or more is taken
  * only once three readings in a row span at most two percentage points and a
@@ -238,79 +223,54 @@ static unsigned steady(unsigned percent, bool charger, uint64_t now) {
     return percent;
 }
 
-static void reset(void) {
-    shown_valid = resync = false;
-    step_readings = 0;
-}
-
-static void standby_changed(bool active) {
-    step_readings = 0;
-    if (!active) resync = true;
-}
-
-static void failed(bool given_up) {
-    step_readings = 0;
-    if (given_up) resync = true;
-}
-
-static unsigned level_for(const struct battery_view *reading, uint64_t now) {
-    return shown = steady(reading->percent, reading->charger, now);
-}
-#endif
-
-#ifdef board_battery_read
 enum { FAILURES = 3 };
-
 static unsigned failures;
-#endif
 
 void battery_init(void) {
     view = (struct battery_view){0};
     next_poll = 0;
     standby = false;
-#ifdef board_battery_read
     failures = 0;
-    reset();
-#endif
-}
-
-/* Whether this board has a battery gauge (QEMU has none). */
-static bool battery_supported(void) {
-#ifdef board_battery_read
-    return true;
-#else
-    return false; /* QEMU virt has no battery; never invent a percentage. */
-#endif
+    memset(&gauge, 0, sizeof(gauge));
+    shown_valid = resync = false;
+    step_readings = 0;
 }
 
 const struct battery_view *battery_view(void) { return &view; }
 
 void battery_standby(bool active) {
-    if (active == standby || !battery_supported()) return;
+    if (active == standby || !board_drivers.battery_read) return;
     standby = active;
     next_poll = active ? UINT64_MAX : time_us();
-#ifdef board_battery_read
-    standby_changed(active);
-#endif
+    if (board_drivers.battery_cell) count_standby(active);
+    else {
+        step_readings = 0;
+        if (!active) resync = true;
+    }
 }
 
-bool battery_pending(void) { return battery_supported() && loop_time_us() >= next_poll; }
+bool battery_pending(void) { return board_drivers.battery_read && loop_time_us() >= next_poll; }
 
 void battery_service(void *unused) {
     (void)unused;
-    if (standby) return;
+    if (standby || !board_drivers.battery_read) return;
     uint64_t now = time_us();
     next_poll = now + POLL_US;
-#ifdef board_battery_read
     struct battery_view reading;
-    if (!board_battery_read(&reading)) {
+    if (!board_drivers.battery_read(&reading)) {
         if (failures < FAILURES) ++failures;
         if (failures == FAILURES) view.available = false;
-        failed(failures == FAILURES);
+        if (!board_drivers.battery_cell) {
+            step_readings = 0;
+            if (failures == FAILURES) resync = true;
+        }
         return;
     }
     failures = 0;
-    reading.percent = level_for(&reading, now);
+    if (board_drivers.battery_cell) reading.percent = counted_level(&reading, now);
+    else {
+        shown = steady(reading.percent, reading.charger, now);
+        reading.percent = shown;
+    }
     view = reading;
-#endif
 }

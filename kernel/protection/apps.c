@@ -58,7 +58,6 @@ void apps_init(void) {
         app.present = true;
         records[count++] = app;
     }
-    app_store_load();
 }
 
 static bool shown(const struct app *app) { return app->present && !app->stale; }

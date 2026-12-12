@@ -210,7 +210,8 @@ static bool flush(void) {
 
 /* The installed system's boot image starts the boot partition (the stock
  * bootloader keeps nothing there); without one, the phone keeps no data. */
-const struct emmc_card emmc_card = {.adopt = adopt,
+const struct emmc_card emmc_card = {.layout = EMMC_ANDROID,
+                                    .adopt = adopt,
                                     .serving = serving,
                                     .read = read_sector,
                                     .read_many = read_sectors,

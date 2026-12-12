@@ -589,7 +589,8 @@ static bool poll(void) {
 /* The enables low and the PDM link pulled down, as the vendor's sleep
  * states leave them, then the PM8916's codec reset and set up; the audio
  * block's clocks are gated until a stream plays. */
-bool redmi2_audio_init(struct audio_device *out) {
+bool board_audio_init(const struct platform_devices *devices, struct audio_device *out) {
+    (void)devices;
     enable(SPEAKER_AMP, false, ENABLE_OFF);
     enable(HEADPHONE_SWITCH, false, ENABLE_OFF);
     pdm_pins(false);

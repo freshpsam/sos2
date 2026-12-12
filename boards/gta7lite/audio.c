@@ -690,7 +690,8 @@ static bool poll(void) {
     return true;
 }
 
-bool gta7lite_audio_init(struct audio_device *out) {
+bool board_audio_init(const struct platform_devices *devices, struct audio_device *out) {
+    (void)devices;
     if (!gta7lite_pmic_init()) return false;
     gta7lite_i2c3_init();
     for (unsigned amp = 0; amp < 2; ++amp) {

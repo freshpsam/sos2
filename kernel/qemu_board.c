@@ -1,4 +1,8 @@
 #include "kernel_board.h"
+#include "board_drivers.h"
+#include "virtio_gpu.h"
+#include "net_device.h"
+#include "wifi_setup.h"
 #include "platform.h"
 #include "display.h"
 #include "input.h"
@@ -18,6 +22,11 @@ void board_handoff(struct platform_devices *d, uintptr_t dtb_address, struct fra
     if (dtb_address < end && dtb_address + d->dtb_size > start) panic("DTB overlaps kernel memory");
     if (!display_init(d, screen)) panic("display initialization failed");
     platform_set_framebuffer(screen);
+}
+
+void board_network_init(const struct platform_devices *d, struct net_device *out) {
+    (void)virtio_net_init(d, out);
+    wifi_setup_init(0, 0);
 }
 
 void board_before_pages(const struct platform_devices *d) { (void)d; }
@@ -82,3 +91,10 @@ void board_standby_step(struct pointer_event *scratch) {
 }
 
 void board_standby_sleep(void) { cpu_sleep_us(BOARD_STANDBY_POLL_US); }
+
+static void display_sync(void) { (void)virtio_gpu_sync(); }
+
+const struct board_drivers board_drivers = {
+    .display_init = virtio_gpu_init, .display_poll = virtio_gpu_poll,
+    .region_damaged = virtio_gpu_damage, .display_flush = display_sync,
+};

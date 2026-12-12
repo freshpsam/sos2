@@ -1,15 +1,9 @@
 #!/usr/bin/env python3
 """Publish each device's installed system, its update and its apps on GitHub Pages.
 
-make redmi2 (with STORAGE=ram, the default) writes build/redmi2-install and
-build/apps-arm32 (ARM32), make gta7lite build/gta7lite-install and
-build/apps-arm64 (AArch64), make nexus5 build/nexus5-install and
-build/apps-arm32 (the Redmi 2's ARM32 apps), make x64
-build/x64-install and build/apps-x64, and make x86 build/x86-install (v86's
-files) and build/apps-x86; this pushes those of the devices built to the
-gh-pages branch of origin as a single commit, so the branch never keeps old
-images: each published device's folders and index.html are replaced, and
-every other file already on the branch, another device's included, is kept.
+Device targets write build/<device>-install. System releases preserve the
+published app catalogs. --apps ARCH publishes packages from build/apps-<arch>
+and refreshes their listings using the already-published device manifests.
 The updater (programs/updater) downloads
 https://<owner>.github.io/<repository>/<device>/sos2-<device>.update, where
 the device has one (x86 has none), and the packages its architecture's apps
@@ -31,18 +25,13 @@ import subprocess
 import sys
 import tempfile
 
+from app_package import index_bytes, parse_index
+from targets import PAGES, TARGETS
+
 ROOT = Path(__file__).resolve().parents[1]
 BRANCH = 'gh-pages'
-APP = ROOT/'programs/updater/updater.c'
-# Each device: its folder on Pages and name, its build's install and apps
-# folders, and its architecture's apps folder on Pages. PCs (x64, and x86 on
-# v86) update over Ethernet, without Wi-Fi firmware.
-DEVICES = (('redmi2', 'Redmi 2', 'build/redmi2-install', 'build/apps-arm32', 'apps-arm32'),
-           ('gta7lite', 'Galaxy Tab A7 Lite', 'build/gta7lite-install', 'build/apps-arm64', 'apps-arm64'),
-           ('nexus5', 'Nexus 5', 'build/nexus5-install', 'build/apps-arm32', 'apps-arm32'),
-           ('x64', 'PC', 'build/x64-install', 'build/apps-x64', 'apps-x64'),
-           ('x86', 'v86 emulator', 'build/x86-install', 'build/apps-x86', 'apps-x86'))
-WIRED = {'x64', 'x86'}
+DEVICES = [(t.name, t.title, t.catalog) for t in TARGETS.values()]
+WIRED = {t.name for t in TARGETS.values() if not t.wifi}
 
 
 def git(*args, env=None, data=None):
@@ -84,25 +73,26 @@ def load(directory, wired=False):
     return manifest, files
 
 
-def load_apps(directory):
+def load_apps(directory, app_id=None):
     """index.txt and the packages it lists, checked against their sizes and SHA-256s."""
     index = (directory/'index.txt').read_bytes()
+    if app_id:
+        catalog = parse_index(index)
+        if app_id not in catalog:
+            raise RuntimeError(f'{app_id} is absent from {directory}/index.txt')
+        index = index_bytes({app_id: catalog[app_id]})
     return parse_apps(index, lambda name: (directory/name).read_bytes(), directory)
 
 
 def parse_apps(index, read, where):
     """The apps an index.txt lists, read checked against their sizes and SHA-256s."""
-    lines = index.decode('ascii').splitlines()
-    if not lines or lines[0] != 'SOS2 apps 1':
-        raise RuntimeError(f'{where}/index.txt is not an SOS2 app index; build it again')
-    apps, files = [], {'index.txt': index}
-    for line in lines[1:]:
-        app_id, abi, size, digest, name = line.split(' ', 4)
-        content = read(f'{app_id}.sos2app')
-        if len(content) != int(size) or hashlib.sha256(content).hexdigest() != digest:
-            raise RuntimeError(f'{where}/{app_id}.sos2app does not match index.txt; build it again')
-        apps.append((app_id, name, int(size), digest))
-        files[f'{app_id}.sos2app'] = content
+    apps, files = parse_index(index), {'index.txt': index}
+    for entry in apps.values():
+        name = f'{entry.id}.sos2app'
+        content = read(name)
+        if content is None or len(content) != entry.size or hashlib.sha256(content).hexdigest() != entry.digest:
+            raise RuntimeError(f'{where}/{name} does not match index.txt; build it again')
+        files[name] = content
     return apps, files
 
 
@@ -115,9 +105,6 @@ def device_section(device, title, apps_folder, manifest, apps):
     commands = '\n'.join(html.escape(command) for command in manifest['flash'])
     first = (manifest['first_install'] if 'first_install' in manifest else
              'a first install flashes its boot image from fastboot, after checking its SHA-256:')
-    app_rows = ''.join(f'<tr><td><a href="{apps_folder}/{html.escape(app_id)}.sos2app">{html.escape(name)}</a></td>'
-                       f'<td>{size:,}</td><td><code>{digest}</code></td></tr>\n'
-                       for app_id, name, size, digest in apps)
     update = (f'<a href="{device}/sos2-{device}.update">sos2-{device}.update</a>' if updates(device, manifest)
               else 'the apps below')
     return f'''<h1>SOS2 for the {title}</h1>
@@ -128,7 +115,17 @@ def device_section(device, title, apps_folder, manifest, apps):
 <tr><th>File</th><th>Bytes</th><th>SHA-256</th></tr>
 {rows}</table>
 <p><a href="{device}/install.json">install.json</a> lists the same.</p>
-<h2>Apps</h2>
+{catalog_section(apps_folder, apps, 'Apps')}
+'''
+
+
+def catalog_section(apps_folder, apps, title):
+    if apps is None:
+        return f'<h2>{html.escape(title)}</h2>\n<p>No apps published yet.</p>\n'
+    app_rows = ''.join(f'<tr><td><a href="{apps_folder}/{app.id}.sos2app">{html.escape(app.name)}</a></td>'
+                       f'<td>{app.size:,}</td><td><code>{app.digest}</code></td></tr>\n'
+                       for app in sorted(apps.values(), key=lambda a: a.id))
+    return f'''<h2>{html.escape(title)}</h2>
 <p>The updater installs these one by one, as <a href="{apps_folder}/index.txt">{apps_folder}/index.txt</a> lists them.</p>
 <table>
 <tr><th>App</th><th>Bytes</th><th>SHA-256</th></tr>
@@ -152,17 +149,16 @@ def updates(device, manifest):
 
 
 def check_updater(url, device, apps_folder, manifest):
-    """The updater must download from where this publishes: in its table of
-    devices, this board's update, or 0 where it has none; the apps in an
-    APPS_URL."""
-    source = APP.read_text()
-    board = manifest['board']
-    update = f'"{url}{device}/sos2-{device}.update"' if updates(device, manifest) else '0'
-    if not re.search(rf'\{{\s*"{re.escape(board)}",\s*{re.escape(update)},', source):
-        raise RuntimeError(f'the updater ({APP.relative_to(ROOT)}) must list {update} for board {board}')
-    apps = f'{url}{apps_folder}/'
-    if apps not in re.findall(r'#define APPS_URL\s+"([^"]+)"', source):
-        raise RuntimeError(f'the updater ({APP.relative_to(ROOT)}) must have APPS_URL {apps}')
+    target = TARGETS[device]
+    if (manifest['board'] != target.board or apps_folder != target.catalog or
+            updates(device, manifest) != target.system_update):
+        raise RuntimeError(f"the release manifest does not match the updater target {device}")
+    check_apps_url(url, apps_folder)
+
+
+def check_apps_url(url, apps_folder):
+    if url != PAGES or apps_folder not in {t.catalog for t in TARGETS.values()}:
+        raise RuntimeError(f'the updater does not use {url}{apps_folder}/')
 
 
 def published(ref, path):
@@ -174,31 +170,33 @@ def published(ref, path):
         return None
 
 
-def publish(only=()):
+def publish(only=(), apps_arch=None, app_id=None):
     url = pages_url()
     unknown = set(only) - {device for device, *_ in DEVICES}
     if unknown:
         raise RuntimeError(f'no such device: {", ".join(sorted(unknown))}')
-    built = [(device, title, ROOT/install, ROOT/apps, folder) for device, title, install, apps, folder in DEVICES
-             if (not only or device in only) and
-             (ROOT/install/'install.json').is_file() and (ROOT/apps/'index.txt').is_file()]
+    built = [(device, title, folder) for device, title, folder in DEVICES if not apps_arch and
+             (not only or device in only) and (ROOT/'build'/(device+'-install')/'install.json').is_file()]
     missing = set(only) - {device for device, *_ in built}
     if missing:
-        raise RuntimeError('missing release or app catalog: run ' +
-                           ' and '.join(f'make {device}' for device in sorted(missing)))
-    if not built:
-        targets = [f'make {device}' for device, *_ in DEVICES]
-        raise RuntimeError(f"nothing to publish: run {', '.join(targets[:-1])} or {targets[-1]} first")
+        raise RuntimeError('missing system images: run ' + ' and '.join(f'make {d}' for d in sorted(missing)))
+    if not built and not apps_arch:
+        raise RuntimeError('no system images built; use make publish-apps ARCH=<arch> for apps alone')
     entries, releases, current, new_apps = {}, {}, {}, {}
-    for device, title, install, apps_directory, folder in built:
-        manifest, files = load(install, device in WIRED)
+    if apps_arch:
+        folder = 'apps-'+apps_arch
+        directory = ROOT/'build'/folder
+        if not (directory/'index.txt').is_file():
+            raise RuntimeError(f'missing app catalog: run make apps ARCH={apps_arch}')
+        check_apps_url(url, folder)
+        new_apps[folder], files = load_apps(directory, app_id)
+        entries.update({f'{folder}/{name}': data for name, data in files.items()})
+    for device, title, folder in built:
+        manifest, files = load(ROOT/'build'/(device+'-install'), device in WIRED)
         check_updater(url, device, folder, manifest)
         entries.update({f'{device}/{name}': content for name, content in files.items()})
-        if folder not in new_apps:
-            new_apps[folder], app_files = load_apps(apps_directory)
-            entries.update({f'{folder}/{name}': content for name, content in app_files.items()})
         releases[title] = manifest['release']
-        current[device] = (manifest, new_apps[folder])
+        current[device] = manifest
     remote = git('ls-remote', '--heads', 'origin', BRANCH)
     branch = f'refs/heads/{BRANCH}'
     ref = ''
@@ -206,51 +204,85 @@ def publish(only=()):
         tracking = f'refs/remotes/origin/{BRANCH}'
         git('fetch', '--quiet', 'origin', f'+{branch}:{tracking}')
         ref = git('rev-parse', tracking)
+    if app_id:
+        folder = 'apps-'+apps_arch
+        path = f'{folder}/index.txt'
+        existing = published(ref, path) if ref else None
+        if ref and existing is None and folder == 'apps-arm32':
+            existing = published(ref, 'apps/index.txt')
+            if existing:
+                _, legacy = parse_apps(existing, lambda name: published(ref, 'apps/'+name), 'apps')
+                for name, data in legacy.items():
+                    entries.setdefault(f'{folder}/{name}', data)
+        merged = parse_index(existing) if existing else {}
+        merged.update(new_apps[folder])
+        entries[path] = index_bytes(merged)
+        new_apps[folder] = merged
     # A publish of another architecture can be the first after the ARM32 rename.
     # Carry the existing catalog and its checked packages to their new location.
-    if remote and 'apps-arm32' not in new_apps and published(ref, 'apps-arm32/index.txt') is None:
+    if not apps_arch and ref and published(ref, 'apps-arm32/index.txt') is None:
         old_index = published(ref, 'apps/index.txt')
         if old_index is not None:
             apps, files = parse_apps(old_index, lambda name: published(ref, f'apps/{name}') or b'', 'apps')
             new_apps['apps-arm32'] = apps
             entries.update({f'apps-arm32/{name}': content for name, content in files.items()})
     sections = []
-    for device, title, _, _, folder in DEVICES:
-        if device in current:
-            manifest, apps = current[device]
-        elif remote and published(ref, f'{device}/install.json') is not None:
-            # Another device's release stays as published.
-            manifest = json.loads(published(ref, f'{device}/install.json'))
-            if folder in new_apps:
-                apps = new_apps[folder]
-            else:
-                apps, _ = parse_apps(published(ref, f'{folder}/index.txt') or b'',
-                                  lambda name: published(ref, f'{folder}/{name}') or b'', folder)
-        else:
-            continue
-        sections.append(device_section(device, title, folder, manifest, apps))
+    used = set()
+    saved_apps = dict(new_apps)
+    for device, title, folder in DEVICES:
+        manifest = current.get(device)
+        if manifest is None:
+            saved = published(ref, f'{device}/install.json') if ref else None
+            if saved is None:
+                continue
+            manifest = json.loads(saved)
+        if folder not in saved_apps:
+            index = published(ref, f'{folder}/index.txt') if ref else None
+            if index is None and apps_arch and folder == 'apps-arm32' and ref:
+                old = published(ref, 'apps/index.txt')
+                if old is not None:
+                    folder, index = 'apps', old
+            saved_apps[folder] = parse_index(index) if index is not None else None
+        if saved_apps[folder] is None and device in current:
+            entries[f'{folder}/index.txt'] = index_bytes({})
+            saved_apps[folder] = {}
+        sections.append(device_section(device, title, folder, manifest, saved_apps[folder]))
+        used.add(folder)
+    # A catalog can be released before the first system image for its architecture.
+    for folder in sorted({row[-1] for row in DEVICES} - used):
+        apps = saved_apps.get(folder)
+        if apps is None and ref:
+            index = published(ref, f'{folder}/index.txt')
+            if index is not None:
+                apps = parse_index(index)
+        if apps is not None:
+            sections.append(catalog_section(folder, apps, 'SOS2 apps for '+folder.removeprefix('apps-')))
     entries['index.html'] = index_page(sections).encode()
     entries['.nojekyll'] = b''  # Serve the files as they are, without Jekyll.
-    summary = ' and the '.join(f'{title} {release}' for title, release in releases.items())
+    summary = (f'SOS2 apps for {apps_arch}' if apps_arch else
+               'SOS2 for the ' + ' and the '.join(f'{title} {release}' for title, release in releases.items()))
     with tempfile.TemporaryDirectory(prefix='sos2-pages-') as temp:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(temp)/'index'))
         if remote:
             git('read-tree', ref, env=env)
-            folders = [name for device, _, _, _, folder in built for name in (device, folder)]
-            git('rm', '--cached', '-r', '--quiet', '--ignore-unmatch', '--', *folders, 'apps', 'index.html', env=env)
+            if not app_id:
+                folders = [*current, *new_apps]
+                if not apps_arch:
+                    folders.append('apps')
+                git('rm', '--cached', '-r', '--quiet', '--ignore-unmatch', '--', *folders, env=env)
         else:
             git('read-tree', '--empty', env=env)
         for path, content in entries.items():
             blob = git('hash-object', '-w', '--stdin', data=content)
             git('update-index', '--add', '--cacheinfo', f'100644,{blob},{path}', env=env)
         tree = git('write-tree', env=env)
-        commit = git('commit-tree', tree, '-m', f'Publish SOS2 for the {summary}')
+        commit = git('commit-tree', tree, '-m', f'Publish {summary}')
     subprocess.run(['git', 'push', f'--force-with-lease={branch}:{ref}', 'origin', f'{commit}:{branch}'], cwd=ROOT,
                    check=True)
-    print(f'Published SOS2 for the {summary} to the {BRANCH} branch:')
+    print(f'Published {summary} to the {BRANCH} branch:')
     print(f'  {url}')
-    for device, _, _, _, folder in built:
-        update = f'{url}{device}/sos2-{device}.update and ' if updates(device, current[device][0]) else ''
+    for device, _, folder in built:
+        update = f'{url}{device}/sos2-{device}.update and ' if updates(device, current[device]) else ''
         print(f'  {update}{url}{folder}/index.txt')
     print('GitHub Pages serves it within minutes when it publishes that branch '
           '(Settings > Pages: deploy from a branch, gh-pages, root).')
@@ -258,11 +290,16 @@ def publish(only=()):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--device', action='append', default=[],
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--apps', choices=('arm32', 'arm64', 'x64', 'x86'), help='publish just this app catalog')
+    selection.add_argument('--device', action='append', default=[],
                         help=f"publish only this device ({', '.join(device for device, *_ in DEVICES)})")
+    parser.add_argument('--app', help='with --apps, publish only this id and keep the other published packages')
     args = parser.parse_args()
+    if args.app and not args.apps:
+        parser.error('--app requires --apps ARCH')
     try:
-        publish(args.device)
+        publish(args.device, args.apps, args.app or (os.environ.get('APP') if args.apps else None))
     except (OSError, KeyError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         detail = getattr(error, 'stderr', None)
         if detail:

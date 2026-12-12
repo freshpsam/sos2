@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 import arch
 from host_tools import create_if_missing
@@ -16,17 +17,21 @@ ROOT = Path(__file__).resolve().parents[1]
 HELP = """SOS2 (README.md)
   make            the QEMU kernel for ARCH and the storage tools
   make fetch      download the engine's pinned sources and the Adreno firmware
-  make engine     build the engine bundle: runtime, WebKit, updater and apps
+  make sdk-fetch  download the C SDK's pinned sources
+  make sdk        prepare the native C SDK for ARCH
+  make apps       build SDK packages and build/apps-<arch>/index.txt (APP=id for just one)
+  make engine     build the system bundle with WebKit, Updater and Filer
   make run        start SOS2 in QEMU
-  make redmi2     the Redmi 2's boot image, installed system (STORAGE=ram) and apps
-  make nexus5     the Nexus 5's RAM boot image, installed system and apps
+  make redmi2     the Redmi 2's boot image and installed system (STORAGE=ram)
+  make nexus5     the Nexus 5's RAM boot image, installed system
   make gta7lite   the Galaxy Tab A7 Lite's images and installed system
-  make x64        a PC's USB stick, installed system and apps
+  make x64        a PC's USB stick, installed system
   make x86        the 32-bit system for v86 (copy.sh/v86): bzImage, initrd,
-                  data disk and apps
+                  data disk
   make x64-run    start make x64's stick on QEMU's PC
   make x86-run    start make x86's bzImage and initrd on QEMU's BIOS PC
   make publish    push the built devices' releases to GitHub Pages
+  make publish-apps  build and publish the ARCH catalog (APP=id updates one published app)
   make wpt-fetch  download the pinned web-platform-tests (about 130 MB)
   make wpt        run them in QEMU against the baseline (docs/wpt.md)
   make clean      delete build/, downloads and disks included
@@ -36,6 +41,7 @@ nexus5 arm32, gta7lite arm64, x64 and x86 their own.
 
   ARCH=arm32      QEMU's system: arm32 (default), arm64 or x64 (x86: make x86-run)
   STORAGE=ram     run, redmi2, x64, x86-run: persistent keeps data
+  DISK_MIB=N      new local QEMU/PC disks: 4096 MiB by default, 194 MiB on x86
   ENGINE=path     the engine bundle; run takes none for an empty desktop
   JOBS=8          parallel jobs for make engine
   RUN_ARGS='...'  run, x64-run, x86-run: tools/run_qemu.py --help,
@@ -71,25 +77,35 @@ def clean():
 
 def launch(engine, storage, extra):
     args = [sys.executable, ROOT / 'tools/run_qemu.py', '--arch', arch.ARCH]
-    if engine:
-        args += ['--bundle', engine]
     if storage == 'ram':
         args += ['--ram-only']
     else:
-        disk = ROOT / f'build/native-{arch.ARCH}/data.img'
-        create_if_missing(disk, lambda pending: run(ROOT / 'build/host/mkfs', pending, '64'))
+        disk = ROOT / f'build/native-{arch.ARCH}/userdata.img'
+        mib = os.environ.get('DISK_MIB', '4096')
+        create_if_missing(disk, lambda pending: run(ROOT / 'build/host/mkfs', pending, mib))
         args += ['--disk', disk]
+    if engine:
+        catalog = ROOT/'build'/('apps-'+arch.ARCH)
+        selected = os.environ.get('APP')
+        default_engine = ROOT/f'build/native-webkit-{arch.ARCH}/native-web.bundle'
+        if storage == 'ram' and (selected or (engine == default_engine and (catalog/'index.txt').is_file())):
+            from app_package import ram_preview
+            with tempfile.TemporaryDirectory(prefix='sos2-preview-') as directory:
+                preview = ram_preview(engine, catalog, selected, Path(directory)/'preview.bundle', arch.ARCH)
+                run(*args, '--bundle', preview, *extra)
+            return
+        args += ['--bundle', engine]
     run(*args, *extra)
 
 
 def check_engine(engine):
-    """Check the bundle's packer and app source stamp from make engine."""
-    import build_native_apps
-    stamp = engine.with_name(engine.name + build_native_apps.SOURCES_SUFFIX)
+    """Check the bundle's packer and system program source stamp from make engine."""
+    import system_programs
+    stamp = engine.with_name(engine.name + system_programs.SOURCES_SUFFIX)
     if not stamp.is_file():
         return f'{engine.name} has no record of its programs\' sources; run make engine'
-    if stamp.read_text().strip() != build_native_apps.signature():
-        return f'{engine.name} was built with a different resource packer or app sources; run make engine'
+    if stamp.read_text().strip() != system_programs.signature():
+        return f'{engine.name} was built with a different resource packer or system program sources; run make engine'
     return None
 
 
@@ -119,8 +135,7 @@ def redmi2(engine, storage):
             '--resources', engine, '--output', output, '--release', release_name()]
     if storage == 'ram':
         # The installed system shares the RAM image's compressed resources.
-        args += ['--ram-only', '--install-dir', ROOT / 'build/redmi2-install',
-                 '--apps-dir', ROOT / 'build/apps-arm32']
+        args += ['--ram-only', '--install-dir', ROOT / 'build/redmi2-install']
     for variable, option in (('REDMI2_WIFI_FIRMWARE', '--wifi-firmware-dir'),
                              ('REDMI2_ADRENO_FIRMWARE', '--adreno-firmware-dir'),
                              ('REDMI2_WIFI_PROFILE', '--wifi-profile'),
@@ -133,8 +148,7 @@ def redmi2(engine, storage):
 def gta7lite(engine):
     args = [sys.executable, ROOT / 'tools/package_gta7lite.py',
             '--kernel', ROOT / 'build/gta7lite-arm64/kernel.img', '--resources', engine,
-            '--release', release_name(), '--output-dir', ROOT / 'build/gta7lite',
-            '--apps-dir', ROOT / 'build/apps-arm64']
+            '--release', release_name(), '--output-dir', ROOT / 'build/gta7lite']
     if os.environ.get('GTA7LITE_STOCK'):
         # The installed system for make publish, beside the flash images.
         args += ['--stock', os.environ['GTA7LITE_STOCK'], '--install-dir', ROOT / 'build/gta7lite-install']
@@ -157,14 +171,14 @@ def gta7lite(engine):
 
 def x64(engine, storage):
     """A PC's USB stick (tools/package_pc.py), and beside it the installed
-    system for make publish and the apps. STORAGE=persistent keeps data on
+    system for make publish. STORAGE=persistent keeps data on
     the stick, as an installed system does."""
     run(sys.executable, ROOT / 'tools/package_pc.py',
         '--kernel', ROOT / 'build/pc-x64/kernel.elf', '--loader', ROOT / 'build/pc-x64/BOOTX64.EFI',
         '--resources', engine, '--release', release_name(),
         '--storage', 'installed' if storage == 'persistent' else 'ram',
-        '--output-dir', ROOT / 'build/x64', '--install-dir', ROOT / 'build/x64-install',
-        '--apps-dir', ROOT / 'build/apps-x64')
+        '--disk-mib', os.environ.get('DISK_MIB', '4096'),
+        '--output-dir', ROOT / 'build/x64', '--install-dir', ROOT / 'build/x64-install')
 
 
 def x64_run(extra):
@@ -176,17 +190,16 @@ def x64_run(extra):
 
 def x86(engine):
     """The x86 system for v86 as a bzImage, an initrd and an empty data disk
-    (tools/package_v86.py), and beside them the release for make publish
-    and the apps."""
+    (tools/package_v86.py), and beside them the release for make publish."""
     run(sys.executable, ROOT / 'tools/package_v86.py', '--kernel', ROOT / 'build/pc-x86/kernel.elf',
         '--setup', ROOT / 'build/pc-x86/linux-boot.bin', '--resources', engine, '--release', release_name(),
-        '--output-dir', ROOT / 'build/x86', '--install-dir', ROOT / 'build/x86-install',
-        '--apps-dir', ROOT / 'build/apps-x86')
+        '--disk-mib', os.environ.get('DISK_MIB', '194'),
+        '--output-dir', ROOT / 'build/x86', '--install-dir', ROOT / 'build/x86-install')
 
 
 def x86_run(storage, extra):
     """make x86's files on QEMU's BIOS PC; STORAGE=persistent adds a data
-    disk kept between runs, build/x86-run/data.img, first a copy of the empty
+    disk kept between runs, build/x86-run/userdata.img, first a copy of the empty
     one."""
     kernel, initrd = ROOT / 'build/x86/sos2-x86.bzimage', ROOT / 'build/x86/sos2-x86.initrd'
     empty = ROOT / 'build/x86/sos2-x86-data.img'
@@ -194,7 +207,7 @@ def x86_run(storage, extra):
         raise OSError('no bzImage, initrd and data disk yet; run make x86')
     disk = []
     if storage == 'persistent':
-        kept = ROOT / 'build/x86-run/data.img'
+        kept = ROOT / 'build/x86-run/userdata.img'
         create_if_missing(kept, lambda pending: run('cp', '--sparse=always', empty, pending))
         disk = ['--disk', kept]
     run(sys.executable, ROOT / 'tools/run_qemu.py', '--machine', 'bios', '--kernel', kernel, '--bundle', initrd,
@@ -207,8 +220,7 @@ def nexus5(engine):
             '--elf', ROOT / 'build/nexus5-arm32/kernel.elf',
             '--dtb', ROOT / 'build/nexus5/boot.dtb',
             '--resources', engine, '--release', release_name(), '--output-dir', ROOT / 'build/nexus5',
-            # The installed system for make publish, and the Redmi 2's ARM32 apps.
-            '--install-dir', ROOT / 'build/nexus5-install', '--apps-dir', ROOT / 'build/apps-arm32']
+            '--install-dir', ROOT / 'build/nexus5-install']
     if os.environ.get('NEXUS5_JSC'):
         args += ['--jsc', os.environ['NEXUS5_JSC']]
     adreno = os.environ.get('NEXUS5_ADRENO_FIRMWARE')
@@ -280,7 +292,7 @@ def main():
             x86(engine)
         else:
             redmi2(engine, args.storage)
-    except (OSError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, str(error) + '\n')
 
 

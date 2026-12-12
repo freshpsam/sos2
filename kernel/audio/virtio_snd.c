@@ -263,7 +263,7 @@ static bool poll(void) {
     return true;
 }
 
-bool virtio_snd_init(const struct platform_devices *devices, struct audio_device *out) {
+bool board_audio_init(const struct platform_devices *devices, struct audio_device *out) {
     device = 0;
     for (size_t i = 0; i < devices->virtio_count && !device; ++i) {
         uintptr_t at = devices->virtio[i];

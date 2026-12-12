@@ -306,4 +306,4 @@ static bool write_sector(uint64_t sector, const void *data) {
 }
 
 const struct emmc_card emmc_card = {
-    .adopt = take, .serving = serving, .read = read_sector, .write = write_sector, .flush = flush};
+    .layout = EMMC_ANDROID, .adopt = take, .serving = serving, .read = read_sector, .write = write_sector, .flush = flush};

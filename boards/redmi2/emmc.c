@@ -291,10 +291,11 @@ static bool write_sector(uint64_t sector, const void *data) {
 
 /* The data volume, without an installed system, is the dedicated sos2-data
  * partition; the installed system's boot image follows lk2nd's 512 KiB. */
-const struct emmc_card emmc_card = {.adopt = take,
+const struct emmc_card emmc_card = {.layout = EMMC_ANDROID,
+                                    .adopt = take,
                                     .serving = serving,
                                     .read = read_sector,
                                     .write = write_sector,
                                     .flush = flush,
-                                    .loader_sectors = SYSTEM_LK2ND_SECTORS,
+                                    .loader_sectors = 1024 /* lk2nd keeps the first 512 KiB */,
                                     .dedicated_partition = true};

@@ -2,14 +2,12 @@
 #define SOS2_FS_H
 #include "vm.h"
 
-/* A process's /data and /tmp are its profile's directories on the data and
- * temporary volumes: /profiles/browser for every web page, /profiles/updater
- * for the system's updater, /profiles/apps/<id> for an app. Filer, the
- * system's file explorer (programs/filer), and the file server
- * (include/file_server.h) have no profile but the whole file system: /data
- * and /tmp are the two volumes from their roots, with /settings and every
- * profile, and they also see the boot files that are the kernel's alone,
- * /system and /firmware. Handles remain bounded per process. */
+/* A process's /data and /tmp each open its own profile directory. Profiles
+ * live under /data/profiles on the data volume and /profiles on the temporary
+ * volume. Web pages share browser, Updater uses updater, and each app uses
+ * apps/<id>. Filer and the file server can browse both volumes, all profiles
+ * and the boot files under /system and /firmware. Their /apps view exposes
+ * active installations read-only. Handles remain bounded per process. */
 struct fs_handle {
     uint32_t kind, flags;
     uint32_t position; /* a directory of boot files: its next entry */
@@ -44,8 +42,7 @@ enum fs_setting {
  * when the stored record exceeds capacity. */
 int32_t fs_settings_read(enum fs_setting, void *, unsigned capacity);
 int32_t fs_settings_write(enum fs_setting, const void *, unsigned size);
-/* profile: "browser", "updater" or "apps/<id>", below /profiles; created as
- * needed. NULL: the whole file system. */
+/* Create the named profile's directories as needed. NULL opens the whole file system. */
 bool fs_space_init(struct fs_space *space, const char *profile);
 /* Also releases the process's SYS_PATH_LOCK locks. */
 void fs_space_close(struct fs_space *space);

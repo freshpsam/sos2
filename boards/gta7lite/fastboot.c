@@ -9,7 +9,7 @@
  *   fastboot flash boot flash-boot.img   the installed system's image
  *   fastboot reboot
  *   fastboot reboot bootloader     Samsung's download mode, for Heimdall
- * A download is held in RAM until flash writes it as the updater writes an
+ * A download is staged in cache until flash writes it as the updater writes an
  * update (kernel/protection/system_update.c). In a CPU 0 panic's loop
  * (kernel/platform.c) the service worker cannot be resumed: there a flash
  * needs it idle. Nothing restarts while a system update is being written. */
@@ -48,7 +48,7 @@ static bool storage_free(void) {
     return true;
 }
 
-/* download:SIZE, eight hex digits: RAM for the image, DATA, then its bytes.
+/* download:SIZE, eight hex digits: claim the staging area, reply DATA, then receive the image.
  * The service worker's job (an app's removal, say) finishes first, so that
  * it cannot end the update's state under the download. */
 static void download(const char *hex) {

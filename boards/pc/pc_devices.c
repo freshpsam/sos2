@@ -80,4 +80,7 @@ bool pc_network_init(const struct platform_devices *d, struct net_device *device
     return false;
 }
 
-bool pc_audio_init(struct audio_device *device) { return hda_init(device); }
+bool board_audio_init(const struct platform_devices *d, struct audio_device *device) {
+    (void)d;
+    return hda_init(device);
+}

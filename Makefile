@@ -5,11 +5,11 @@ PYTHON ?= python3
 # make help lists the targets and variables (tools/project.py).
 
 # Device targets build for their device's architecture, so they set ARCH.
-GOAL_ARCH_redmi2 := arm32
-GOAL_ARCH_nexus5 := arm32
-GOAL_ARCH_gta7lite := arm64
-GOAL_ARCH_x64 := x64
-GOAL_ARCH_x86 := x86
+TARGETS_MK := build/targets.mk
+$(TARGETS_MK): tools/targets.py
+	$(PYTHON) $< $@
+include $(TARGETS_MK)
+
 DEVICE_ARCH := $(sort $(foreach goal,$(MAKECMDGOALS),$(GOAL_ARCH_$(goal))))
 ifneq ($(word 2,$(DEVICE_ARCH)),)
 $(error these targets build for $(DEVICE_ARCH): run them separately)
@@ -57,14 +57,16 @@ export GTA7LITE_STOCK GTA7LITE_TOUCH_FIRMWARE GTA7LITE_WIFI_FIRMWARE
 KERNEL = $(if $(filter x86,$(1)),build/pc-x86/kernel.elf,build/resources-$(1)/kernel.$(if $(filter x64,$(1)),elf,img))
 PROJECT = $(PYTHON) tools/project.py
 
-.PHONY: all help fetch engine run redmi2 nexus5 gta7lite x64 x86 x64-run x86-run publish wpt-fetch wpt clean
+.PHONY: all help fetch sdk-fetch sdk apps engine run redmi2 nexus5 gta7lite x64 x86 x64-run x86-run publish publish-apps wpt-fetch wpt clean
 
 all: $(call KERNEL,$(ARCH)) build/host/mkfs build/host/fs-image
 
 help:
 	@$(PROJECT) help
 
-# Only fetch downloads; builds never do.
+sdk-fetch:
+	$(PYTHON) tools/build_native_runtime.py sdk-fetch
+
 fetch:
 	$(PYTHON) tools/build_native_runtime.py fetch
 	$(PYTHON) tools/build_native_render.py fetch
@@ -73,10 +75,13 @@ fetch:
 	$(PYTHON) tools/adreno_firmware.py fetch build/redmi2-adreno
 	$(PYTHON) tools/adreno_firmware.py fetch --gpu a330 build/nexus5-adreno
 
-engine:
-	$(PYTHON) tools/build_native_runtime.py newlib -j $(JOBS)
-	$(PYTHON) tools/build_native_runtime.py sdk
-	$(PYTHON) tools/build_native_runtime.py unwind
+sdk:
+	$(PYTHON) tools/build_native_runtime.py c-sdk -j $(JOBS)
+
+apps: sdk
+	$(PYTHON) tools/build_native_apps.py
+
+engine: sdk
 	$(PYTHON) tools/build_native_runtime.py libstdcxx -j $(JOBS)
 	$(PYTHON) tools/build_native_runtime.py icu -j $(JOBS)
 	$(PYTHON) tools/build_native_render.py build -j $(JOBS)
@@ -85,22 +90,34 @@ engine:
 run: all
 	$(PROJECT) run --engine "$(ENGINE)" --storage "$(STORAGE)" -- $(RUN_ARGS)
 
-redmi2: build/redmi2-protected-arm32/kernel.img build/redmi2/boot.dtb
+# On the first development RAM boot, supply the sample catalog. Later boots
+# use the developer's built packages, including separately updated entries.
+ifeq ($(STORAGE),ram)
+ifeq ($(ENGINE),build/native-webkit-$(ARCH)/native-web.bundle)
+ifneq ($(ARCH),x86)
+run: build/apps-$(ARCH)/index.txt
+build/apps-$(ARCH)/index.txt:
+	$(MAKE) apps ARCH=$(ARCH)
+endif
+endif
+endif
+
+redmi2: build/redmi2-protected-arm32/kernel.img build/redmi2/boot.dtb build/host/mkfs
 	$(PROJECT) redmi2 --engine "$(ENGINE)" --storage "$(STORAGE)"
 
-nexus5: build/nexus5-arm32/kernel.img build/nexus5/boot.dtb
+nexus5: build/nexus5-arm32/kernel.img build/nexus5/boot.dtb build/host/mkfs
 	$(PROJECT) nexus5 --engine "$(ENGINE)"
 
-gta7lite: build/gta7lite-arm64/kernel.img
+gta7lite: build/gta7lite-arm64/kernel.img build/host/mkfs
 	$(PROJECT) gta7lite --engine "$(ENGINE)"
 
 # A PC's USB stick, which SOS2's UEFI loader starts.
-x64: build/pc-x64/kernel.elf build/pc-x64/BOOTX64.EFI
+x64: build/pc-x64/kernel.elf build/pc-x64/BOOTX64.EFI build/host/mkfs
 	$(PROJECT) $@ --engine "$(ENGINE)" --storage "$(STORAGE)"
 
 # The 32-bit system for the v86 emulator: a bzImage, an initrd and an empty
 # data disk.
-x86: build/pc-x86/kernel.elf build/pc-x86/linux-boot.bin
+x86: build/pc-x86/kernel.elf build/pc-x86/linux-boot.bin build/host/mkfs
 	$(PROJECT) $@ --engine "$(ENGINE)"
 
 x64-run:
@@ -111,6 +128,9 @@ x86-run:
 
 publish:
 	$(PROJECT) publish
+
+publish-apps: apps
+	$(PYTHON) tools/publish_pages.py --apps $(ARCH)
 
 wpt-fetch:
 	$(PYTHON) tools/wpt.py fetch

@@ -7,8 +7,8 @@
  * (include/emmc_store.h, kernel/protection/emmc_store.c): USB mass storage,
  * bulk only, with SCSI's block commands, 512-byte blocks. Of the sticks
  * present, it takes the one whose GPT disk GUID the UEFI loader passed
- * (include/boot/sos2_boot_info.h), whose sos2-system and sos2-data
- * partitions hold the installed system (include/system_store.h); two sticks
+ * (include/boot/sos2_boot_info.h), with the installed system, update cache
+ * and userdata partitions (include/system_store.h); two sticks
  * with that GUID (copies of one image) leave both unused. Transfers go
  * through aligned buffers of its own; a command that fails has its sense
  * read and is tried again after a reset recovery, and a stick that still
@@ -304,7 +304,8 @@ static bool adopt(const struct platform_devices *d, uint64_t *sectors) {
     return true;
 }
 
-const struct emmc_card emmc_card = {.adopt = adopt,
+const struct emmc_card emmc_card = {.layout = EMMC_SYSTEM_DISK,
+                                    .adopt = adopt,
                                     .serving = serving,
                                     .read = read,
                                     .write = write,

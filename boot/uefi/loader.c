@@ -289,8 +289,9 @@ static bool read_part(const struct system_disk *disk, uint64_t offset, uint64_t 
     return true;
 }
 
-static void read_elf(const void *file, uint64_t offset, void *out, size_t bytes) {
+static bool read_elf(const void *file, uint64_t offset, void *out, size_t bytes) {
     memcpy(out, (const unsigned char *)file + offset, bytes);
+    return true;
 }
 
 /* The kernel's ELF, its loadable segments copied where they are linked

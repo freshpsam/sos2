@@ -1,8 +1,6 @@
 #ifndef SOS2_REDMI2_WIFI_H
 #define SOS2_REDMI2_WIFI_H
 #include "net_device.h"
-/* The WCN3620 as the radio of the shared Wi-Fi device (include/wifi_device.h). */
-void redmi2_wifi_init(struct net_device *);
 /* How far the start the loading screen waits for has come: firmware start,
  * HAL, DMA and network randomness. Complete once it no longer waits. */
 void redmi2_wifi_startup_progress(uint32_t *done, uint32_t *total);

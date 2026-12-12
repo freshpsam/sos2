@@ -3,7 +3,7 @@
 
 LK, the tablet's bootloader, starts the boot partition's Android image: header
 v2 with 2 KiB pages, the arm64 kernel gzip-compressed, the resources, engine
-included, as a SORZ ramdisk (tools/package_redmi2.py's format), which the
+included, as a SORZ ramdisk (tools/system_image.py), which the
 kernel expands at boot, and the stock image's device trees (an Android DT
 table), of which LK picks one and completes it before handing it over. The
 stock boot.img and vbmeta.img come from the tablet's firmware, given with
@@ -15,12 +15,11 @@ same partition (boards/gta7lite/connsys.c, wifi_radio.c), and with
 --wifi-profile, a profile made by tools/redmi2_wifi.py, which the tablet joins
 at boot; it carries the network's key, so such an image stays private.
 The installed system (include/system_store.h) is the same image with
-sos2.storage=installed, which keeps its app store and data volume in the cache
-partition (boards/gta7lite/emmc.c). As on the phone, the images build in no
-apps: the system's updater installs them, and --apps-dir writes the bundle's
-apps as AArch64 packages with their index.txt. --install-dir writes what
+sos2.storage=installed, which keeps apps and data on userdata and stages updates
+in cache (boards/gta7lite/emmc.c). Updater installs apps from the separate
+AArch64 catalog. --install-dir writes what
 tools/publish_pages.py publishes: flash-boot.img, sos2-gta7lite.update (the
-updater's file) and install.json.
+updater's file), userdata.img, vbmeta-disabled.img and install.json.
 Writes to --output-dir:
   Image.gz, resources.sorz   always
   boot.img, boot.tar         with --stock: the RAM image, and odin4's package
@@ -44,8 +43,11 @@ import struct
 import sys
 import tarfile
 
-import package_redmi2 as resources
-from package_redmi2 import PackagingError
+from android_boot import align, parse_dtb, with_jsc_options
+from host_tools import write_outputs
+from runtime_bundle import PackagingError
+from system_image import compressed_files, install_outputs, installed_files
+from targets import TARGETS
 
 # The kernel's link address, RAM + text_offset, and the start of Samsung's
 # debug log region, which LK keeps: the kernel image ends below it.
@@ -70,8 +72,8 @@ FLASH_FILES = ('boot.img', 'boot.tar', 'vbmeta-disabled.tar', 'flash-boot.img')
 TOUCH_FIRMWARE = ('novatek_ts_pid721f_fw.bin', 'novatek_ts_pid7227_fw.bin', 'novatek_ts_pid7221_fw.bin',
                   'novatek_ts_ntfpc_pid721f_fw.bin', 'novatek_ts_pid724a_fw.bin')
 FLASH_MANIFEST = '.sos2-gta7lite-images.json'
-BOARD = b'gta7litewifi'  # the kernel's (kernel/protection/system_update.c)
-INSTALL_FILES = ('flash-boot.img', 'sos2-gta7lite.update')
+BOARD = TARGETS['gta7lite'].board.encode('ascii')
+INSTALL_FILES = ('flash-boot.img', TARGETS['gta7lite'].update_file)
 
 
 def kernel_image(kernel):
@@ -134,26 +136,11 @@ def touch_firmware(folder):
 
 
 def tablet_resources(bundle, release, touch=None, wifi=None, profile=None):
-    """The SORZ resources and the apps they leave out, as packages by id: the
-    arm64 bundle, checked, without its apps, with the release's name, the
+    """Compress the checked arm64 system bundle with the release name, the
     touch and Wi-Fi firmware files when given, and a Wi-Fi profile's
     /system/wifi-profile; about 24 MB with the engine, which the boot
     partition's 32 MiB hold."""
-    files = resources.bundle_files(bundle)
-    if b'/system/wifi-profile' in files:
-        raise PackagingError('input bundle already contains a Wi-Fi profile; supply it with --wifi-profile')
-    for name in (b'/bin/sos2-updater', b'/bin/sos2-filer', *resources.runtime_bundle.SHARED_CODE):
-        resources.static_executable(files.get(name, b''), resources.ELF_ARM64, name.decode(),
-                                    'run make ARCH=arm64 engine')
-    packages = resources.app_packages(files, elf=resources.ELF_ARM64)
-    for name in [name for name in files if name.startswith(b'/apps/')]:
-        del files[name]
-    if b'/system/release' in files:
-        raise PackagingError('input bundle already names a release')
-    if b'/system/storage-mode' in files:
-        raise PackagingError('input bundle already contains a storage policy')
-    files[b'/system/release'] = resources.validate_release(release)
-    files[b'/system/storage-mode'] = b'RAM1'
+    files = installed_files(bundle, release, 'arm64')
     if touch or wifi:
         if any(name.startswith(b'/firmware/') for name in files):
             raise PackagingError('input bundle already contains firmware')
@@ -163,14 +150,11 @@ def tablet_resources(bundle, release, touch=None, wifi=None, profile=None):
         if not wifi:
             raise PackagingError('a Wi-Fi profile needs the Wi-Fi firmware')
         files[b'/system/wifi-profile'] = profile
-    data = resources.sorb(files)
-    if len(data) > 256 * 1024 * 1024:
-        raise PackagingError('expanded native resources exceed the kernel limit')
-    return resources.sorz(data), packages
+    return compressed_files(files)
 
 
-def install_files(release, image, profile, wifi):
-    """The installed system for publishing (tools/package_redmi2.py's
+def install_files(release, image, profile, wifi, vbmeta):
+    """The installed system for publishing (tools/system_image.py's
     install_outputs; wifi: whether the image carries the Wi-Fi firmware); the
     updater's file carries the image padded with zeros to whole 2 KiB pages,
     as the kernel's header check wants (kernel/protection/system_update.c)."""
@@ -178,11 +162,12 @@ def install_files(release, image, profile, wifi):
     # The most the kernel installs, by update or its own fastboot: its
     # SYSTEM_BOOT_LIMIT, the Redmi 2's, which the tablet shares
     # (include/system_store.h).
-    if len(padded) > resources.BOOT_PARTITION_SPACE:
+    if len(padded) > TARGETS['gta7lite'].boot_limit:
         raise PackagingError(f'the installed boot.img needs {len(padded)} bytes; the kernel '
-                             f'installs at most {resources.BOOT_PARTITION_SPACE}')
-    return resources.install_outputs(release, BOARD, INSTALL_FILES, image, profile is not None,
-                                     update_image=padded, wifi_firmware=wifi)
+                             f"installs at most {TARGETS['gta7lite'].boot_limit}")
+    return install_outputs(release, BOARD, INSTALL_FILES, image, profile is not None,
+                                     update_image=padded, wifi_firmware=wifi, vbmeta=vbmeta,
+                                     flash=["heimdall flash --vbmeta vbmeta-disabled.img --userdata userdata.img --boot flash-boot.img"])
 
 
 def check_device_trees(section):
@@ -210,7 +195,7 @@ def check_device_trees(section):
         if tree_size > min(size, MAX_DTB_SIZE):
             raise PackagingError('stock boot.img has a malformed device tree')
         # The entry can include padding after the FDT's declared total size.
-        resources.parse_dtb(section[offset:offset + tree_size], max_size=MAX_DTB_SIZE)
+        parse_dtb(section[offset:offset + tree_size], max_size=MAX_DTB_SIZE)
 
 
 def stock_boot(image):
@@ -232,7 +217,7 @@ def stock_boot(image):
         raise PackagingError('stock command line lacks ' + BOOTOPT.decode())
     if not dtb_size or second_size or dtbo_size:
         raise PackagingError('stock boot.img must hold a device tree and no second stage')
-    offset = PAGE_SIZE + resources.align(kernel_size, PAGE_SIZE) + resources.align(ramdisk_size, PAGE_SIZE)
+    offset = PAGE_SIZE + align(kernel_size, PAGE_SIZE) + align(ramdisk_size, PAGE_SIZE)
     dtb = image[offset:offset + dtb_size]
     if len(dtb) != dtb_size:
         raise PackagingError('stock boot.img ends inside its device tree section')
@@ -253,7 +238,7 @@ def stock_boot(image):
 def boot_image(stock, kernel, ramdisk):
     """A header v2 image as mkbootimg writes it, then Samsung's trailer."""
     sections = (kernel, ramdisk, b'', b'', stock['dtb'])
-    size = PAGE_SIZE + sum(resources.align(len(section), PAGE_SIZE) for section in sections) + len(SEANDROID)
+    size = PAGE_SIZE + sum(align(len(section), PAGE_SIZE) for section in sections) + len(SEANDROID)
     if size > stock['partition']:
         raise PackagingError(f'boot.img needs {size} bytes; the boot partition holds '
                              f'{stock["partition"]}')
@@ -268,7 +253,7 @@ def boot_image(stock, kernel, ramdisk):
                          stock['dtb_address'])
     image = header.ljust(PAGE_SIZE, b'\0')
     for section in sections:
-        image += section.ljust(resources.align(len(section), PAGE_SIZE), b'\0')
+        image += section.ljust(align(len(section), PAGE_SIZE), b'\0')
     image += SEANDROID
     return image
 
@@ -323,7 +308,7 @@ def write(directory, outputs):
                 raise PackagingError(f'invalid image manifest: {manifest}') from error
             if not isinstance(previous, dict) or set(previous) != set(FLASH_FILES):
                 raise PackagingError(f'invalid image manifest: {manifest}')
-        resources.write_outputs(staged)
+        write_outputs(staged)
         if previous is not None:
             # A stock backup or a replacement copied here after the previous
             # build belongs to the caller. Only remove our own unchanged files.
@@ -354,7 +339,6 @@ def main(argv=None):
                         help='a Wi-Fi profile made by tools/redmi2_wifi.py, joined at boot')
     parser.add_argument('--install-dir', type=Path,
                         help='write the installed system and its update here (needs --stock)')
-    parser.add_argument('--apps-dir', type=Path, help='write the apps as packages, with index.txt, here')
     parser.add_argument('--jsc', help='JavaScriptCore options for pages, comma-separated (the sos2.jsc= boot argument)')
     parser.add_argument('--output-dir', type=Path, required=True)
     args = parser.parse_args(argv)
@@ -383,11 +367,11 @@ def main(argv=None):
                 raise PackagingError(f'{args.wifi_profile}: {error}') from error
         if args.install_dir and not args.stock:
             raise PackagingError('the installed system needs the stock boot image: --stock')
-        ramdisk, packages = tablet_resources(args.resources.read_bytes(), args.release, touch, wifi, profile)
+        ramdisk = tablet_resources(args.resources.read_bytes(), args.release, touch, wifi, profile)
         outputs = {'Image.gz': kernel, 'resources.sorz': ramdisk}
         if args.stock:
             stock = stock_boot((args.stock / 'boot.img').read_bytes())
-            stock = dict(stock, cmdline=resources.with_jsc_options(stock['cmdline'], args.jsc))
+            stock = dict(stock, cmdline=with_jsc_options(stock['cmdline'], args.jsc))
             image = boot_image(stock, kernel, ramdisk)
             vbmeta = disabled_vbmeta((args.stock / 'vbmeta.img').read_bytes())
             outputs.update({'boot.img': image, 'boot.tar': odin_tar('boot.img', image),
@@ -395,23 +379,15 @@ def main(argv=None):
                             'flash-boot.img': installed_image(stock, kernel, ramdisk)})
         extra = []
         if args.install_dir:
-            installed = install_files(args.release, outputs['flash-boot.img'], profile, wifi is not None)
+            installed = install_files(args.release, outputs['flash-boot.img'], profile, wifi is not None, vbmeta)
             extra += [(args.install_dir / name, data) for name, data in installed.items()]
-        if args.apps_dir:
-            extra += [(args.apps_dir / f'{app_id}.sos2app', package) for app_id, package in packages.items()]
-            extra.append((args.apps_dir / 'index.txt', resources.app_index(packages)))
         if any(path.resolve() in inputs for path, _ in extra):
-            raise PackagingError('an install or app output overlaps an input file')
+            raise PackagingError('an install output overlaps an input file')
         write(args.output_dir, outputs)
         for directory in {path.parent for path, _ in extra}:
             directory.mkdir(parents=True, exist_ok=True)
         if extra:
-            resources.write_outputs(extra)
-        if args.apps_dir:
-            # Packages of apps no longer in the bundle are not this build's.
-            for stale in args.apps_dir.glob('*.sos2app'):
-                if stale.stem not in packages:
-                    stale.unlink()
+            write_outputs(extra)
         for path, data in extra:
             print(f'{path}: {len(data)} bytes')
     except (OSError, PackagingError) as error:

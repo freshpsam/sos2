@@ -14,4 +14,8 @@ bool elf_load(struct vm_space *space, const void *image, size_t size, enum elf_k
               user_ptr *entry);
 /* Whether elf_load would accept the image, checked without loading it. */
 bool elf_valid(const void *image, size_t size);
+typedef bool (*elf_reader)(const void *source, size_t offset, void *out, size_t size);
+/* A file-backed app. A NULL space validates just the headers. */
+bool elf_file_app(const void *source, elf_reader read, size_t size, struct vm_space *space,
+                  user_ptr *entry);
 #endif

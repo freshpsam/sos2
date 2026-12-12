@@ -7,6 +7,7 @@
 #include "lfs.h"
 #include "ramfs.h"
 #include "system_store.h"
+#include "userdata_apps.h"
 
 enum {
     BLOCK = 4096,
@@ -20,7 +21,7 @@ enum {
      * the copies it seeds and saves. */
     TEMP_BYTES = 24 * 1024 * 1024,
     RESERVE_BYTES = 64 * 1024,
-    INTERNAL_PATH = 160,
+    INTERNAL_PATH = USER_PATH_MAX + FS_PROFILE_MAX + 20,
     RESOURCE = 1,
     RESOURCE_DIR = 2,
     DISK_FILE = 3,
@@ -37,6 +38,7 @@ struct volume {
     struct lfs_config config;
     unsigned char *memory;
     bool mounted;
+    unsigned blocks; /* physical capacity, including during a size-discovering mount */
     unsigned char read_cache[CACHE], write_cache[CACHE], lookahead[4096];
 };
 
@@ -78,8 +80,8 @@ static struct fs_pool *pools;
 
 /* One data volume and one temporary volume. The data volume holds kernel
  * settings, and both hold one directory per profile, which is that profile's
- * /data or /tmp:   /settings/{wifi,clock,battery,vnc,reserve}
- *                  /profiles/browser/ (every web page), /profiles/apps/<id>/
+ * /data or /tmp. Persistent settings live in /data/settings and profiles in
+ * /data/profiles. Temporary profiles live in /profiles on the RAM volume.
  * Paths are canonical and cannot climb out of a profile's directory, so
  * nothing inside a profile is hidden. The data volume is littlefs, on the
  * eMMC, QEMU's disk or RAM; the temporary volume is in RAM, with ramfs
@@ -93,7 +95,6 @@ static unsigned char *temporary;
 
 static bool in_ram(const struct volume *v) { return v == &volumes[TEMP]; }
 
-_Static_assert(RAMFS_FILE_MAX == LFS_FILE_MAX, "one file size limit for both volumes");
 /* CPU-only buffers are cached: every file read and write copies through them. */
 static unsigned char *transfer;
 
@@ -113,11 +114,8 @@ static bool session_only;
 enum storage { STORAGE_RAM, STORAGE_DISK, STORAGE_INSTALLED };
 
 /* sos2.storage=ram, disk (the default) or installed: the installed system's
- * data volume, which follows its app store in the cache partition
- * (include/system_store.h) and only a boot that read its system from there
- * can reach, or a data disk's (include/emmc_store.h): v86's, whose GPT has
- * the cache partition alone. That system shares the RAM image's resources,
- * policy included. */
+ * data volume (include/system_store.h), or a standalone data disk. The
+ * installed image shares its resource bundle with the RAM image. */
 static enum storage storage_requested(const struct platform_devices *devices) {
     /* Also carry the policy in the immutable boot bundle: loader-added Android
      * arguments can exceed the bounded command-line handoff. Losing that text
@@ -139,8 +137,8 @@ static enum storage storage_requested(const struct platform_devices *devices) {
 }
 
 static bool range(const struct lfs_config *c, lfs_block_t block, lfs_off_t off, lfs_size_t size) {
-    return block < c->block_count && off <= BLOCK && size <= BLOCK - off && !(off % 512) &&
-           !(size % 512);
+    struct volume *v = c->context;
+    return block < v->blocks && off <= BLOCK && size <= BLOCK - off && !(off % 512) && !(size % 512);
 }
 
 /* RAM volumes never block, but littlefs extends a file (truncate or a write
@@ -197,8 +195,8 @@ static int write_block(const struct lfs_config *c, lfs_block_t block, lfs_off_t 
 }
 
 static int erase_block(const struct lfs_config *c, lfs_block_t block) {
-    if (block >= c->block_count) return LFS_ERR_IO;
     struct volume *v = c->context;
+    if (block >= v->blocks) return LFS_ERR_IO;
     if (v->memory) {
         yield_due();
         memset(v->memory + block * BLOCK, 0xff, BLOCK);
@@ -214,6 +212,7 @@ static int sync_blocks(const struct lfs_config *c) {
 }
 
 static void configure(struct volume *v, unsigned count) {
+    v->blocks = count;
     v->config = (struct lfs_config){.context = v,
                                     .read = read_block,
                                     .prog = write_block,
@@ -223,6 +222,7 @@ static void configure(struct volume *v, unsigned count) {
                                     .prog_size = 512,
                                     .block_size = BLOCK,
                                     .block_count = count,
+                                    .file_max = RAMFS_FILE_MAX,
                                     .block_cycles = -1,
                                     .cache_size = CACHE,
                                     .lookahead_size = sizeof(v->lookahead),
@@ -234,7 +234,7 @@ static void configure(struct volume *v, unsigned count) {
 /* Settings must save even when pages have filled the data volume. A reserve
  * file keeps space aside; a settings write that runs out of space releases it
  * and retries, and the reserve is restored when space is available again. */
-static const char reserve_path[] = "/settings/reserve";
+static const char reserve_path[] = "/data/settings/reserve";
 
 static void ensure_reserve(struct volume *v) {
     lfs_file_t file;
@@ -246,10 +246,34 @@ static void ensure_reserve(struct volume *v) {
     lfs_file_close(&v->fs, &file);
 }
 
-/* The installed system owns its volume: create what an SOS2 volume holds. */
+static bool ensure_directory(lfs_t *fs, const char *path) {
+    int err = lfs_mkdir(fs, path);
+    if (!err) return true;
+    struct lfs_info info;
+    return err == LFS_ERR_EXIST && !lfs_stat(fs, path, &info) && info.type == LFS_TYPE_DIR;
+}
+
 static bool installed_layout(struct volume *v) {
-    int settings = lfs_mkdir(&v->fs, "/settings"), profiles = lfs_mkdir(&v->fs, "/profiles");
-    return (!settings || settings == LFS_ERR_EXIST) && (!profiles || profiles == LFS_ERR_EXIST);
+    if (!ensure_directory(&v->fs, "/data")) return false;
+    return ensure_directory(&v->fs, "/data/settings") &&
+           ensure_directory(&v->fs, "/data/profiles");
+}
+
+lfs_t *fs_userdata(void) { return fs_persistent_ready() ? &volumes[DATA].fs : 0; }
+
+static bool userdata_layout(struct volume *v) {
+    char marker[USERDATA_LAYOUT_BYTES];
+    struct lfs_info dir;
+    const char *paths[] = {"/apps", "/data"};
+    if (lfs_getattr(&v->fs, "/", USERDATA_LAYOUT_ATTR, marker, sizeof(marker)) != sizeof(marker) ||
+        memcmp(marker, USERDATA_LAYOUT, sizeof(marker)) || v->fs.block_count > v->blocks)
+        return false;
+    for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i)
+        if (lfs_stat(&v->fs, paths[i], &dir) || dir.type != LFS_TYPE_DIR) return false;
+    if (v->fs.file_max != USERDATA_FILE_MAX || lfs_fs_grow(&v->fs, v->blocks)) return false;
+    /* Filer can rename an empty settings or profiles directory. Restore
+     * those roots after checking the provisioned volume. */
+    return installed_layout(v);
 }
 
 void fs_init(const struct platform_devices *devices) {
@@ -268,33 +292,21 @@ void fs_init(const struct platform_devices *devices) {
     memset(volumes, 0, sizeof(volumes)); /* Per-process file tables are allocated zeroed. */
     /* Without its system store, which an eMMC failure stops, the installed
      * system has no volume. */
-    if (mode == STORAGE_INSTALLED && !system_store_sectors(SYSTEM_CACHE)) mode = STORAGE_RAM;
+    if (mode == STORAGE_INSTALLED && !system_store_sectors(SYSTEM_USERDATA)) mode = STORAGE_RAM;
     /* Decide before even probing the controller. A RAM session must also
      * leave an attached, valid SOS2 disk entirely untouched. */
     bool disk = mode != STORAGE_RAM && block_init(devices);
     uint64_t sectors = disk ? block_sectors() : 0;
     struct volume *v = &volumes[DATA];
-    if (disk && sectors >= 4096 && sectors <= 2u * 1024 * 1024 && !(sectors % 8)) {
+    if (disk && sectors >= 4096 && sectors <= UINT32_MAX && !(sectors % 8)) {
         memset(cached_block, 0, sizeof(cached_block));
         /* Without the memory, reads go straight to the device. */
         if (!block_cache) block_cache = vm_cpu_alloc(BLOCKS_CACHED * BLOCK / PAGE_SIZE);
         configure(v, (unsigned)(sectors / 8));
+        v->config.block_count = 0; /* read the provisioned image's size before growing */
+        v->config.file_max = USERDATA_FILE_MAX;
         v->mounted = lfs_mount(&v->fs, &v->config) == 0;
-        if (mode == STORAGE_INSTALLED) {
-            /* Formatted when it does not mount, as at the first boot. Any
-             * failed read has stopped the card, so no format follows one. */
-            if (!v->mounted)
-                v->mounted = !lfs_format(&v->fs, &v->config) && !lfs_mount(&v->fs, &v->config);
-            if (v->mounted && !installed_layout(v)) {
-                lfs_unmount(&v->fs);
-                v->mounted = false;
-            }
-        }
-        /* Only a volume with /settings and /profiles is an SOS2 volume. */
-        struct lfs_info settings, profiles;
-        if (v->mounted &&
-            (lfs_stat(&v->fs, "/settings", &settings) || settings.type != LFS_TYPE_DIR ||
-             lfs_stat(&v->fs, "/profiles", &profiles) || profiles.type != LFS_TYPE_DIR)) {
+        if (v->mounted && !userdata_layout(v)) {
             lfs_unmount(&v->fs);
             v->mounted = false;
         }
@@ -308,7 +320,7 @@ void fs_init(const struct platform_devices *devices) {
         v->memory = session_memory;
         configure(v, SESSION_BYTES / BLOCK);
         if (lfs_format(&v->fs, &v->config) || lfs_mount(&v->fs, &v->config) ||
-            lfs_mkdir(&v->fs, "/settings") || lfs_mkdir(&v->fs, "/profiles"))
+            !installed_layout(v))
             panic("session filesystem initialization");
         v->mounted = true;
     }
@@ -320,11 +332,11 @@ void fs_init(const struct platform_devices *devices) {
     v->mounted = true;
 }
 
-static const char profiles[] = "/profiles/";
-
-static void profile_root(const struct fs_space *s, char out[INTERNAL_PATH]) {
-    memcpy(out, profiles, sizeof(profiles) - 1);
-    strcpy(out + sizeof(profiles) - 1, s->profile);
+static unsigned profile_root(unsigned volume, const char *profile, char out[INTERNAL_PATH]) {
+    const char *base = volume == DATA ? "/data/profiles/" : "/profiles/";
+    char *end = stpcpy(out, base);
+    strcpy(end, profile);
+    return (unsigned)(end - out);
 }
 
 bool fs_space_init(struct fs_space *s, const char *profile) {
@@ -340,13 +352,12 @@ bool fs_space_init(struct fs_space *s, const char *profile) {
     if (s->whole) return true;
     strcpy(s->profile, profile);
     char root[INTERNAL_PATH];
-    profile_root(s, root);
     /* Each component below /profiles: apps, then apps/<id>. If a full or
      * failed volume cannot make them, only file operations there fail. */
     for (unsigned index = 0; index < VOLUMES; ++index) {
         struct volume *v = &volumes[index];
         if (!v->mounted) continue;
-        for (char *end = root + sizeof(profiles) - 1;; ++end) {
+        for (char *end = root + profile_root(index, profile, root);; ++end) {
             if (*end && *end != '/') continue;
             char saved = *end;
             *end = 0;
@@ -417,8 +428,7 @@ bool fs_profile_remove(const char *profile) {
     bool removed = true;
     for (unsigned index = 0; index < VOLUMES; ++index) {
         char path[INTERNAL_PATH];
-        memcpy(path, profiles, sizeof(profiles) - 1);
-        strcpy(path + sizeof(profiles) - 1, profile);
+        profile_root(index, profile, path);
         struct volume *v = &volumes[index];
         if (!v->mounted) continue;
         int err = in_ram(v) ? ramfs_remove_tree(path) : remove_tree(v, path) ? 0 : LFS_ERR_IO;
@@ -431,11 +441,19 @@ bool fs_persistent_ready(void) { return !session_only && volumes[DATA].mounted; 
 
 bool fs_session_only(void) { return session_only; }
 
+bool fs_userdata_remove_tree(const char *path) {
+    char copy[INTERNAL_PATH];
+    if (!fs_userdata() || strlen(path) >= sizeof(copy)) return false;
+    strcpy(copy, path);
+    return remove_tree(&volumes[DATA], copy);
+}
+
 static const char *const setting_paths[FS_SETTING_COUNT] = {
-    "/settings/wifi", "/settings/clock", "/settings/battery", "/settings/vnc"};
+    "/data/settings/wifi", "/data/settings/clock",
+    "/data/settings/battery", "/data/settings/vnc"};
 static const char *const pending_paths[FS_SETTING_COUNT] = {
-    "/settings/wifi.pending", "/settings/clock.pending", "/settings/battery.pending",
-    "/settings/vnc.pending"};
+    "/data/settings/wifi.pending", "/data/settings/clock.pending",
+    "/data/settings/battery.pending", "/data/settings/vnc.pending"};
 
 int32_t fs_settings_read(enum fs_setting key, void *out, unsigned capacity) {
     if ((unsigned)key >= FS_SETTING_COUNT) return USER_EINVAL;
@@ -611,7 +629,7 @@ static int path_from_user(struct vm_space *vm, char *path, user_ptr address, uin
 
 /* path is name or below it. */
 static bool under(const char *path, const char *name, size_t length) {
-    return !memcmp(path, name, length) && (!path[length] || path[length] == '/');
+    return strlen(path) >= length && !memcmp(path, name, length) && (!path[length] || path[length] == '/');
 }
 
 bool fs_volume_path(const char *path) { return under(path, "/data", 5) || under(path, "/tmp", 4); }
@@ -619,6 +637,8 @@ bool fs_volume_path(const char *path) { return under(path, "/data", 5) || under(
 static struct volume *volume_for(struct fs_space *s, const char *path,
                                  char relative[INTERNAL_PATH]) {
     if (!s->profile[0] && !s->whole) return 0;
+    if (under(path, "/apps", 5) && fs_userdata())
+        return userdata_app_path(path, relative) ? &volumes[DATA] : 0;
     unsigned index, skip;
     if (under(path, "/data", 5)) {
         index = DATA;
@@ -627,8 +647,8 @@ static struct volume *volume_for(struct fs_space *s, const char *path,
         index = TEMP;
         skip = 4;
     } else return 0;
-    if (s->whole) relative[0] = 0;
-    else profile_root(s, relative);
+    if (s->whole) strcpy(relative, index == DATA ? "/data" : "");
+    else profile_root(index, s->profile, relative);
     strcpy(relative + strlen(relative), path + skip);
     if (!relative[0]) strcpy(relative, "/"); /* a volume's root */
     return &volumes[index];
@@ -856,7 +876,8 @@ static int open_file(struct fs_space *s, const char *path, unsigned flags) {
                 if (!cache) return USER_ENOMEM;
                 *n = (struct inode){.volume = v, .cache = cache};
                 n->config.buffer = n->cache;
-                int options = LFS_O_RDWR | ((flags & USER_FILE_CREATE) ? LFS_O_CREAT : 0) |
+                int options = (fs_volume_path(path) ? LFS_O_RDWR : LFS_O_RDONLY) |
+                              ((flags & USER_FILE_CREATE) ? LFS_O_CREAT : 0) |
                               ((flags & USER_FILE_EXCLUSIVE) ? LFS_O_EXCL : 0) |
                               ((flags & USER_FILE_TRUNCATE) ? LFS_O_TRUNC : 0);
                 int err = lfs_file_opencfg(&v->fs, &n->file, relative, options, &n->config);
@@ -923,12 +944,22 @@ static int read_directory(const struct fs_space *s, struct fs_handle *h,
     }
     if (h->kind == DISK_DIR) {
         struct directory *dir = h->object;
+        if (!strcmp(h->path, "/apps")) {
+            const struct app *records[2 * APP_LIMIT];
+            unsigned count = apps_records(records, 2 * APP_LIMIT);
+            if (h->position >= count) return 0;
+            *entry = (struct user_file_entry){USER_PATH_DIRECTORY, 0, {0}};
+            strcpy(entry->name, records[h->position++]->id);
+            return 1;
+        }
         struct lfs_info info;
         int err;
         /* littlefs lists a directory itself and its parent, which no SOS2
          * directory does. */
-        do err = lfs_dir_read(&dir->volume->fs, &dir->dir, &info);
-        while (err > 0 && (!strcmp(info.name, ".") || !strcmp(info.name, "..")));
+        while ((err = lfs_dir_read(&dir->volume->fs, &dir->dir, &info)) > 0) {
+            if (!strcmp(info.name, ".") || !strcmp(info.name, "..")) continue;
+            break;
+        }
         if (err <= 0) return err;
         *entry = (struct user_file_entry){
             info.type == LFS_TYPE_DIR ? USER_PATH_DIRECTORY : USER_PATH_FILE, info.size, {0}};
@@ -937,15 +968,18 @@ static int read_directory(const struct fs_space *s, struct fs_handle *h,
     }
     if (h->kind != RESOURCE_DIR) return USER_ENOTDIR;
     bool root = !strcmp(h->path, "/");
-    if (root && h->position < 2) {
+    unsigned mounts = fs_userdata() ? 3 : 2;
+    if (root && h->position < mounts) {
         *entry = (struct user_file_entry){USER_PATH_DIRECTORY, 0, {0}};
-        strcpy(entry->name, h->position++ ? "tmp" : "data");
+        static const char *const names[] = {"data", "tmp", "apps"};
+        strcpy(entry->name, names[h->position++]);
         return 1;
     }
-    while (h->position < (root ? 2u : 0u) + runtime_files_count()) {
-        unsigned index = h->position++ - (root ? 2 : 0);
+    while (h->position < (root ? mounts : 0u) + runtime_files_count()) {
+        unsigned index = h->position++ - (root ? mounts : 0);
         if (!child_name(s, h->path, index, entry)) continue;
-        if (root && (!strcmp(entry->name, "data") || !strcmp(entry->name, "tmp"))) continue;
+        if (root && (!strcmp(entry->name, "data") || !strcmp(entry->name, "tmp") ||
+                     (mounts == 3 && !strcmp(entry->name, "apps")))) continue;
         bool duplicate = false;
         for (unsigned i = 0; i < index; ++i) {
             struct user_file_entry before;
@@ -1043,6 +1077,10 @@ static int32_t call(struct fs_space *s, struct vm_space *vm, uint32_t number, us
         number == SYS_PATH_LOCK) {
         int err = path_from_user(vm, path, a, (uint32_t)b);
         if (err) return err;
+        if (under(path, "/apps", 5) &&
+            ((number == SYS_FILE_OPEN && (c & ~(USER_FILE_READ | USER_FILE_DIRECTORY))) ||
+             number == SYS_PATH_MKDIR || number == SYS_PATH_REMOVE ||
+             number == SYS_PATH_RENAME || number == SYS_PATH_LOCK)) return USER_EROFS;
         if (number == SYS_FILE_OPEN) return open_file(s, path, (uint32_t)c);
         if (number == SYS_PATH_LOCK) return file_lock(s, path, (uint32_t)c);
         if (number == SYS_PATH_INFO) {
@@ -1066,16 +1104,17 @@ static int32_t call(struct fs_space *s, struct vm_space *vm, uint32_t number, us
             } else if (volume) {
                 lfs_ssize_t used = lfs_fs_size(&volume->fs);
                 if (used < 0) return used;
-                if ((uint32_t)used > volume->config.block_count) return USER_EIO;
-                info.blocks = volume->config.block_count;
+                if ((uint32_t)used > volume->fs.block_count) return USER_EIO;
+                info.blocks = volume->fs.block_count;
                 info.free_blocks = info.blocks - used;
-                info.read_only = 0;
+                info.read_only = !fs_volume_path(path);
             }
             return copy_out(vm, c, &info, sizeof(info)) ? 0 : USER_EFAULT;
         }
         if (number == SYS_PATH_RENAME) {
             err = path_from_user(vm, other, c, (uint32_t)d);
             if (err) return err;
+            if (under(other, "/apps", 5)) return USER_EROFS;
         }
         return path_operation(s, number, path, other);
     }
@@ -1135,7 +1174,8 @@ static int32_t call(struct fs_space *s, struct vm_space *vm, uint32_t number, us
                 const void *from = vm ? transfer : (const void *)(uintptr_t)b;
                 /* USER_FILE_END: at the file's end, wherever that is now. */
                 user_ptr offset = d == USER_FILE_END ? info.size : d;
-                if (offset > LFS_FILE_MAX || c > LFS_FILE_MAX - offset) return USER_EFBIG;
+                uint32_t limit = ram ? RAMFS_FILE_MAX : n->volume->fs.file_max;
+                if (offset > limit || c > limit - offset) return USER_EFBIG;
                 if (ram) return ramfs_write(n->node, (uint32_t)offset, from, (uint32_t)c);
                 err = lfs_file_seek(&n->volume->fs, &n->file, (lfs_soff_t)offset, LFS_SEEK_SET);
                 if (err < 0) return err;
@@ -1145,7 +1185,7 @@ static int32_t call(struct fs_space *s, struct vm_space *vm, uint32_t number, us
             if (info.type != USER_PATH_FILE) return USER_EISDIR;
             if (!n) return USER_EROFS;
             if (!(h->flags & USER_FILE_WRITE)) return USER_EBADF;
-            if (b > LFS_FILE_MAX) return USER_EFBIG;
+            if (b > (ram ? RAMFS_FILE_MAX : n->volume->fs.file_max)) return USER_EFBIG;
             if (ram) return ramfs_truncate(n->node, (uint32_t)b);
             return lfs_file_truncate(&n->volume->fs, &n->file, (lfs_off_t)b);
         case SYS_FILE_SYNC: return n && !ram ? sync_inode(n) : 0;

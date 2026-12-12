@@ -48,9 +48,6 @@ bool machine_init(const struct platform_devices *devices);
  * from SOS2's UEFI loader or x86's bzImage front, in place of a device tree: memory, the initrd,
  * the command line, ACPI's CPUs and a PC's framebuffer. */
 bool machine_discover(const void *start_info, struct platform_devices *devices);
-/* Restarts through ACPI's reset register, else the keyboard controller,
- * else a triple fault. */
-_Noreturn void machine_restart(void);
 /* Where the kernel reaches a device's registers, from now on and, once
  * vm_init has mapped them, after it (arch/x64/mmu.c): on x64 identity, past
  * the boot map's 4 GiB (a PC's 64-bit PCI windows) through boot.S's tables;
@@ -60,6 +57,8 @@ _Noreturn void machine_restart(void);
 uintptr_t machine_early_map(uint64_t start, uint64_t size, bool write_combining);
 #endif
 const struct machine *machine_get(void);
+/* A successful restart does not return. A failed one reports its cause. */
+const char *machine_restart(void);
 
 /* Stable identifiers used in desktop calibration records. PMIC seconds have
  * no assumed epoch. Reads never write the hardware counter. */

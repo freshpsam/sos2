@@ -2,8 +2,8 @@
 
 Target: LG Nexus 5 (**hammerhead**, D820: Qualcomm MSM8974, four Krait 400
 cores, 2 GB) with its stock bootloader (HHZ20h), unlocked. The ARM32 system runs
-[installed](#installing) in the boot partition, with its data in the cache
-partition, or as a RAM session from the computer (`fastboot boot`), whose data
+[installed](#installing) in the boot partition, with its apps and files on
+`userdata`, or as a RAM session from the computer (`fastboot boot`), whose data
 clears at restart. Packaging only writes files on the computer.
 
 What works:
@@ -29,7 +29,7 @@ make nexus5
   engine included, as a SORZ ramdisk (22 MB, 67 MB expanded).
 - `build/nexus5/boot.img.json`: the image's addresses, sizes and hashes.
 - `build/nexus5-install`: the [installed system](#installing) and its update.
-- `build/apps-arm32`: the ARM32 app packages, the Redmi 2's. Images hold no apps.
+- `make apps ARCH=arm32` builds the separate ARM32 app catalog shared with the Redmi 2.
 
 | Option | Effect |
 | --- | --- |
@@ -55,56 +55,80 @@ alternate with an installed system or with Android.
 
 ## Installing
 
-`make nexus5` writes the installed system to `build/nexus5-install`;
-`make publish` puts it on [GitHub Pages](https://freshpsam.github.io/sos2/)
-with the other devices' (`PUBLISH=nexus5` publishes this one alone):
+A fresh installation erases Android userdata. Back up anything you need from
+the phone before provisioning it. `make nexus5` produces these files in
+`build/nexus5-install/`.
 
-| File | Contents |
+| File | Purpose |
 | --- | --- |
-| `flash-boot.img` | The whole system, as the RAM image holds it, with `sos2.storage=installed` in its command line |
-| `sos2-nexus5.update` | The same image after a 4 KiB header, for the [updater](#updates-and-apps) |
-| `install.json` | The release, the files' sizes and SHA-256s, and these commands |
+| `flash-boot.img` | Bootable system with `sos2.storage=installed` |
+| `userdata.img` | Empty 2 MiB SOS2 littlefs seed for a fresh installation |
+| `sos2-nexus5.update` | Boot image with the updater's board, size and SHA-256 header |
+| `install.json` | First-install commands, release, sizes and SHA-256 hashes |
 
-The image (22.8 MB) fits the 22 MiB (23.1 MB) boot partition because SOS2 keeps
-English only ([Architecture](architecture.md)). First back up Android's boot
-image from a RAM session over the USB link (about 4.5 s; nothing is written),
-and keep a copy outside `build/`, which `make clean` deletes. Then check
-`flash-boot.img`'s SHA-256 against `install.json` and flash it from the stock
-bootloader's fastboot:
+To keep a copy of the original boot partition, start the RAM image and run
+`fastboot -s nexus5 oem stage-boot`, followed by
+`fastboot -s nexus5 get_staged nexus5-original-boot.img`. Keep the copy
+outside `build/`. This captures the boot partition only.
+
+Verify the two image hashes against `install.json`. From that directory, with
+the phone in its unlocked stock bootloader, run the following once.
 
 ```sh
-fastboot -s nexus5 oem stage-boot                           # in a RAM session
-fastboot -s nexus5 get_staged build/nexus5-stock/boot.img   # the whole 22 MiB
-fastboot flash boot flash-boot.img                          # stock bootloader
+fastboot erase userdata
+fastboot flash userdata userdata.img
+fastboot flash boot flash-boot.img
 fastboot reboot
 ```
 
-The phone then starts SOS2 whenever it starts. Pages', apps' and the desktop's
-data live in the cache partition: 1 MiB left unused, the
-[app store](redmi2.md#apps) (60 MiB) and the data volume (639 MiB of the
-700 MiB; `include/system_store.h`), set up at the first start whatever the
-partition held. SOS2 finds `boot` and `cache` by name in a GPT it validates and
-writes only inside them; if the eMMC fails, it runs from RAM.
+### Installed storage
 
-To return to Android, flash its boot image and format the cache, which erases
-SOS2's apps and data (Android 6 mounts `/cache` as ext4 with `errors=panic`;
-the stock bootloader formats it as ext4, 700 MiB):
+SOS2 uses the existing GPT partitions by name. On the 16 GB test handset
+the layout is as follows. The kernel reads the capacity from each handset.
 
-```sh
-fastboot flash boot build/nexus5-stock/boot.img
-fastboot format cache
-```
+| Partition | Capacity | Contents |
+| --- | ---: | --- |
+| `boot` | 22 MiB | Kernel, device tree, browser, Filer, updater and read-only resources |
+| `userdata` | 12.78 GiB | One littlefs volume shared by installed apps and persistent data |
+| `cache` | 700 MiB | Disposable staging space for system updates. An incoming boot image starts at sector zero. |
+
+On first installed boot, SOS2 checks the seed's layout identifier and grows
+the filesystem to the partition's full 4 KiB blocks. An unprovisioned volume
+leaves the phone in a RAM session. The RAM image from `fastboot boot` also
+runs a RAM session.
+
+| Path in Filer | Contents |
+| --- | --- |
+| `/apps/<id>/` | Read-only `program`, `icon` and `name` of the active installation |
+| `/data/settings/` | System settings |
+| `/data/profiles/browser/`, `/data/profiles/updater/`, `/data/profiles/apps/<id>/` | Persistent files. Each ordinary process sees its own profile as `/data`. |
+| `/tmp/` | 24 MiB RAM filesystem, cleared at restart |
+
+To return to Android with its original system and firmware partitions, use
+the stock bootloader to flash the saved Android boot image. Run
+`fastboot format userdata` and `fastboot format cache` to recreate the Android
+filesystems. This erases SOS2 apps and data.
 
 ## Updates and apps
 
-The installed system updates itself and its apps as the Redmi 2 does
-([updates](redmi2.md#updates), [apps](redmi2.md#apps)), with the same ARM32
-updater and app index (`apps-arm32/index.txt`). The updater picks this phone's
-release by the board the kernel names, `lge-hammerhead`, from
-`https://freshpsam.github.io/sos2/nexus5/sos2-nexus5.update`. The kernel writes
-the boot image (about 23 MB) into the boot partition, first sector last, in
-about a minute with the read-back. If that is cut short, the stock bootloader
-stops in its fastboot: flash `flash-boot.img` there.
+Use the system updater for subsequent releases. It streams the incoming boot
+image to `cache`, flushes it and checks the stored SHA-256 before writing
+`boot`. It writes and reads back the image with the first sector committed
+last. If power is lost during the boot write, flash `flash-boot.img` from the
+stock bootloader. This recovery only needs the boot partition.
+
+The system update comes from `nexus5/sos2-nexus5.update` on the release site.
+The Nexus 5 takes ARM32 packages from the shared `apps-arm32/index.txt`. The updater
+writes each app into an inactive directory on `userdata`, verifies the stored
+payload and ELF, then switches the active directory in one littlefs commit.
+An interrupted download leaves the preceding version available. Updating
+requires free space for both versions until the switch completes. Removing
+an app also deletes its profile.
+
+A native package can contain up to 2,147,483,647 bytes including its header
+and icon. The loader reads the executable's segments directly into process
+pages. Loadable segments must fit the 112 MiB ARM32 image window and available
+memory. The launcher holds ten apps. The SDK writes each app package directly from its ELF executable.
 
 ## USB link
 
@@ -114,6 +138,7 @@ with fastboot's generic IDs (18d1:d00d) and the serial number `nexus5`:
 
 ```sh
 fastboot -s nexus5 getvar all
+fastboot -s nexus5 getvar sos2-userdata-blocks   # mounted 4 KiB blocks in hex, zero in RAM
 fastboot -s nexus5 oem stage-boot         # then get_staged: the boot partition
 fastboot -s nexus5 reboot-bootloader      # the stock bootloader's fastboot
 fastboot -s nexus5 reboot
@@ -318,9 +343,8 @@ the stock sources they follow.
   SDHCI at 0xF9824900), 8 bits at 50 MHz, by PIO. The bootloader leaves the
   controller in legacy mode, so the card starts cold. Several sectors are one
   CMD18 (up to 256) with auto CMD12; one sector is CMD17, since a one-sector
-  CMD18, never stopped, left the card sending. The data volume writes a
-  littlefs block (8 sectors) per CMD25, about 2.4 MB/s; updates still write a
-  sector at a time (CMD24, about 0.5 MB/s). The card and controller clocks
+  CMD18, never stopped, left the card sending. Userdata and system updates write up to eight sectors per CMD25.
+  Boot-header commits use a single sector (CMD24). The card and controller clocks
   stop between bursts of I/O. The card stays selected and retains bus power.
 - **Randomness** (`kernel/protection/jitter_entropy.c`): jitterentropy seeds an
   HMAC_DRBG. It times with the CPU's cycle counter (PMCCNTR): on the 19.2 MHz

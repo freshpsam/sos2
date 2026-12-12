@@ -13,12 +13,11 @@ BIOS PC starts too (make x86-run); never accesses a disk. Writes to
                     storage policy, which that command line lifts for a data
                     disk
   sos2-x86-data.img that data disk: a GPT with x64's sos2-data partition
-                    alone, which the kernel formats at its first start and
-                    keeps the apps and data in (boards/pc/ata.c): v86's "Hard
+                    alone, provisioned with the apps and data roots and expanded
+                    on first boot (boards/pc/ata.c): v86's "Hard
                     disk image", 194 MiB, under the 256 MiB v86 keeps in
                     memory, so that it can hand the disk back
---apps-dir writes the bundle's apps as x86 packages with their index.txt,
---install-dir what tools/publish_pages.py publishes: the bzImage, the
+--install-dir writes the system artifacts for tools/publish_pages.py: the bzImage, the
 initrd, the data disk xz-compressed and install.json. There is no system
 update: a release is new files for the page. docs/x86.md says how to start
 them."""
@@ -30,12 +29,14 @@ import struct
 import sys
 
 import package_pc
-import package_redmi2 as resources
-from package_redmi2 import PackagingError
+from host_tools import write_outputs
+from runtime_bundle import ELF_X86, PackagingError, static_executable
+from system_image import fresh_userdata
+from targets import TARGETS
 
 SECTOR = package_pc.SECTOR
 # The data disk: x64's sos2-data partition, 1 MiB in.
-DATA_DISK_SIZE = package_pc.DATA_SIZE + 2 * package_pc.MIB
+DATA_DISK_SIZE = 194 * package_pc.MIB
 COMMAND_LINE = b'sos2.storage=installed'
 PT_LOAD = 1
 # arch/x86/linux_boot.S: the Linux boot protocol's fields, and its own.
@@ -102,11 +103,14 @@ def bzimage(setup, kernel):
     return bytes(setup) + image
 
 
-def data_disk(release):
-    """The empty data disk, as {offset: bytes}."""
-    return package_pc.gpt(DATA_DISK_SIZE // SECTOR, [
-        (package_pc.DATA_TYPE, package_pc.release_guid(release, 'v86-data'), package_pc.MIB,
-         package_pc.DATA_SIZE, 'sos2-data')], package_pc.release_guid(release, 'v86-disk'))
+def data_disk(release, userdata, size=DATA_DISK_SIZE):
+    """A data-only GPT disk containing the same provisioned littlefs as the stick."""
+    start = package_pc.MIB
+    regions = package_pc.gpt(size // SECTOR, [
+        (package_pc.DATA_TYPE, package_pc.release_guid(release, 'v86-data'), start,
+         package_pc.data_size(size, start), 'sos2-data')], package_pc.release_guid(release, 'v86-disk'))
+    regions[start] = userdata
+    return regions
 
 
 def install_files(release, image, ramdisk, disk):
@@ -114,7 +118,7 @@ def install_files(release, image, ramdisk, disk):
     data disk xz-compressed (a few KiB) and install.json."""
     outputs = {NAMES[0]: image, NAMES[1]: ramdisk, f'{NAMES[2]}.xz': lzma.compress(disk, preset=6)}
     outputs['install.json'] = package_pc.manifest_file(
-        release, 'x86', outputs,
+        release, TARGETS['x86'].board, outputs,
         f'it starts in a web browser: under Setup on https://copy.sh/v86/, give {NAMES[0]} as the kernel image '
         f'(bzImage), {NAMES[1]} as the initrd and, to keep apps and data, {NAMES[2]}, uncompressed, as the hard '
         'disk image; set the memory to 2048 MB and turn ACPI on. Before leaving, save the disk with Get hard '
@@ -131,24 +135,25 @@ def main(argv=None):
     parser.add_argument('--resources', type=Path, required=True, help="x86's native-web.bundle")
     parser.add_argument('--release', required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
-    parser.add_argument('--apps-dir', type=Path, help='write the app packages and index.txt here')
+    parser.add_argument('--disk-mib', type=int, default=DATA_DISK_SIZE // package_pc.MIB,
+                        help='local IDE disk capacity in MiB')
     parser.add_argument('--install-dir', type=Path, help='write the release for make publish here')
     args = parser.parse_args(argv)
     try:
         kernel = args.kernel.read_bytes()
-        resources.static_executable(kernel, resources.ELF_X86, 'the kernel', 'run make x86')
+        static_executable(kernel, ELF_X86, 'the kernel', 'run make x86')
         image = bzimage(args.setup.read_bytes(), kernel)
-        ramdisk, packages = package_pc.pc_resources(args.resources.read_bytes(), args.release, 'x86')
-        disk = data_disk(args.release)
+        ramdisk = package_pc.pc_resources(args.resources.read_bytes(), args.release, 'x86')
+        userdata = fresh_userdata()
+        size = args.disk_mib * package_pc.MIB
+        disk = data_disk(args.release, userdata, size)
         args.output_dir.mkdir(parents=True, exist_ok=True)
-        resources.write_outputs([(args.output_dir / NAMES[0], image), (args.output_dir / NAMES[1], ramdisk)])
-        package_pc.write_stick(args.output_dir / NAMES[2], disk, DATA_DISK_SIZE)
+        write_outputs([(args.output_dir / NAMES[0], image), (args.output_dir / NAMES[1], ramdisk)])
+        package_pc.write_stick(args.output_dir / NAMES[2], disk, size)
         if args.install_dir:
-            outputs = install_files(args.release, image, ramdisk, package_pc.disk_bytes(disk, DATA_DISK_SIZE))
+            outputs = install_files(args.release, image, ramdisk, package_pc.disk_bytes(data_disk(args.release, userdata), DATA_DISK_SIZE))
             args.install_dir.mkdir(parents=True, exist_ok=True)
-            resources.write_outputs([(args.install_dir / name, data) for name, data in outputs.items()])
-        if args.apps_dir:
-            package_pc.write_apps(args.apps_dir, packages)
+            write_outputs([(args.install_dir / name, data) for name, data in outputs.items()])
     except (OSError, PackagingError) as error:
         sys.exit(f'package_v86: {error}')
     print('bzImage, initrd and data disk:', *(args.output_dir / name for name in NAMES))

@@ -1,3 +1,4 @@
+#define _FILE_OFFSET_BITS 64
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,8 +8,7 @@
 #include "lfs.h"
 
 /* Creates a NEW regular image holding one littlefs volume with the SOS2
- * layout (/settings, /profiles). Never formats an existing path or device;
- * nor does the kernel format such a disk when it does not mount. */
+ * layout, including the marker and the apps and data roots. Refuse to replace an existing image or device. */
 static int read_blocks(const struct lfs_config *c, lfs_block_t block, lfs_off_t off, void *data,
                        lfs_size_t size) {
     FILE *file = c->context;
@@ -37,13 +37,17 @@ static int sync_blocks(const struct lfs_config *c) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--userdata")) {
+        ++argv;
+        --argc;
+    }
     if (argc != 3) {
-        fprintf(stderr, "usage: mkfs NEW_IMAGE SIZE_MIB (2..1024)\n");
+        fprintf(stderr, "usage: mkfs [--userdata] NEW_IMAGE SIZE_MIB\n");
         return 2;
     }
     char *end;
     unsigned long mib = strtoul(argv[2], &end, 10);
-    if (*end || mib < 2 || mib > 1024) {
+    if (*end || mib < 2 || mib > USERDATA_MAX_MIB) {
         fprintf(stderr, "invalid size\n");
         return 2;
     }
@@ -52,7 +56,7 @@ int main(int argc, char **argv) {
         perror("create new image (existing files are never replaced)");
         return 1;
     }
-    unsigned bytes = (unsigned)mib * 1024 * 1024;
+    off_t bytes = (off_t)mib * 1024 * 1024;
     bool ok = ftruncate(fileno(f), bytes) == 0;
     unsigned char read_cache[512], write_cache[512], lookahead[128];
     lfs_t fs;
@@ -65,6 +69,7 @@ int main(int argc, char **argv) {
                                 .prog_size = 512,
                                 .block_size = 4096,
                                 .block_count = bytes / 4096,
+                                .file_max = USERDATA_FILE_MAX,
                                 .block_cycles = -1,
                                 .cache_size = 512,
                                 .lookahead_size = 128,
@@ -73,7 +78,9 @@ int main(int argc, char **argv) {
                                 .lookahead_buffer = lookahead};
     if (ok) ok = lfs_format(&fs, &config) == 0 && lfs_mount(&fs, &config) == 0;
     if (ok) {
-        ok = lfs_mkdir(&fs, "/settings") == 0 && lfs_mkdir(&fs, "/profiles") == 0;
+        ok = !lfs_mkdir(&fs, "/apps") && !lfs_mkdir(&fs, "/data") &&
+             !lfs_mkdir(&fs, "/data/settings") && !lfs_mkdir(&fs, "/data/profiles") &&
+             !lfs_setattr(&fs, "/", USERDATA_LAYOUT_ATTR, USERDATA_LAYOUT, USERDATA_LAYOUT_BYTES);
         if (lfs_unmount(&fs)) ok = false;
     }
     if (fclose(f)) ok = false;

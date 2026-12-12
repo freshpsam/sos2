@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Install the browser's local website on an existing native disk.
 
-Every page shares the browser profile (/profiles/browser); its local website,
+Every page shares the browser profile (/data/profiles/browser); its local website,
 https://www.sos2.local/, is /data/www. Existing files are preserved unless
 --replace is given. With --stick, the disk is a PC's stick image
-(tools/package_pc.py) whose data volume SOS2 has formatted at its first
-start: the volume in its sos2-data partition after the app store
+(tools/package_pc.py) whose sos2-data partition holds a provisioned
+littlefs volume
 (include/system_store.h).
 """
 import argparse

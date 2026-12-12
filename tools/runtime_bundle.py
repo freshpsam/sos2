@@ -4,6 +4,52 @@ import struct
 import tempfile
 
 
+class PackagingError(ValueError):
+    """Invalid or incompatible input; no image should be produced."""
+
+
+# Programs by architecture: ELF class, ARM's (40), AArch64's (183), x64's
+# (62) or x86's (3) machine.
+ELF_ARM32 = (1, 40)
+ELF_ARM64 = (2, 183)
+ELF_X64 = (2, 62)
+ELF_X86 = (1, 3)
+ELF = {'arm32': ELF_ARM32, 'arm64': ELF_ARM64, 'x64': ELF_X64, 'x86': ELF_X86}
+ELF_NAMES = {ELF_ARM32: "ARM32", ELF_ARM64: "AArch64", ELF_X64: "x64", ELF_X86: "x86"}
+
+
+def static_executable(program, elf, what, hint):
+    """Raise unless program is a static executable for elf's architecture,
+    without a dynamic loader; what names it and hint says how to build it."""
+    name, wide = ELF_NAMES[elf], elf[0] == 2
+    if (len(program) < 64 or program[:4] != b"\x7fELF" or tuple(program[4:7]) != (elf[0], 1, 1) or
+            struct.unpack_from("<HH", program, 16) != (2, elf[1])):
+        raise PackagingError(f"{what} is not an {name} executable; {hint}")
+    phoff, = struct.unpack_from("<Q" if wide else "<I", program, 32 if wide else 28)
+    size, count = struct.unpack_from("<HH", program, 54 if wide else 42)
+    if size != (56 if wide else 32) or not count or phoff + count * size > len(program) or any(
+            struct.unpack_from("<I", program, phoff + i * size)[0] in (2, 3) for i in range(count)):
+        raise PackagingError(f"{what} must be static {name}, without a dynamic loader")
+
+
+def bundle_files(data):
+    """A SORB's files by name, checked as the kernel checks them."""
+    if len(data)<16 or len(data)>256*1024*1024:
+        raise PackagingError('native resource bundle size is invalid')
+    magic,version,size,count=struct.unpack_from('<4I',data)
+    if magic!=0x42524f53 or version!=1 or size!=len(data) or not 1<=count<=128 or 16+count*136>size:
+        raise PackagingError('invalid native SORB resource bundle')
+    files={}
+    for i in range(count):
+        name,offset,length=struct.unpack_from('<128sII',data,16+i*136)
+        if b'\0' not in name or not name.startswith(b'/') or offset<16+count*136 or offset>size or length>size-offset:
+            raise PackagingError('invalid native resource entry')
+        name=name.split(b'\0',1)[0]
+        if name in files:raise PackagingError('duplicate native resource entry')
+        files[name]=data[offset:offset+length]
+    return files
+
+
 def code_offset(program):
     """The file offset of an ELF executable's one read-only segment (32- or
     64-bit), or None."""

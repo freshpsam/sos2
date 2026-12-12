@@ -20,7 +20,8 @@ bool pc_network_init(const struct platform_devices *d, struct net_device *device
     return ne2k_init(d, device);
 }
 
-bool pc_audio_init(struct audio_device *device) {
+bool board_audio_init(const struct platform_devices *d, struct audio_device *device) {
+    (void)d;
     (void)device;
     return false;
 }

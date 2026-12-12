@@ -14,7 +14,8 @@
 #define DISPLAY_COLUMNS(width, height) \
     (((uint64_t)(width) * SCREEN_HEIGHT * 2 + (height)) / (2 * (uint64_t)(height)))
 uint32_t display_screen_width(uint32_t width, uint32_t height);
-/* Select the available QEMU display. Phone scanout is supplied by its loader. */
+/* Adopt the loader's screen on boards that supply one. */
+bool display_loader_framebuffer(const struct platform_devices *, struct framebuffer *);
 bool display_init(const struct platform_devices *, struct framebuffer *);
 void display_poll(void);
 /* A panic's: its message, drawn, shown. */

@@ -205,7 +205,7 @@
 #define USER_MEMORY_ALIGN_MAX   18u
 
 /* Files. A handle has no offset: reads and writes name theirs, and
- * USER_FILE_END as a write's appends. A file holds 32 MiB at most. */
+ * USER_FILE_END as a write's appends. File sizes fit a signed 32-bit result. */
 #define USER_FILE_HANDLE_MAX 64u
 #define USER_FILE_IO_MAX     65536u /* bytes a read or a write */
 #define USER_FILE_READ       1u
@@ -547,9 +547,8 @@ struct user_gpu_adreno_wait {
  * start a file, a device's system update (sos2-redmi2.update and the others)
  * or an app's .sos2app, WRITE the bytes after them in order, at most
  * USER_UPDATE_WRITE_MAX at a time, and FINISH, called until it stops
- * returning USER_EAGAIN, checks the file and installs it. Only a device
- * started from its installed system installs, and INFO says so with
- * USER_UPDATE_INSTALLS: elsewhere BEGIN and REMOVE return USER_ENODEV. APPS
+ * returning USER_EAGAIN, checks the file and installs it. A mounted SOS2 userdata volume enables app installs, reported by
+ * USER_UPDATE_INSTALLS. System updates also require boot and cache regions. APPS
  * fills an array of struct user_update_app and returns how many it filled;
  * REMOVE removes the installed app whose id address holds (size 16). CANCEL
  * drops the caller's unfinished file, as when its download failed, and
@@ -595,16 +594,17 @@ struct user_gpu_adreno_wait {
 /* The ABI native apps are built for (include/app_store.h): the kernel starts
  * only apps built for its own. Raise it when a change breaks programs built
  * before it. arm64's carries EM_AARCH64 (183) above it, x64's EM_X86_64 (62)
- * and x86's EM_386 (3), so no two match. tools/package_redmi2.py reads them
- * from these defines. */
+ * and x86's EM_386 (3), so no two match. tools/app_package.py uses this
+ * revision and the ELF machine of the target. */
+#define USER_ABI_REVISION 5
 #ifdef __aarch64__
-#define USER_ABI_VERSION ((183u << 16) | 5)
+#define USER_ABI_VERSION ((183u << 16) | USER_ABI_REVISION)
 #elif defined(__x86_64__)
-#define USER_ABI_VERSION ((62u << 16) | 5)
+#define USER_ABI_VERSION ((62u << 16) | USER_ABI_REVISION)
 #elif defined(__i386__)
-#define USER_ABI_VERSION ((3u << 16) | 5)
+#define USER_ABI_VERSION ((3u << 16) | USER_ABI_REVISION)
 #else
-#define USER_ABI_VERSION 5
+#define USER_ABI_VERSION USER_ABI_REVISION
 #endif
 
 struct user_update_info {

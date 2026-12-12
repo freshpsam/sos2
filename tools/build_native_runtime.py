@@ -2,13 +2,15 @@
 """Rebuild portable C/C++ libraries for the native SOS2 ABI of the target
 architecture (tools/arch.py).
 
-Only fetch accesses the network. Linux target libraries are never searched.
+Only the fetch commands access the network. Linux target libraries are never searched.
 """
 import argparse
 from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -28,7 +30,7 @@ FLAGS=' '.join(['-O2','-g',*CPU,'-D__DYNAMIC_REENT__','-ffunction-sections','-fd
 LOCK=ROOT/'tools/browser/native-runtime.lock.json'
 # libgcc, then where the distro's GCC builds (tools/system_tools.py) SOS2's
 # unwinder (unwind()), which ARM32's bare-metal libgcc holds itself.
-LIBGCC=['-lgcc'] if arch.ARCH=='arm32' else ['-lgcc','-lgcc_eh']
+LIBGCC=arch.LIBGCC
 
 
 def records(): return json.loads(LOCK.read_text())['sources']
@@ -48,9 +50,11 @@ def preserve_headers():
                 os.utime(path,ns=(info.st_atime_ns,info.st_mtime_ns))
 
 
-def sources(fetch=False):
-    """Download the pinned archives, or extract each one's tree once."""
+def sources(*names, fetch=False):
+    """Prepare the named sources, or all pinned archives when no names are given."""
     for record in records():
+        if names and record['name'] not in names:
+            continue
         path=DOWNLOADS/record['url'].rsplit('/',1)[1]
         if fetch: download(record['url'],path,record['sha256'])
         else: source_tree(path,BASE/'src'/record.get('directory',path.name.removesuffix('.tar.gz').removesuffix('.tar.xz')),record['sha256'])
@@ -62,7 +66,7 @@ def run(command,directory,label,env=None):
 
 
 def newlib(jobs):
-    sources()
+    sources('newlib')
     build=BASE/'newlib-build'; source=BASE/'src/newlib-4.6.0.20260123'
     options=[str(source/'configure'),'--target='+arch.TRIPLE,'--prefix='+str(INSTALL),
         '--disable-multilib','--disable-nls','--disable-newlib-supplied-syscalls',
@@ -152,6 +156,28 @@ def meson_setup(build,source,cross,options,run,*inputs):
     return meson
 
 
+def program_sources(directory):
+    sources = sorted(directory.rglob('*.c'))
+    if not sources:
+        raise RuntimeError(f'{directory}: no C sources')
+    return sources
+
+
+def build_program(directory, out, libraries, *, includes=()):
+    """Link an SDK C program and return the stripped ELF path."""
+    for library in [*libraries, 'graphics']:
+        if not re.fullmatch(r'[a-z0-9_]+', library) or not (SYSROOT/'lib'/f'lib{library}.a').is_file():
+            raise RuntimeError(f'{directory}: SDK library {library!r} is unavailable for {arch.ARCH}')
+    out.mkdir(parents=True, exist_ok=True)
+    linked, stripped = out/'program.elf', out/'program'
+    subprocess.run([arch.tool('gcc'), *sdk_flags(), '-Wall', '-Wextra', '-Werror',
+                    *[f'-I{path}' for path in includes], *program_sources(directory), '-o', linked, *link_flags(),
+                    *[f'-l{library}' for library in libraries], '-lgraphics', *link_libraries()],
+                   cwd=ROOT, check=True)
+    subprocess.run([arch.tool('strip'), '--strip-unneeded', '-o', stripped, linked], check=True)
+    return stripped
+
+
 def sdk():
     if not (SYSROOT/'lib/libc.a').exists(): raise RuntimeError('Build native Newlib first')
     build=BASE/'sdk';build.mkdir(parents=True,exist_ok=True)
@@ -164,19 +190,45 @@ def sdk():
     # and every program links all of libsos2.
     archive=build/'libsos2.a';archive.unlink(missing_ok=True)
     run([arch.tool('ar'),'rcs',str(archive),*objects],build,'sdk-archive')
-    terminal()
+    sdk_library('terminal', ROOT/'sdk/terminal/terminal.c')
+    sdk_library('graphics', ROOT/'kernel/graphics.c')
 
 
-def terminal():
-    """libterminal: sdk/terminal, for the programs that ask for it (apps by
-    app.json's "libraries"). They bring the drawing code it calls,
-    kernel/graphics.c."""
-    build=BASE/'sdk';build.mkdir(parents=True,exist_ok=True)
-    output=build/'terminal.c.o'
-    run([arch.tool('gcc'),*sdk_flags(),'-Wall','-Wextra','-Werror','-c',str(ROOT/'sdk/terminal/terminal.c'),'-o',str(output)],
-        build,'sdk-terminal.c')
-    archive=SYSROOT/'lib/libterminal.a';archive.unlink(missing_ok=True)
-    run([arch.tool('ar'),'rcs',str(archive),str(output)],build,'sdk-terminal-archive')
+def sdk_library(name, source):
+    """Compile shared user-space support once for all programs using this SDK."""
+    build = BASE/'sdk'
+    output = build/(name+'.o')
+    run([arch.tool('gcc'), *sdk_flags(), '-Wall', '-Wextra', '-Werror', '-c', str(source),
+         '-o', str(output)], build, 'sdk-'+name)
+    archive = SYSROOT/'lib'/f'lib{name}.a'
+    archive.unlink(missing_ok=True)
+    run([arch.tool('ar'), 'rcs', str(archive), str(output)], build, 'sdk-'+name+'-archive')
+
+
+def prepare_c_sdk(jobs):
+    """Prepare the selected compiler's SDK once, including across concurrent app builds."""
+    build = BASE/'sdk'
+    build.mkdir(parents=True, exist_ok=True)
+    stamp = build/'.c-sdk-ready'
+    compiler = arch.tool('gcc') + '\n'
+    inputs = [Path(__file__), arch.SETTINGS, ROOT/'tools/arch.py', ROOT/'tools/system_tools.py', LOCK, ROOT/'kernel/graphics.c',
+              ROOT/'include/gfx.h', ROOT/'include/graphics.h', ROOT/'include/user_abi.h']
+    for directory in ('include', 'runtime', 'terminal'):
+        inputs.extend(path for path in (ROOT/'sdk'/directory).rglob('*') if path.is_file())
+    libraries = [build/'libsos2.a', *(SYSROOT/'lib'/name for name in ('libc.a', 'libterminal.a', 'libgraphics.a'))]
+    if arch.ARCH != 'arm32':
+        libraries.append(SYSROOT/'lib/libgcc_eh.a')
+    with (build/'.c-sdk.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if stamp.is_file() and stamp.read_text() == compiler and all(lib.is_file() for lib in libraries):
+            ready = stamp.stat().st_mtime_ns
+            if all(path.stat().st_mtime_ns <= ready for path in inputs):
+                return
+        stamp.unlink(missing_ok=True)
+        newlib(jobs)
+        sdk()
+        unwind()
+        stamp.write_text(compiler)
 
 
 def unwind():
@@ -187,7 +239,7 @@ def unwind():
     serialises lookups), shadows it from the sysroot. ARM32's toolchain
     unwinds with its own EHABI library."""
     if arch.ARCH=='arm32': return
-    sources()
+    sources('gcc')
     source=BASE/'src/gcc-14.2.0';build=BASE/'unwind';include=build/'include'
     include.mkdir(parents=True,exist_ok=True)
     # What a GCC build generates for libgcc, cut to what the unwinder reads;
@@ -218,7 +270,7 @@ def unwind():
 
 
 def libstdcxx(jobs):
-    sources()
+    sources('gcc')
     source=BASE/'src/gcc-14.2.0';build=BASE/'libstdcxx-build'
     # The installed bare-metal compiler reports "single". Select the upstream
     # POSIX gthread implementation explicitly for our native pthread library.
@@ -366,7 +418,7 @@ def trim_icu_data():
 
 
 def icu(jobs):
-    sources();source=BASE/'src/icu/source';host=BASE/'icu-host';build=BASE/'icu-build'
+    sources('icu');source=BASE/'src/icu/source';host=BASE/'icu-host';build=BASE/'icu-build'
     copy_if_changed(ROOT/'tools/browser/icu-sos2.mk',source/'config/mh-sos2')
     common=['--disable-shared','--enable-static','--disable-tests','--disable-samples','--disable-extras','--disable-dyload']
     if not (host/'config.status').exists():
@@ -398,12 +450,16 @@ def icu(jobs):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command',choices=('fetch','newlib','sdk','unwind','libstdcxx','icu'))
+    parser.add_argument('command',choices=('fetch','sdk-fetch','c-sdk','newlib','sdk','unwind','libstdcxx','icu'))
     parser.add_argument('-j','--jobs',type=int,default=8)
     args=parser.parse_args()
     if args.jobs<1: parser.error('jobs must be positive')
     try:
         if args.command=='fetch': sources(fetch=True)
+        elif args.command=='sdk-fetch':
+            names = ['newlib'] if arch.ARCH == 'arm32' else ['newlib', 'gcc']
+            sources(*names, fetch=True)
+        elif args.command=='c-sdk': prepare_c_sdk(args.jobs)
         elif args.command=='newlib': newlib(args.jobs)
         elif args.command=='sdk': sdk()
         elif args.command=='unwind': unwind()

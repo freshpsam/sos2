@@ -160,7 +160,4 @@ const char *gta7lite_connsys_start(void (*yield)(void));
 /* Its supplies (pmic.c): VCN18 and VCN33, then VCN28 for its crystal. */
 bool gta7lite_connsys_supplies(void);
 bool gta7lite_connsys_crystal_supply(void);
-/* The radio of the shared Wi-Fi device (wifi.c, include/wifi_device.h). */
-struct net_device;
-void gta7lite_wifi_init(struct net_device *);
 #endif

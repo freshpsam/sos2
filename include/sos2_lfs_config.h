@@ -18,7 +18,8 @@
 #endif
 #define LFS_NO_MALLOC
 #define LFS_NAME_MAX 127
-#define LFS_FILE_MAX (32u * 1024 * 1024)
+#include "userdata.h"
+#define LFS_FILE_MAX USERDATA_FILE_MAX
 #define LFS_TRACE(...)
 #define LFS_DEBUG(...)
 #define LFS_WARN(...)

@@ -18,8 +18,9 @@ page on SOS2's own kernel, with no Linux.
   status beside it, an address field, the open pages as cards,
   the system programs **FILER** and **UPDATER** above a dock with the apps,
   and a touch keyboard.
-- **FILER** opens the file explorer and text editor, which sees the whole
-  file system.
+- **FILER** opens the file explorer and text editor. Its header shows free
+  space and total capacity for the current volume. At the root, both
+  figures come from the data volume.
 - VNC starts automatically. To connect from the same network, use the
   address and the password on the **WI-FI** screen. An installed device
   keeps its password across restarts. Tap the password to turn VNC off. [Remote desktop](docs/architecture.md#remote-desktop).
@@ -59,24 +60,32 @@ package).
 ```sh
 make           # the QEMU kernel and filesystem tools
 make fetch     # download the engine's pinned sources and the Adreno firmware
-make engine    # build the runtime, WebKit, the updater, Filer, the apps and the bundle
+make engine    # build the runtime, WebKit, Updater, Filer and system bundle
+make apps      # build native app packages and the catalog for ARCH
 make run       # start the desktop in QEMU, its data in RAM
-make redmi2    # the Redmi 2's boot.img, installed system and apps
-make nexus5    # the Nexus 5's boot.img, installed system and apps
+make redmi2    # the Redmi 2's boot.img, installed system
+make nexus5    # the Nexus 5's boot.img, installed system
 make gta7lite  # the Galaxy Tab A7 Lite's boot.img and installed system
-make x64       # a PC's USB stick, installed system and apps
-make x86       # the 32-bit system for the v86 emulator: bzImage, initrd, data disk, apps
+make x64       # a PC's USB stick, installed system
+make x86       # the 32-bit system for the v86 emulator: bzImage, initrd, data disk
 make x64-run   # start the x64 stick on QEMU's PC (x86-run: make x86's, on its BIOS PC)
-make publish   # push the built releases and apps to the gh-pages branch
+make publish   # publish built system releases to gh-pages
+make publish-apps ARCH=arm32 APP=calculator   # publish just this package and its catalog entry
 make help      # every target and option
 make clean     # delete build/, downloads and QEMU disks included
 ```
 
-Only `make fetch` and `make wpt-fetch` download, and no target touches a
+To add a native app, create `apps/<id>/` and run `make apps ARCH=arm32 APP=<id>`.
+The SDK produces an installable package for the running system's ABI.
+See [Building and installing apps](docs/manual.md#building-and-installing).
+
+The download targets are `make fetch`, `make sdk-fetch` and `make wpt-fetch`. No target touches a
 phone or tablet.
 `ARCH=arm64` or `x64` picks QEMU's system; device targets set it
 themselves (`make ARCH=x86 engine` builds x86's engine). `STORAGE=persistent` keeps data (on a QEMU disk image, or a PC's
-stick), and `RUN_ARGS` passes options such as `--cpus 1` to
+stick). New QEMU disks and x64 USB images default to 4 GiB. Set `DISK_MIB`
+to size a new disk for its medium. The x86/v86 image defaults to 194 MiB.
+`RUN_ARGS` passes options such as `--cpus 1` to
 `tools/run_qemu.py`.
 
 ## Source map
@@ -97,10 +106,11 @@ stick), and `RUN_ARGS` passes options such as `--cpus 1` to
 | `tools` | build, launch, packaging and publishing scripts |
 | `third_party` | vendored libraries and trust data, with their licenses; device firmware, with its source |
 
-A board's directory is on the include path only for its own build. Shared
-code includes board headers inside `#ifdef SOS2_BOARD_*`, and tests the kind
-of board with `tools/build.mk`'s family macros: `SOS2_DEVICE`, `SOS2_PHONE`,
-`SOS2_LOADER_FRAMEBUFFER` and `SOS2_CPU_SLEEP`.
+Each kernel links its board's drivers. ARM boards supply their hardware maps
+and clock operations through `include/arm_machine.h`. Desktop services use the
+peripherals supplied through `include/board_drivers.h`. Boot and CPU code uses
+the family flags `SOS2_DEVICE`, `SOS2_PHONE` and `SOS2_CPU_SLEEP` where the
+firmware or instruction set requires them.
 
 ## Documentation
 

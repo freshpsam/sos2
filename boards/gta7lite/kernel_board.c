@@ -1,4 +1,6 @@
 #include "kernel_board.h"
+#include "board_drivers.h"
+#include "fastboot.h"
 #include "platform.h"
 #include "audio.h"
 #include "display.h"
@@ -150,3 +152,28 @@ void board_standby_sleep(void) {
     arm_smp_standby_poll();
     cpu_sleep_us(BOARD_STANDBY_POLL_US);
 }
+
+static void panic_recovery(uint32_t affinity, uint32_t frequency) {
+    /* LK leaves the watchdog running, and its reset would take the message.
+     * On CPU 0 the USB link stays up, started now if it was not yet, and
+     * taken back from a USB device's host: the computer can restart the
+     * tablet, or flash a fixed system. */
+    if (!affinity) gta7lite_usb_reclaim();
+    bool usb = !affinity && !gta7lite_usb_init();
+    if (usb) {
+        fastboot_panic();
+        gta7lite_usb_connect();
+    }
+    for (;;) {
+        gta7lite_watchdog_feed();
+        if (usb) gta7lite_usb_poll();
+        for (uint64_t at = arch_counter(); arch_counter() - at < frequency / 1000;) { }
+    }
+}
+
+const struct board_drivers board_drivers = {
+    .display_init = display_loader_framebuffer,
+    .battery_read = gta7lite_battery_read, .battery_cell = &gta7lite_battery_cell,
+    .download_available = gta7lite_download_mode_available, .download_mode = gta7lite_download_mode,
+    .watchdog_feed = gta7lite_watchdog_feed, .panic_recovery = panic_recovery,
+};

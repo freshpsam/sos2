@@ -1,4 +1,7 @@
 #include "kernel_board.h"
+#include "board_drivers.h"
+#include "net_device.h"
+#include "wifi_setup.h"
 #include "platform.h"
 #include "display.h"
 #include "machine.h"
@@ -49,6 +52,11 @@ void board_handoff(struct platform_devices *d, uintptr_t dtb_address, struct fra
     cursor_init(screen, 1, 1);
     pci_scan(d);
     pc_devices_handoff(d, &monitor);
+}
+
+void board_network_init(const struct platform_devices *d, struct net_device *out) {
+    (void)pc_network_init(d, out);
+    wifi_setup_init(0, 0);
 }
 
 void board_before_pages(const struct platform_devices *d) { (void)d; }
@@ -111,3 +119,5 @@ void board_standby_step(struct pointer_event *scratch) {
 }
 
 void board_standby_sleep(void) { cpu_sleep_us(BOARD_STANDBY_POLL_US); }
+
+const struct board_drivers board_drivers = {.display_init = display_loader_framebuffer};

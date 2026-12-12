@@ -7,6 +7,7 @@
 #include "runtime_files.h"
 #include "apps.h"
 #include "app_store.h"
+#include "userdata_apps.h"
 #include "system_clock.h"
 #include "battery.h"
 #include "fs.h"
@@ -266,16 +267,12 @@ static bool spawn(struct process *p, uint32_t pid, const struct app *app) {
         fs_space_close(&p->files);
         return false;
     }
-    /* An installed app's program comes from the app store, checked against
-     * its SHA-256, into pages released once it is loaded. */
+    /* Installed programs are verified and loaded directly from userdata. */
     user_ptr entry;
     uint32_t size = program ? program->size : 0;
     const void *image = program ? runtime_file_data(program) : 0;
-    unsigned char *read = 0;
-    unsigned read_pages = 0;
-    if (!program && !app_store_program(app, &read, &read_pages, &image, &size)) goto failed;
-    bool loaded = elf_load(&p->space, image, size, app ? ELF_APP : ELF_ENGINE, &entry);
-    if (read) vm_cpu_free(read, read_pages);
+    bool loaded = program ? elf_load(&p->space, image, size, app ? ELF_APP : ELF_ENGINE, &entry)
+                          : userdata_app_launch(app, &p->space, &entry);
     if (!loaded) goto failed;
     const struct runtime_file *library = runtime_file_find(gl_library);
     /* The library's entry is its header (sdk/runtime/library.h). */
@@ -342,6 +339,8 @@ bool process_init(struct platform_devices *devices, uintptr_t dtb) {
     smp_init(devices);
     boot_progress_report(BOOT_STORAGE, 0, 0);
     fs_init(devices);
+    app_store_load();
+    page_host_redraw();
     boot_progress_report(BOOT_SECURITY, 0, 0);
     random_ready = entropy_init(devices);
     boot_progress_report(BOOT_NETWORK, 0, 0);
@@ -1025,9 +1024,6 @@ static void service_work(void *argument) {
     if (p->parked) return;
     remove_process(p);
     unsigned held = gpu_client_kept_pages() + network_held_pages();
-#ifdef SOS2_BOARD_GTA7LITE
-    held += system_update_boot_held_pages(); /* a fastboot download, no process's */
-#endif
     if (!processes && pages_available() + held != baseline_pages) panic("process page leak");
 }
 

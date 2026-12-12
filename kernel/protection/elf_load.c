@@ -18,13 +18,13 @@ static struct share {
 } shares[VM_SHARED_BLOCKS];
 
 static bool share_segments(unsigned block, const void *image, size_t size,
-                           const struct program_header *headers, unsigned count) {
+                           const elf_program_header *headers, unsigned count) {
     struct share *share = &shares[block];
     if (vm_shared_active(block)) return share->image == image && share->size == size;
     unsigned pages = 0, segments = 0;
-    const struct program_header *only = 0;
+    const elf_program_header *only = 0;
     for (unsigned i = 0; i < count; ++i) {
-        const struct program_header *p = &headers[i];
+        const elf_program_header *p = &headers[i];
         if (p->type != 1 || (p->flags & 2)) continue;
         share->first[i] = pages;
         pages += (p->memsz + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -41,7 +41,7 @@ static bool share_segments(unsigned block, const void *image, size_t size,
     unsigned char *data = vm_shared_create(block, pages);
     if (!data) return false; /* No contiguous block: load private copies. */
     for (unsigned i = 0; i < count; ++i) {
-        const struct program_header *p = &headers[i];
+        const elf_program_header *p = &headers[i];
         if (p->type != 1 || (p->flags & 2)) continue;
         /* The block is zeroed; copy file bytes in 64 KiB steps between polls. */
         for (user_ptr offset = 0; offset < p->filesz; offset += 0x10000) {
@@ -58,13 +58,18 @@ static bool share_segments(unsigned block, const void *image, size_t size,
     return true;
 }
 
-static bool load_segments(struct vm_space *space, const void *image, size_t size,
-                          const struct program_header *headers, unsigned count,
+static bool memory_read(const void *image, size_t offset, void *out, size_t size) {
+    memcpy(out, (const unsigned char *)image + offset, size);
+    return true;
+}
+
+static bool load_segments(struct vm_space *space, const void *image, elf_reader read, size_t size,
+                          const elf_program_header *headers, unsigned count,
                           enum elf_kind kind) {
     unsigned block = kind == ELF_LIBRARY ? VM_SHARED_LIBRARY : VM_SHARED_ENGINE;
     bool share = kind != ELF_APP && share_segments(block, image, size, headers, count);
     for (unsigned i = 0; i < count; ++i) {
-        const struct program_header *p = &headers[i];
+        const elf_program_header *p = &headers[i];
         if (p->type != 1) continue;
         unsigned permissions =
             VM_READ | ((p->flags & 2) ? VM_WRITE : 0) | ((p->flags & 1) ? VM_EXEC : 0);
@@ -99,8 +104,9 @@ static bool load_segments(struct vm_space *space, const void *image, size_t size
             if (offset < p->filesz) {
                 size_t n = p->filesz - offset;
                 if (n > PAGE_SIZE) n = PAGE_SIZE;
-                memcpy(vm_resolve(space, p->vaddr + offset, VM_READ),
-                       (const unsigned char *)image + p->offset + offset, n);
+                void *dest = vm_resolve(space, p->vaddr + offset, VM_READ);
+                if (!dest || !read(image, p->offset + offset, dest, n))
+                    return false;
             }
             if ((permissions & VM_EXEC) && !vm_protect(space, p->vaddr + offset, permissions))
                 return false;
@@ -115,21 +121,20 @@ static bool load_segments(struct vm_space *space, const void *image, size_t size
 
 /* The whole image, validated before any segment is allocated or copied:
  * its segments inside base to end. */
-static bool parse(const void *image, size_t size, struct elf_header *out,
-                  struct program_header headers[8], user_ptr base, user_ptr end) {
-    struct elf_header h;
-    if (!image || size < sizeof(h)) return false;
-    memcpy(&h, image, sizeof(h));
+static bool parse(const void *image, elf_reader read, size_t size, elf_header *out,
+                  elf_program_header headers[8], user_ptr base, user_ptr end) {
+    elf_header h;
+    if (!image || size < sizeof(h) || !read(image, 0, &h, sizeof(h))) return false;
     if (memcmp(h.ident, ELF_IDENT, 7) || h.type != 2 || h.machine != ELF_MACHINE ||
-        h.version != 1 || h.ehsize != sizeof(h) || h.phentsize != sizeof(struct program_header) ||
+        h.version != 1 || h.ehsize != sizeof(h) || h.phentsize != sizeof(elf_program_header) ||
         !h.phnum || h.phnum > 8 || h.phoff > size ||
-        h.phnum > (size - h.phoff) / sizeof(struct program_header) ||
+        h.phnum > (size - h.phoff) / sizeof(elf_program_header) ||
         !arch_user_entry_valid(h.entry))
         return false;
-    memcpy(headers, (const unsigned char *)image + h.phoff, h.phnum * sizeof(headers[0]));
+    if (!read(image, h.phoff, headers, h.phnum * sizeof(headers[0]))) return false;
     bool executable_entry = false;
     for (unsigned i = 0; i < h.phnum; ++i) {
-        const struct program_header *p = &headers[i];
+        const elf_program_header *p = &headers[i];
         if (p->type != 1) {
             if (p->type == 2 || p->type == 3) return false;
             continue;
@@ -142,7 +147,7 @@ static bool parse(const void *image, size_t size, struct elf_header *out,
             return false;
         user_ptr last = (p->vaddr + p->memsz + PAGE_SIZE - 1) & ~(user_ptr)(PAGE_SIZE - 1);
         for (unsigned j = 0; j < i; ++j) {
-            const struct program_header *q = &headers[j];
+            const elf_program_header *q = &headers[j];
             if (q->type == 1 && p->vaddr < q->vaddr + q->memsz && q->vaddr < last) return false;
         }
         if ((p->flags & 1) && h.entry >= p->vaddr && h.entry - p->vaddr < p->filesz)
@@ -153,20 +158,29 @@ static bool parse(const void *image, size_t size, struct elf_header *out,
 }
 
 bool elf_valid(const void *image, size_t size) {
-    struct elf_header h;
-    struct program_header headers[8];
-    return parse(image, size, &h, headers, USER_IMAGE_BASE, USER_IMAGE_END);
+    return elf_file_app(image, memory_read, size, 0, 0);
+}
+
+bool elf_file_app(const void *source, elf_reader read, size_t size, struct vm_space *space,
+                  user_ptr *entry) {
+    elf_header h;
+    elf_program_header headers[8];
+    if (!parse(source, read, size, &h, headers, USER_IMAGE_BASE, USER_IMAGE_END)) return false;
+    if (!space) return true;
+    if (!load_segments(space, source, read, size, headers, h.phnum, ELF_APP)) return false;
+    *entry = h.entry;
+    return true;
 }
 
 bool elf_load(struct vm_space *space, const void *image, size_t size, enum elf_kind kind,
               user_ptr *entry) {
-    struct elf_header h;
-    struct program_header headers[8];
+    elf_header h;
+    elf_program_header headers[8];
     bool library = kind == ELF_LIBRARY;
-    if (!parse(image, size, &h, headers, library ? USER_LIBRARY_BASE : USER_IMAGE_BASE,
+    if (!parse(image, memory_read, size, &h, headers, library ? USER_LIBRARY_BASE : USER_IMAGE_BASE,
                library ? USER_LIBRARY_END : USER_IMAGE_END))
         return false;
-    if (!load_segments(space, image, size, headers, h.phnum, kind)) {
+    if (!load_segments(space, image, memory_read, size, headers, h.phnum, kind)) {
         vm_shared_trim(); /* A block created here that nothing maps yet. */
         return false;
     }

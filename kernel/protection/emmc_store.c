@@ -1,7 +1,6 @@
 /* The eMMC store on the devices (include/emmc_store.h). Every transfer stays
  * inside its region, through the board's driver: reads several sectors at a
- * time where it can, and so writes to the data volume; the installed
- * system's writes go a sector at a time. A failure stops the card, and both
+ * time where it can, including whole littlefs blocks and Nexus 5 updates. A failure stops the card, and both
  * users, for the boot. */
 #include "emmc_store.h"
 #include "block.h"
@@ -38,15 +37,8 @@ static bool read_sectors(uint64_t sector, unsigned char *out, unsigned count) {
 bool block_init(const struct platform_devices *devices) {
     ready = false;
     partition = (struct disk_partition){0};
-    /* An installed system keeps its data volume in the cache partition after
-     * the app store (include/system_store.h), whatever other partitions say. */
     if (store_ready && emmc_card.serving()) {
-        uint64_t sectors = regions[SYSTEM_CACHE].sectors;
-        if (sectors <= SYSTEM_DATA_START) return false;
-        sectors -= SYSTEM_DATA_START;
-        if (sectors > SYSTEM_DATA_MAX) sectors = SYSTEM_DATA_MAX;
-        partition = (struct disk_partition){regions[SYSTEM_CACHE].start + SYSTEM_DATA_START,
-                                            sectors & ~(uint64_t)7};
+        partition = regions[SYSTEM_USERDATA];
         ready = partition.sectors != 0;
         return ready;
     }
@@ -92,24 +84,34 @@ bool block_write(uint64_t sector, const void *data, unsigned count) {
 
 bool block_sync(void) { return ready && emmc_card.serving() && emmc_card.flush(); }
 
-/* The boot and cache partitions, found by their GPT names, the boot
- * partition after what its loader keeps. The boot partition must take a whole
- * boot image there, the cache partition the app store. A data disk (v86's)
- * has a cache partition alone: its boot region is then empty. */
+/* Only the installed medium is adopted here. The x86 BIOS/v86 kernel
+ * comes from host files and uses a data-only disk. */
 bool system_store_init(const struct platform_devices *devices) {
     if (store_ready && emmc_card.serving()) return true;
-    struct disk_partition boot = {0}, cache;
-    unsigned kept = emmc_card.loader_sectors;
-    if (!emmc_card.adopt(devices, &card_sectors) ||
-        !disk_partition_named(read_sector, 0, card_sectors, SYSTEM_CACHE_NAME, &cache) ||
-        cache.sectors < SYSTEM_DATA_START)
-        return false;
-    if (disk_partition_named(read_sector, 0, card_sectors, SYSTEM_BOOT_NAME, &boot)) {
-        if (boot.sectors < kept + SYSTEM_BOOT_LIMIT / 512) return false;
-        boot = (struct disk_partition){boot.start + kept, boot.sectors - kept};
+    if (!emmc_card.adopt(devices, &card_sectors)) return false;
+    struct disk_partition data = {0};
+    bool android = emmc_card.layout == EMMC_ANDROID;
+    if (android) {
+        if (disk_partition_named(read_sector, 0, card_sectors, "userdata", &data)) {
+            if (data.start % 8 || data.sectors < 4096) data.sectors = 0;
+            data.sectors &= ~(uint64_t)7;
+        }
+    } else {
+        (void)disk_partition_find(read_sector, 0, card_sectors, &data);
     }
-    regions[SYSTEM_BOOT] = boot;
-    regions[SYSTEM_CACHE] = cache;
+    if (emmc_card.layout == EMMC_DATA_DISK) {
+        if (!data.sectors) return false;
+    } else {
+        struct disk_partition boot, cache;
+        unsigned kept = emmc_card.loader_sectors;
+        if (!disk_partition_named(read_sector, 0, card_sectors, android ? "boot" : "sos2-system", &boot) ||
+            !disk_partition_named(read_sector, 0, card_sectors, android ? "cache" : "sos2-cache", &cache) ||
+            boot.sectors < kept + SYSTEM_BOOT_LIMIT / 512 || cache.sectors < SYSTEM_BOOT_LIMIT / 512)
+            return false;
+        regions[SYSTEM_BOOT] = (struct disk_partition){boot.start + kept, boot.sectors - kept};
+        regions[SYSTEM_CACHE] = cache;
+    }
+    regions[SYSTEM_USERDATA] = data;
     store_ready = true;
     return true;
 }
@@ -134,6 +136,10 @@ bool system_store_read(enum system_region region, uint64_t sector, void *data, u
 bool system_store_write(enum system_region region, uint64_t sector, const void *data,
                         unsigned count) {
     if (!in_region(region, sector, data, count)) return false;
+    if (emmc_card.write_many && count > 1 && count <= sizeof(bounce) / 512) {
+        memcpy(bounce, data, count * 512);
+        return emmc_card.write_many(regions[region].start + sector, bounce, count);
+    }
     const unsigned char *in = data;
     for (unsigned i = 0; i < count; ++i) {
         memcpy(bounce, in + (size_t)i * 512, 512);

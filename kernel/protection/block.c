@@ -158,8 +158,13 @@ bool block_write(uint64_t sector, const void *data, unsigned count) {
 
 bool block_sync(void) { return submit(4, 0, 0); }
 
-/* QEMU has no installed system (include/system_store.h): the updater
- * installs nothing here. */
+/* QEMU loads its kernel and resources from host files. Its raw userdata
+ * disk holds apps and data, and has no boot or cache region. */
+bool system_store_init(const struct platform_devices *devices) {
+    (void)devices;
+    return false;
+}
+
 uint64_t system_store_sectors(enum system_region region) {
     (void)region;
     return 0;

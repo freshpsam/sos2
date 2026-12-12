@@ -28,37 +28,13 @@
 #include <sos2/graphics.h>
 #include <sos2/system.h>
 
-/* tools/publish_pages.py checks that these are where it publishes: each
- * device's system, by the board its kernel names (USER_UPDATE_INFO), and the
- * apps for its architecture. The Galaxy Tab A7 Lite is the AArch64 device;
- * the Redmi 2 and the Nexus 5 share the ARM32 updater and apps. A machine
- * without an entry, QEMU's, checks the first. */
-static const struct device {
+struct device {
     char board[16];
     const char *update_url, *name; /* update_url 0: apps alone update */
-} devices[] = {
-#ifdef __aarch64__
-    {"gta7litewifi", "https://freshpsam.github.io/sos2/gta7lite/sos2-gta7lite.update", "tablet"},
-#elif defined(__x86_64__)
-    /* PCs; QEMU's microvm checks it too. */
-    {"x64", "https://freshpsam.github.io/sos2/x64/sos2-x64.update", "PC"},
-#elif defined(__i386__)
-    /* v86's PC (docs/x86.md), which starts from files the page loads. */
-    {"x86", 0, "PC"},
-#else
-    {"redmi2-wt88047", "https://freshpsam.github.io/sos2/redmi2/sos2-redmi2.update", "phone"},
-    {"lge-hammerhead", "https://freshpsam.github.io/sos2/nexus5/sos2-nexus5.update", "phone"},
-#endif
+    bool wifi;
 };
-#ifdef __aarch64__
-#define APPS_URL "https://freshpsam.github.io/sos2/apps-arm64/"
-#elif defined(__x86_64__)
-#define APPS_URL "https://freshpsam.github.io/sos2/apps-x64/"
-#elif defined(__i386__)
-#define APPS_URL "https://freshpsam.github.io/sos2/apps-x86/"
-#else
-#define APPS_URL "https://freshpsam.github.io/sos2/apps-arm32/"
-#endif
+/* Generated for this ABI from the same target table as the installed images. */
+#include "update_targets.h"
 
 enum {
     HEIGHT = USER_SURFACE_HEIGHT,
@@ -91,7 +67,7 @@ enum {
     HEADERS_MAX = 16384,
     URL_MAX = 2048,
     INDEX_MAX = 8192,
-    LISTED_MAX = 10, /* the launcher's limit, APP_LIMIT */
+    LISTED_MAX = INDEX_MAX / 64, /* each catalog entry contains at least its 64 digest characters */
     APPS_MAX = 20
 };
 
@@ -110,7 +86,7 @@ enum {
 /* Targets: the system and paging buttons, then each app's button. */
 enum { CHECK, INSTALL_SYSTEM, RESTART, PREVIOUS_APPS, NEXT_APPS, ROW_BUTTON = 100 };
 
-enum job { NONE, CHECKING_SYSTEM, CHECKING_APPS, INSTALLING, FINISHING };
+enum job { NONE, CHECKING_SYSTEM, START_APP_CHECK, CHECKING_APPS, INSTALLING, FINISHING };
 
 /* Where a response's body goes: the update's header, the app index, or the
  * kernel through BEGIN and WRITE. */
@@ -144,6 +120,7 @@ static unsigned installed_count;
 static char available[48], status[128];
 static uint32_t available_size;
 static bool system_checked, apps_checked, status_warning;
+static char system_check_error[96];
 static enum job job;
 static int pressed = -1;
 static uint64_t drawn_at;
@@ -669,8 +646,8 @@ static void close_connection(void) {
     net.handle = -1;
 }
 
-/* Ends the job with a message. A download that failed after BEGIN leaves the
- * kernel nothing to finish. */
+/* Close this request and cancel any partial install. A failed system check
+ * still advances to the architecture's app catalog. */
 static void stop(bool warning, const char *text) {
     close_connection();
     psa_hash_abort(&package_hash);
@@ -678,7 +655,11 @@ static void stop(bool warning, const char *text) {
     begun = false;
     refresh_info();
     say(warning, "%s", text);
-    job = NONE;
+    if (job == CHECKING_SYSTEM && warning) {
+        system_checked = false;
+        snprintf(system_check_error, sizeof(system_check_error), "%s", text);
+        job = START_APP_CHECK;
+    } else job = NONE;
     render();
 }
 
@@ -760,11 +741,7 @@ static bool request(const char *url, enum sink sink) {
 static bool network_ready(void) {
     struct user_net_info network;
     if (sos2_net_info(&network) || !(network.flags & USER_NET_ADDRESS)) {
-#if defined(__x86_64__) || defined(__i386__)
-        say(true, "Connect to a network first");
-#else
-        say(true, "Connect to Wi-Fi first");
-#endif
+        say(true, "%s", device()->wifi ? "Connect to Wi-Fi first" : "Connect to a network first");
         render();
         return false;
     }
@@ -841,8 +818,7 @@ static void header_done(void) {
     system_checked = true;
     memcpy(checked_system, head, sizeof(head));
     close_connection();
-    job = CHECKING_APPS;
-    if (request(APPS_URL "index.txt", INDEX)) render_progress(true);
+    job = START_APP_CHECK;
 }
 
 static void index_done(void) {
@@ -853,6 +829,12 @@ static void index_done(void) {
     }
     apps_checked = true;
     refresh_info();
+    if (device()->update_url && !system_checked) {
+        char message[128];
+        snprintf(message, sizeof(message), "Apps checked. System: %s", system_check_error);
+        stop(true, message);
+        return;
+    }
     stop(false, !device()->update_url              ? "Apps checked"
                 : !strcmp(available, info.release) ? "System up to date"
                                                    : "System update available");
@@ -1231,6 +1213,11 @@ static bool step_finish(void) {
 }
 
 static bool step(void) {
+    if (job == START_APP_CHECK) {
+        job = CHECKING_APPS;
+        if (request(APPS_URL "index.txt", INDEX)) render_progress(true);
+        return true;
+    }
     if (job == CHECKING_SYSTEM || job == CHECKING_APPS || job == INSTALLING) return step_request();
     if (job == FINISHING) return step_finish();
     return false;

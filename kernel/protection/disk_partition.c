@@ -115,9 +115,10 @@ bool disk_partition_find(disk_read_sector read, void *context, uint64_t sectors,
         uint64_t first = le64(p + 32), last = le64(p + 40);
         bool ours = !memcmp(p, type, 16), named = label(p + 56, "sos2-data");
         if (ours || named) {
-            uint64_t size = last - first + 1;
-            if (!ours || !named || candidate.sectors || le64(p + 48) || first % 8 || size < 4096 ||
-                size > 2u * 1024 * 1024 || size % 16)
+            /* A partition grown to the last usable GPT sector can end partway
+             * through a 4 KiB block. Expose only its complete blocks. */
+            uint64_t size = (last - first + 1) & ~(uint64_t)7;
+            if (!ours || !named || candidate.sectors || le64(p + 48) || first % 8 || size < 4096)
                 return false;
             candidate = (struct disk_partition){first, size};
         }

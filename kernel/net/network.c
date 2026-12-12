@@ -11,24 +11,6 @@
 #include "entropy.h"
 #include "page_alloc.h"
 #include "sha256.h"
-#ifdef SOS2_BOARD_REDMI2
-#include "redmi2_wifi.h"
-#include "wifi_device.h"
-#define network_entropy_read wifi_device_random
-#elif defined(SOS2_BOARD_GTA7LITE)
-#include "gta7lite.h"
-#include "wifi_device.h"
-#define network_entropy_read wifi_device_random
-#elif defined(SOS2_BOARD_NEXUS5)
-#include "nexus5.h"
-#include "wifi_device.h"
-#define network_entropy_read wifi_device_random
-#elif defined(SOS2_BOARD_PC)
-#include "pc.h"
-#define network_entropy_read entropy_read
-#else
-#define network_entropy_read entropy_read
-#endif
 #include "lwip/init.h"
 #include "lwip/netif.h"
 #include "lwip/etharp.h"
@@ -156,9 +138,10 @@ uint32_t network_tcp_isn(uint32_t local, uint16_t local_port, uint32_t remote,
 static void refill_random(void) {
     /* Virtio entropy reads are nonblocking and may end partway through a word.
      * Accumulate those bytes; never replace missing entropy with a clock seed. */
+    size_t (*read_random)(void *, size_t) = device.random ? device.random : entropy_read;
     for (unsigned budget = 0; random_count < RANDOM_WORDS && budget < 64; ++budget) {
-        size_t count = network_entropy_read(random_partial + random_partial_bytes,
-                                            sizeof(random_partial) - random_partial_bytes);
+        size_t count = read_random(random_partial + random_partial_bytes,
+                                   sizeof(random_partial) - random_partial_bytes);
         if (!count) break;
         random_partial_bytes += (unsigned)count;
         if (random_partial_bytes == sizeof(random_partial)) {
@@ -404,22 +387,7 @@ void network_init(const struct platform_devices *devices) {
     test_host_init(devices ? devices->bootargs : "");
     remote_desktop_boot(devices ? devices->bootargs : "");
     file_server_init();
-#ifdef SOS2_BOARD_REDMI2
-    (void)devices;
-    redmi2_wifi_init(&device);
-#elif defined(SOS2_BOARD_GTA7LITE)
-    (void)devices;
-    gta7lite_wifi_init(&device);
-#elif defined(SOS2_BOARD_NEXUS5)
-    (void)devices;
-    nexus5_wifi_init(&device);
-#elif defined(SOS2_BOARD_PC)
-    (void)pc_network_init(devices, &device);
-    wifi_setup_init(0, 0);
-#else
-    (void)virtio_net_init(devices, &device);
-    wifi_setup_init(0, 0);
-#endif
+    board_network_init(devices, &device);
 }
 
 bool network_startup_pending(void) {

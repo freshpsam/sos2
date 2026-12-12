@@ -132,7 +132,7 @@ def build(record,jobs):
     # CMake keeps the first configure's toolchain flags in its cache. Start
     # fresh whenever these options, the compiler prefix or the SDK toolchain
     # file change.
-    signature=hashlib.sha256((json.dumps([configure,arch.prefix()])+digest(arch.CMAKE_TOOLCHAIN)).encode()).hexdigest()
+    signature=hashlib.sha256((json.dumps([configure,arch.prefix()])+''.join(digest(p) for p in arch.CMAKE_INPUTS)).encode()).hexdigest()
     stamp=output/'.sos2-config'
     fresh=[] if stamp.exists() and stamp.read_text().strip()==signature else ['--fresh']
     run(['cmake',*fresh,*configure],name+'-configure')

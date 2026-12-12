@@ -591,7 +591,7 @@ bool rtc_read(uint32_t *seconds) {
     return true;
 }
 
-_Noreturn void machine_restart(void) {
+_Noreturn const char *machine_restart(void) {
     if (reset.present) {
         if (reset.space == 1) x86_outb((uint16_t)reset.address, reset.value);
         else mmio_write8((uintptr_t)reset.address, reset.value);

@@ -1,10 +1,6 @@
 #include "audio.h"
 #include "platform.h"
 #include "page_host.h"
-#ifdef SOS2_BOARD_PC
-#include "pc.h"
-#endif
-
 /* A fixed table of streams, each with its queue in cached kernel pages from
  * the pool, taken at its open and returned at its close or when the process
  * stops; a stream's handle is its place in the table, from 1. A web page
@@ -56,21 +52,7 @@ static void close_stream(struct stream *s) {
 }
 
 void audio_init(const struct platform_devices *devices) {
-#ifdef SOS2_BOARD_GTA7LITE
-    (void)devices;
-    online = gta7lite_audio_init(&device);
-#elif defined(SOS2_BOARD_REDMI2)
-    (void)devices;
-    online = redmi2_audio_init(&device);
-#elif defined(SOS2_BOARD_NEXUS5)
-    (void)devices;
-    online = nexus5_audio_init(&device);
-#elif defined(SOS2_BOARD_PC)
-    (void)devices;
-    online = pc_audio_init(&device);
-#else
-    online = virtio_snd_init(devices, &device);
-#endif
+    online = board_audio_init(devices, &device);
 }
 
 /* Each call runs this first too: STATUS then reports the present, and frames

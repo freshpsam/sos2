@@ -378,8 +378,7 @@ def test_engine(engine, arch):
     """The engine's bundle with WPT's test CA among its roots, for the tests
     over TLS: nothing a page or setting adds is trusted
     (tools/build_native_webkit.py), so the run's copy carries it."""
-    from package_redmi2 import bundle_files
-    from runtime_bundle import bundle
+    from runtime_bundle import bundle, bundle_files
     files = bundle_files(Path(engine).read_bytes())
     root = ssl.PEM_cert_to_DER_cert((SOURCE / 'tools/certs/cacert.pem').read_text())
     if root[:2] != b'\x30\x82':

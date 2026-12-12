@@ -2,23 +2,18 @@
 #define SOS2_APPS_H
 #include "runtime_files.h"
 
-/* Native apps. Built in: from the resource bundle, one directory each,
- * /apps/<id>/:
+/* Native apps appear under /apps/<id>/ with three files:
  *   program  static ELF built with the SDK (tools/build_native_apps.py)
  *   icon     APP_ICON_SIZE x APP_ICON_SIZE little-endian ARGB8888 pixels;
  *            alpha below 128 is transparent
  *   name     its launcher name, 1..APP_NAME_MAX printable ASCII characters
- * The phone's images build in none: apps are packages an installed phone
- * keeps in its app store (include/app_store.h). An app runs in a page slot
- * like a web page, but with its own profile, /profiles/apps/<id>, instead of
- * the browser's.
+ * Updater installs packages on userdata. A development RAM session can
+ * supply these same files in the resource bundle. Each app runs in a page
+ * slot and owns the apps/<id> profile (include/fs.h).
  *
- * The system's updater, /bin/sos2-updater (programs/updater), is no app: it
- * is part of the system like the browser, the desktop's UPDATER button opens
- * it, and it alone may call SYS_UPDATE. It runs in a page slot from a record
- * of its own, which no launcher lists, with the profile /profiles/updater.
- * So is Filer, /bin/sos2-filer (programs/filer), behind the FILER button: it
- * has no profile but the whole file system (include/fs.h). */
+ * The desktop's UPDATER and FILER buttons open system programs. Updater
+ * (/bin/sos2-updater) runs with the updater profile and exclusive access to
+ * SYS_UPDATE. Filer (/bin/sos2-filer) can browse the whole file system. */
 #define APP_LIMIT     10u
 #define APP_ID_MAX    15u
 #define APP_NAME_MAX  12u
@@ -47,6 +42,7 @@ struct app {
     /* Installed: built for another USER_ABI_VERSION, so it does not start. */
     bool stale;
     unsigned position;  /* installed: its app store position */
+    unsigned generation; /* userdata: active program directory, 0 or 1 */
     uint32_t size, abi; /* installed: its package's size, ABI and SHA-256 */
     uint8_t sha256[32];
 };

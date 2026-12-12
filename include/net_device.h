@@ -14,9 +14,12 @@ struct net_device {
     /* Absolute time of a timed receiver's next service, or NULL for a NIC
      * whose hardware RX ring needs regular main-loop polls. */
     uint64_t (*next_poll)(void);
+    /* Wi-Fi shares its buffered randomness with the station. A wired NIC uses kernel entropy. */
+    size_t (*random)(void *out, size_t size);
     uint8_t mac[6];
     uint32_t rx_packets, tx_packets;
 };
 
+void board_network_init(const struct platform_devices *, struct net_device *);
 bool virtio_net_init(const struct platform_devices *, struct net_device *);
 #endif

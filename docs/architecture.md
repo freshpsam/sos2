@@ -9,6 +9,19 @@ own programs are the engine, `/bin/sos2-browser`, one process per open page;
 the [updater](#updates), `/bin/sos2-updater`; and Filer, the file explorer and
 text editor, `/bin/sos2-filer`.
 
+The build links one board implementation into each kernel. Audio and networking
+initialize through the board's driver entry points. Display refresh, battery
+sampling, vibration and panic recovery use the operations supplied in
+`include/board_drivers.h`. The storage driver declares its GPT layout, and the
+shared storage code bounds I/O to those partitions. ARM boards supply their
+interrupt routes, MMIO ranges, clock source and reset method through
+`include/arm_machine.h`.
+
+`tools/targets.py` defines each release's board ID, architecture, app catalog
+and maximum system image size. The kernel build, image packagers, publisher and
+Updater use these definitions. The SDK's Python and CMake builds read compiler
+and linker settings from `sdk/architectures.ini`.
+
 ## Processes and CPUs
 
 - Each page or app is a static ELF process in its own address space, with up
@@ -98,9 +111,10 @@ text editor, `/bin/sos2-filer`.
 
 | Path | Contents |
 | --- | --- |
-| `/bin`, `/apps`, `/lib`, `/fonts`, `/certs` | Read-only system resources |
+| `/bin`, `/lib`, `/fonts`, `/certs` | Read-only system resources |
+| `/apps` | Read-only view of bundled apps and active installations on userdata |
 | `/system`, `/firmware` | The kernel's resources, hidden from programs but Filer |
-| `/settings` on the data volume | The desktop's Wi-Fi and clock settings, VNC password and battery count |
+| `/data/settings` in Filer | The desktop's Wi-Fi and clock settings, VNC password and battery count |
 | `/data`, `/tmp` | The process's profile: its files and temporary files |
 | `/data/www` | The browser's local website, `https://www.sos2.local/` |
 | `/data/saved/` | The browser's last saved cookies and web storage (packs and a manifest) |
@@ -110,8 +124,8 @@ text editor, `/bin/sos2-filer`.
 | `/data/temporary/` | Each page process's scratch files, removed when its process is gone |
 | `/data/serviceworkers/` | Service worker registrations and their scripts, a file each |
 
-All web pages share the profile `/profiles/browser`. The updater has
-`/profiles/updater`, and each app `/profiles/apps/<id>`, deleted with the app.
+On userdata, web pages share `/data/profiles/browser`. The updater uses
+`/data/profiles/updater`, and each app uses `/data/profiles/apps/<id>`, deleted with the app.
 The kernel separates profiles and WebKit separates origins. Nothing is
 encrypted at rest. Filer and the [file server](#file-transfer) alone see the
 whole file system: both volumes from their roots as `/data` and `/tmp`, with
@@ -120,8 +134,15 @@ every profile and the kernel's settings, and all the boot files.
 | Mode | Data volume |
 | --- | --- |
 | RAM (`sos2.storage=ram`, the default for `make run` and `make redmi2`) | 32 MiB in RAM, until reboot |
-| Persistent (`sos2.storage=disk`) | One littlefs volume over the whole disk, which the kernel never formats: `build/native-<arch>/data.img` in QEMU, a [dedicated partition](redmi2.md#persistent-storage) on the Redmi 2. While QEMU is stopped, `build/host/fs-image` reads and writes a profile's files and `tools/web_content.py` installs the local website. |
-| Installed (`sos2.storage=installed`) | Persistent mode on an installed [Redmi 2](redmi2.md#installing), [tablet](gta7lite.md#updates-and-apps) or [Nexus 5](nexus5.md#installing), after the app store in the cache partition (on a PC, in the stick's `sos2-data`; in v86, on [its data disk](x86.md#on-copysh)). Formatted if it does not mount; a RAM session if the eMMC fails or there is no disk. |
+| Persistent (`sos2.storage=disk`) | One littlefs volume over the whole disk, which the kernel never formats: `build/native-<arch>/userdata.img` in QEMU, a [dedicated partition](redmi2.md#persistent-storage) on the Redmi 2. While QEMU is stopped, `build/host/fs-image` reads and writes a profile's files and `tools/web_content.py` installs the local website. |
+| Installed phones and tablet | The stock `userdata` GPT partition holds `/apps` and `/data`. The stock `cache` partition stages system updates. |
+| Installed x64 PC | A USB stick holds the EFI loader, `sos2-system`, `sos2-cache` for system updates and a final `sos2-data` partition for apps and data. |
+| x86 BIOS and v86 | The kernel and initrd are host files. The optional IDE disk holds one `sos2-data` partition. |
+
+Fresh images contain a marked littlefs with `/apps`, `/data/settings` and
+`/data/profiles`. The kernel checks the marker and grows the filesystem to
+the partition or raw disk size. An installed system with unavailable userdata
+runs a RAM session. Fresh phone and tablet installs replace Android userdata.
 
 - `/tmp` is a 24 MiB RAM volume emptied at boot (`kernel/protection/ramfs.c`).
   There a removed or replaced file stays readable through open descriptors,
@@ -186,13 +207,12 @@ The desktop's **UPDATER** opens the updater, the only program that may call
 `sos2-redmi2.update`, by the board the kernel names) and app packages from
 GitHub Pages and hands each to the kernel (`kernel/protection/system_update.c`).
 
-Only a system started from its installed copy (`sos2.storage=installed`)
-installs. The kernel checks each file. It writes a system update, a whole boot
-image, into the boot partition, first sector last (a PC's into its stick's
-`sos2-system`), and an app into the unused half of its app store place. An
-interrupted download leaves what ran before ([details](redmi2.md#updates)).
-On [v86's data disk](x86.md#updates) it installs apps only. Other sessions show
-updates but install none.
+A mounted SOS2 userdata volume enables app installs. The kernel streams an
+app into an inactive directory, verifies its files, then atomically selects
+that version. QEMU and v86 update apps on their persistent disks. Phones,
+the tablet and the x64 stick can also update their bootable system. The
+kernel verifies the downloaded image in cache before writing boot, commits
+its first sector last, and reads the installation back.
 
 ## Networking
 
@@ -648,8 +668,9 @@ device out, and `'--audio wav:FILE'` records it.
 
 Native apps are static SDK programs with a 48×48 icon and a name of up to 12
 characters (`include/apps.h`), each in `apps/<id>/` and built by
-`tools/build_native_apps.py`. QEMU's development bundle builds them in; an
-installed system keeps them in an app store ([details](redmi2.md#apps)). The
+`tools/build_native_apps.py`. Each architecture has a separately built package
+catalog. Installed systems and persistent QEMU load apps from userdata.
+QEMU's RAM launcher can preview local packages in a temporary initrd. The
 dock shows up to ten, one instance each. An app runs like a page, with its
 own profile, and starts only on the ABI it was built for. The
 [Programmer's manual](manual.md#part-2-writing-an-app) tells how to write

@@ -249,13 +249,14 @@ trailing `/`), 1 to 127 bytes (`USER_PATH_MAX`). Anything else is
 
 | Path | |
 | --- | --- |
-| `/data` | The process's own files, on the data volume. An app's is `/profiles/apps/<id>` there; all web pages share one. |
+| `/data` | The process's own files, on the data volume. Filer sees app profiles at `/data/profiles/apps/<id>` and the shared browser profile at `/data/profiles/browser`. |
 | `/tmp` | The same profile on the RAM volume, emptied at boot. |
-| `/bin`, `/apps`, `/lib`, `/fonts`, `/certs` | The system's resources, read-only (`USER_EROFS` on any change). |
+| `/bin`, `/apps`, `/lib`, `/fonts`, `/certs` | Read-only system resources and, under `/apps`, the active installations on userdata. |
 
 A process has 64 handles (`USER_FILE_HANDLE_MAX`), numbered from 1, for
-files and directories together. A file holds at most 32 MiB. A handle has
-no offset: every read and write names its own.
+files and directories together. A file on persistent SOS2 userdata holds
+up to 2,147,483,647 bytes. Other writable volumes limit files to 32 MiB.
+Each read or write supplies its own offset.
 
 | No. | Call | Arguments | Result |
 | --- | --- | --- | --- |
@@ -524,26 +525,37 @@ digits and hyphens, also names its profile.
 | --- | --- |
 | `app.json` | `{"name": "Calculator"}`: the name under its icon, 1 to 12 printable ASCII characters. Optionally `"libraries": ["terminal"]`, SDK libraries to link: `terminal` (the [terminal](#sos2terminalh)), `gles` ([OpenGL ES](#sos2glesh)), `mbedtls`, `mbedx509`, `mbedcrypto`, or any other in the SDK's `lib`. |
 | `icon.txt` | Square pixel art, scaled to 48 × 48. `color <character> <RRGGBB>` lines name the colours, `.` is transparent, `# ` starts a comment, and the other lines are the rows. Their count must divide 48. |
-| `*.c` | The program. Every C file in the app directory and its subdirectories is compiled, with `-Wall -Wextra -Werror`, together with the desktop's drawing code. |
+| `*.c` | The program. Every C file in the app directory and its subdirectories is compiled, with `-Wall -Wextra -Werror`, and linked with the SDK drawing library. |
 
 ## Building and installing
 
 ```sh
-make engine    # builds the SDK, then every app into the resource bundle
-make run       # QEMU: the apps are in the dock
-make redmi2    # also writes build/apps-arm32/<id>.sos2app and index.txt
-make publish   # uploads the packages for the updater
+make sdk-fetch ARCH=arm32                    # once for the target SDK
+make apps ARCH=arm32 APP=calculator          # one package and its local catalog entry
+make apps ARCH=arm32                         # all directories under apps/
+make run ARCH=arm32 APP=calculator           # preview the package in QEMU's RAM desktop
+make publish-apps ARCH=arm32 APP=calculator  # release this app to the device updater
 ```
 
-- QEMU's bundle builds the apps in (`/apps/<id>/program`, `icon`, `name`).
-- A device's image builds in none. Its target writes packages,
-  `<id>.sos2app` (`include/app_store.h`: a header, the icon and the
-  program, just under 3 MiB at most), and the updater's **INSTALL**, **UPDATE** and
-  **REMOVE** manage them. Removing an app deletes its files.
-- Each architecture has its own packages, since a program is machine code
-  for one ABI. An app built for another `USER_ABI_VERSION` leaves the dock
-  and stays in the updater's list until it is updated.
-- The dock holds ten apps.
+- After `make sdk-fetch` or `make fetch`, `make apps` prepares the C SDK and compiles the
+  app's sources. An app that uses an optional library, such as GLES or mbedTLS,
+  needs that library in the target SDK. QEMU preview also needs an existing
+  system bundle from `make engine`.
+- The output is `build/apps-<arch>/<id>.sos2app`. Its 512-byte header identifies
+  the ABI, icon and executable. `index.txt` records its size and SHA-256.
+  `APP=id` updates one entry. Omitting it builds the entire catalog from `apps/`.
+- In a RAM preview the launcher reads local packages from a temporary initrd.
+  Persistent QEMU and installed devices use **Updater → Check for updates → Install**.
+  Updater checks the app catalog even when the device has no published system update.
+  A matching package appears in the dock immediately. **Remove** deletes its profile.
+- Use `arm32` for the Nexus 5 and Redmi 2, `arm64` for the Galaxy Tab A7 Lite,
+  `x64` for a UEFI PC, and `x86` for v86. Publishing one app merges it into
+  its live architecture catalog and preserves the device images. Publishing
+  the full catalog also removes packages whose sources were deleted. System
+  releases use `make publish` and preserve the published apps.
+- The installed dock holds ten apps. The catalog can list more within its
+  8 KiB text limit. An installed app built for a different `USER_ABI_VERSION`
+  stays in Updater until a compatible version is installed.
 
 ## How an app runs
 
@@ -741,7 +753,7 @@ system's GL library is the one shared library, and `libgles` reaches it.
 
 | Area | Works | Notes |
 | --- | --- | --- |
-| Files | `open`, `close`, `read`, `write`, `pread`, `pwrite`, `lseek`, `fstat`, `stat`, `lstat`, `fsync`, `ftruncate`, `sync`, `dup`, `dup2`, `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`), and `fopen` and the rest of `stdio` over them | 64 open files and directories. `open` takes `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`, `O_DIRECTORY`, `O_CLOEXEC`; other flags fail with `ENOTSUP`. Files are at most 32 MiB. The library keeps each descriptor's offset, so `lseek` makes no call except from the end, and `pread` and `pwrite` make one. |
+| Files | `open`, `close`, `read`, `write`, `pread`, `pwrite`, `lseek`, `fstat`, `stat`, `lstat`, `fsync`, `ftruncate`, `sync`, `dup`, `dup2`, `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`), and `fopen` and the rest of `stdio` over them | 64 open files and directories. `open` takes `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`, `O_DIRECTORY`, `O_CLOEXEC`; other flags fail with `ENOTSUP`. The file limit is 2,147,483,647 bytes on persistent SOS2 userdata and 32 MiB on other writable volumes. The library keeps each descriptor's offset, so `lseek` makes no call except from the end, and `pread` and `pwrite` make one. |
 | Paths | `mkdir`, `rmdir`, `unlink`, `rename`, `access`, `realpath`, `chdir`, `getcwd`, `statvfs`, `opendir`, `readdir`, `closedir` | Relative paths and `.`/`..` are resolved by the library; a path is at most 127 bytes once absolute. No links, owners or modes: `link` and `readlink` fail. |
 | Time | `clock_gettime` and `clock_getres` (`CLOCK_MONOTONIC`, `CLOCK_REALTIME`, `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`), `gettimeofday`, `time`, `nanosleep`, `usleep`, `sleep`, `times`, `getrusage` | The wall clock is UTC, with no time zones, and fails with `ENODEV` until the device has learned the time. Microsecond resolution. |
 | Memory | `malloc` and family, `posix_memalign`, `mmap`, `munmap`, `mprotect`, `madvise(MADV_DONTNEED)`, `msync`, `mincore` | `mmap` is private only: anonymous memory (`MAP_ALIGNED(n)` aligns it to 2^n bytes), or a file read into memory. No `MAP_SHARED`, no `MAP_FIXED`; an address is a hint. `malloc`'s own area is 48 MiB on the 32-bit systems, 512 MiB on the others, and never shrinks. |
@@ -758,7 +770,7 @@ app builder compiles C sources only.
 | --- | --- |
 | App id / name | 15 / 12 characters |
 | Icon | 48 × 48 |
-| Package | just under 3 MiB |
+| Package | Up to 2,147,483,647 bytes on provisioned userdata, within available space |
 | Apps in the dock | 10 |
 | Surface | 640-1152 × 432 pixels; 218 rows above the touch keyboard |
 | Rectangles a frame | 12 |
@@ -768,7 +780,7 @@ app builder compiles C sources only.
 | Threads | 64 |
 | Open files and directories | 64 |
 | Path | 127 bytes |
-| File | 32 MiB |
+| Native file | Persistent SOS2 userdata up to 2,147,483,647 bytes, other writable volumes up to 32 MiB |
 | One file read or write call | 65,536 bytes (`read` and `write` repeat it) |
 | Connections | 8, TCP out |
 | One network read or write | 4,096 bytes |

@@ -1,10 +1,6 @@
 #include "haptics.h"
 #include "platform.h"
-#ifdef SOS2_BOARD_REDMI2
-#include "redmi2_vibrator.h"
-#elif defined(SOS2_BOARD_NEXUS5)
-#include "nexus5.h"
-#endif
+#include "board_drivers.h"
 
 /* Tap feedback as Android gives it for keys: one pulse as the finger lands,
  * none on release or for a held key's repeats (PhoneWindowManager's
@@ -34,12 +30,7 @@
  * brake that follows it where the motor has one (the Nexus 5's, driving it
  * backwards for 15 ms), which must end on time. A stop that fails is tried
  * again every 20 ms until it works. */
-enum { TAP_US = 15000, TAP_MV = 3000, RETRY_US = 20000 };
-#ifdef SOS2_BOARD_REDMI2
-_Static_assert(TAP_MV >= REDMI2_VIBRATOR_MIN_MV && TAP_MV <= REDMI2_VIBRATOR_MAX_MV &&
-                   TAP_MV % 100 == 0,
-               "TAP_MV is not a PM8916 vibrator level");
-#endif
+enum { TAP_US = 15000, RETRY_US = 20000 };
 
 /* requested: a tap waits for the next poll; running: a pulse is on until
  * due; braking: its brake is, until due; stuck: a stop failed, to be tried
@@ -47,46 +38,15 @@ _Static_assert(TAP_MV >= REDMI2_VIBRATOR_MIN_MV && TAP_MV <= REDMI2_VIBRATOR_MAX
 static bool ready, requested, running, braking, stuck;
 static uint64_t due;
 
-static bool run(bool on) {
-#ifdef SOS2_BOARD_REDMI2
-    return redmi2_vibrator_run(on);
-#elif defined(SOS2_BOARD_NEXUS5)
-    return nexus5_vibrator_run(on);
-#else
-    (void)on;
-    return false;
-#endif
-}
-
-/* After a pulse: how long the motor brakes before it stops, 0 for none. */
-static uint32_t brake(void) {
-#ifdef SOS2_BOARD_NEXUS5
-    return nexus5_vibrator_brake();
-#else
-    return 0;
-#endif
-}
-
 static void stop(uint64_t now) {
     running = braking = false;
-    stuck = !run(false);
+    stuck = !board_drivers.vibrator_run(false);
     if (stuck) due = now + RETRY_US;
 }
 
 void haptics_init(void) {
     requested = running = braking = stuck = false;
-#ifdef SOS2_BOARD_REDMI2
-    ready = redmi2_vibrator_init(TAP_MV);
-#elif defined(SOS2_BOARD_NEXUS5)
-    /* The Nexus 5's PWM-driven motor (boards/nexus5/vibrator.c): full drive
-     * for the tap, then its brake. */
-    ready = nexus5_vibrator_init();
-#else
-    /* QEMU virt has no vibrator, nor has the Galaxy Tab A7 Lite: its stock
-     * vendor partition has no vibrator HAL, and pulses of the PMIC's VIBR
-     * supply, which MediaTek's reference device tree names, are not felt. */
-    ready = false;
-#endif
+    ready = board_drivers.vibrator_init && board_drivers.vibrator_init();
 }
 
 /* A tap during a pulse gets the next one. */
@@ -99,7 +59,7 @@ bool haptics_poll(void) {
     uint64_t now = time_us();
     if (running || braking || stuck) {
         if (now < due) return running || braking;
-        uint32_t us = running ? brake() : 0;
+        uint32_t us = running && board_drivers.vibrator_brake ? board_drivers.vibrator_brake() : 0;
         if (us) {
             running = false;
             braking = true;
@@ -114,7 +74,7 @@ bool haptics_poll(void) {
     running = true;
     due = now + TAP_US;
     /* A start that failed may still have started the motor: the stop is checked. */
-    (void)run(true);
+    (void)board_drivers.vibrator_run(true);
     return true;
 }
 
@@ -131,5 +91,5 @@ void haptics_panic(void) {
     static bool tried;
     if (tried || (!running && !braking && !stuck)) return;
     tried = true;
-    (void)run(false);
+    (void)board_drivers.vibrator_run(false);
 }

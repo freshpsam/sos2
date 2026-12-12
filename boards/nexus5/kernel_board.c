@@ -1,4 +1,6 @@
 #include "kernel_board.h"
+#include "board_drivers.h"
+#include "fastboot.h"
 #include "audio.h"
 #include "platform.h"
 #include "display.h"
@@ -135,3 +137,21 @@ void board_system_standby(bool on) {
 void board_standby_step(struct pointer_event *scratch) { (void)scratch; }
 
 void board_standby_sleep(void) { cpu_sleep_us(BOARD_STANDBY_POLL_US); }
+
+static void panic_recovery(uint32_t affinity, uint32_t frequency) {
+    /* On CPU 0 the USB link stays up, started now if it was not yet: the
+     * computer can restart the phone into its bootloader. Its waits read the
+     * timer, as the vibrator's do. */
+    if (!affinity && frequency && nexus5_usb_rescue()) {
+        fastboot_panic();
+        for (;;) nexus5_usb_poll();
+    }
+}
+
+const struct board_drivers board_drivers = {
+    .display_init = display_loader_framebuffer, .display_poll = nexus5_display_poll,
+    .frame_damaged = nexus5_display_damage, .display_flush = nexus5_display_flush,
+    .battery_read = nexus5_battery_read,
+    .vibrator_init = nexus5_vibrator_init, .vibrator_run = nexus5_vibrator_run,
+    .vibrator_brake = nexus5_vibrator_brake, .panic_recovery = panic_recovery,
+};

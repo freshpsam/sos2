@@ -240,10 +240,7 @@ bool nexus5_otg_clear(void);
  * cable): the BQ24192's power good, not its own boost. */
 bool nexus5_usb_input(bool *present);
 
-/* Wi-Fi (wifi.c): the Broadcom BCM4339 as the shared Wi-Fi device's radio.
- * power switches on the chip's supply and sleep clock: NULL, or why not. */
-struct net_device;
-void nexus5_wifi_init(struct net_device *out);
+/* Switch on the BCM4339's supply and sleep clock. Returns NULL on success. */
 const char *nexus5_wifi_power(void);
 
 /* The BCM4339's firmware (bcm4339.c), on the Wi-Fi service worker:

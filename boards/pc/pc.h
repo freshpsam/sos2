@@ -61,7 +61,6 @@ void pc_devices_handoff(struct platform_devices *d, const struct framebuffer *mo
 void pc_devices_start(const struct platform_devices *d);
 void pc_devices_poll(void);
 bool pc_network_init(const struct platform_devices *d, struct net_device *device);
-bool pc_audio_init(struct audio_device *device);
 
 /* The power button (acpi_power.c): ACPI's fixed one. */
 void acpi_power_start(const struct platform_devices *d);

@@ -8,7 +8,10 @@
  * cache regions (system_store_*, include/system_store.h), over the board's
  * card driver, which moves 512-byte sectors of the user area: one at a
  * time, or several in one transfer where it can. */
+enum emmc_layout { EMMC_ANDROID, EMMC_SYSTEM_DISK, EMMC_DATA_DISK };
+
 struct emmc_card {
+    enum emmc_layout layout;
     /* Takes over the card as the loader left it, once per boot: true while
      * it serves, with the user area's size in sectors. */
     bool (*adopt)(const struct platform_devices *, uint64_t *sectors);

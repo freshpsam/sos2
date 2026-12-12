@@ -21,8 +21,8 @@ make gta7lite
 | `build/gta7lite/boot.img`, `boot.tar` | The RAM session, and the same for odin4 |
 | `build/gta7lite/flash-boot.img` | The installed system |
 | `build/gta7lite/vbmeta-disabled.tar` | The stock `vbmeta.img` with AVB verification disabled |
-| `build/gta7lite-install/` | `flash-boot.img`, `sos2-gta7lite.update` and `install.json`, for `make publish` |
-| `build/apps-arm64/` | The apps as AArch64 packages, with `index.txt`; the images build in no apps |
+| `build/gta7lite-install/` | `flash-boot.img`, `userdata.img`, `vbmeta-disabled.img`, the update and `install.json`, for `make publish` |
+| `build/apps-arm64/` | The separate catalog produced by `make apps ARCH=arm64` |
 
 | Variable | Default | Use |
 | --- | --- | --- |
@@ -52,8 +52,15 @@ Flash from `build/gta7lite` in download mode with Ubuntu's `heimdall-flash`,
 ModemManager stopped:
 
 ```sh
-heimdall flash --boot boot.img        # RAM session
-heimdall flash --boot flash-boot.img  # installed system
+heimdall flash --boot boot.img        # RAM session with verified boot already disabled
+```
+
+For a fresh SOS2 installation, back up the tablet first. This replaces
+Android userdata. Check the hashes in `build/gta7lite-install/install.json`
+and, from that directory, flash the matching SM-T220 images in download mode.
+
+```sh
+heimdall flash --vbmeta vbmeta-disabled.img --userdata userdata.img --boot flash-boot.img
 ```
 
 Download mode starts from **UPDATER → DOWNLOAD MODE** in a RAM session, from
@@ -65,24 +72,14 @@ anything.
 | Partition | Size | Use |
 | --- | --- | --- |
 | boot | 32 MiB | `boot.img` or `flash-boot.img` |
-| cache | 200 MiB | The installed system's: 1 MiB unused, the app store (60 MiB), the data volume (139 MiB) |
-| recovery | 37 MiB | Not written |
+| cache | 200 MiB | Verified system-update staging |
+| userdata | Stock GPT extent | One SOS2 littlefs holding `/apps` and `/data` |
+| recovery | 37 MiB | Stock recovery |
 
-The RAM session loses its data at the next start and never touches the
-cache, so it can alternate with Android. The installed system keeps its data
-as on the [Redmi 2](redmi2.md#installing), setting up the cache partition at
-its first start. No other partition is written, so Android's data stays, but
-Android cannot start while SOS2's data is in the cache: its fstab mounts
-`/cache` as ext4 with `errors=panic`, so the stock boot image alone ends at
-"Can't load Android system". To go back, write the stock empty cache image
-(from the HOME_CSC file) with the stock boot image; this erases SOS2's app
-store and data volume:
-
-```sh
-zstd -d third_party/gta7lite-firmware/cache.img.lz4 -o build/cache.sparse.img
-simg2img build/cache.sparse.img build/cache.img   # Android's sparse image tools
-heimdall flash --boot third_party/gta7lite-firmware/boot.img --cache build/cache.img
-```
+The installed system grows the marked userdata seed on first boot. Filer
+shows the available capacity. A RAM boot keeps its files in memory.
+To return to Android, restore the matching stock firmware and factory-reset
+userdata in stock recovery. Back up any SOS2 files you want to keep first.
 
 ## Updates and apps
 
