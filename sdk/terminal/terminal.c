@@ -140,6 +140,8 @@ static int terminal_key(uint8_t c) {
                 case 1: case 7: return TERM_KEY_HOME;
                 case 3: return TERM_KEY_DELETE;
                 case 4: case 8: return TERM_KEY_END;
+                case 5: return TERM_KEY_PGUP;
+                case 6: return TERM_KEY_PGDN;
             }
     }
     return 0;
@@ -159,6 +161,7 @@ static void damage(int x, int y, int w, int h) {
 }
 
 static void fill(int x, int y, int w, int h, uint32_t rgb) {
+    if (w <= 0 || h <= 0) return;
     if (x < 0) {
         w += x;
         x = 0;
@@ -367,6 +370,8 @@ static void pointer(const struct user_event *event) {
         press_y = drag_y = event->y;
         return;
     }
+    /* Changing gesture mode cancels the tap but not the button release. */
+    if (event->code == 2) buttons = 0;
     if (!finger) return;
     if (abs(event->x - press_x) > TAP_SLACK || abs(event->y - press_y) > TAP_SLACK) moved = true;
     if (gestures && moved)
@@ -374,7 +379,6 @@ static void pointer(const struct user_event *event) {
         for (; abs(event->y - drag_y) >= CELL_H; drag_y += event->y < drag_y ? -CELL_H : CELL_H)
             key(event->y < drag_y ? TERM_KEY_SCROLL_DOWN : TERM_KEY_SCROLL_UP);
     if (event->code == 2) {
-        buttons = 0;
         finger = false;
         if (!moved) {
             /* The keyboard comes back after the tap, which is for the rows
@@ -532,9 +536,9 @@ static int wait_key(void) {
     for (;;) {
         want_keys();
         if (!paste) pump();
+        if (term_stop) return TERM_KEY_CTRL_C;
         int code = next_key();
         if (code >= 0) return code;
-        if (term_stop) return TERM_KEY_CTRL_C;
         read_events(USER_THREAD_WAIT_FOREVER);
     }
 }

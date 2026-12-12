@@ -387,6 +387,16 @@ static void refused(const char *text) {
     stop(true, reason);
 }
 
+static bool set_path(const char *path) {
+    size_t length = strcspn(path, "#");
+    if (length >= sizeof(net.path)) return false;
+    for (size_t i = 0; i < length; ++i)
+        if ((unsigned char)path[i] <= ' ' || path[i] == 127) return false;
+    memcpy(net.path, path, length);
+    net.path[length] = 0;
+    return true;
+}
+
 /* https://host[:port]/path only. */
 static bool parse_url(const char *url) {
     if (strncmp(url, "https://", 8)) return false;
@@ -404,23 +414,18 @@ static bool parse_url(const char *url) {
         end = after;
     }
     if (*end && *end != '/') return false;
-    const char *path = *end ? end : "/";
-    size_t path_length = strcspn(path, "#");
-    if (path_length >= sizeof(net.path)) return false;
-    for (size_t i = 0; i < path_length; ++i)
-        if ((unsigned char)path[i] <= ' ' || path[i] == 127) return false;
-    memcpy(net.path, path, path_length);
-    net.path[path_length] = 0;
-    return true;
+    return set_path(*end ? end : "/");
 }
 
 static bool open_request(void) {
     close_connection();
+    char port[7] = "";
+    if (net.port != 443) snprintf(port, sizeof(port), ":%u", net.port);
     net.request_size =
         (size_t)snprintf(net.request, sizeof(net.request),
-                         "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: SOS2-Update/1.0\r\n"
+                         "GET %s HTTP/1.1\r\nHost: %s%s\r\nUser-Agent: SOS2-Update/1.0\r\n"
                          "Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-                         net.path, net.host);
+                         net.path, net.host, port);
     if (net.request_size >= sizeof(net.request)) return false;
     net.sent = net.header_size = net.line_size = 0;
     net.body = 0;
@@ -501,7 +506,8 @@ static bool read_system_header(void) {
     uint32_t file_size;
     memcpy(&file_size, head + SYSTEM_FILE_SIZE, 4);
     if (memcmp(fields.magic, "SOS2UPDT", 8) || fields.version != 2 ||
-        fields.header_size != USER_UPDATE_HEADER ||
+        fields.header_size != USER_UPDATE_HEADER || file_size <= sizeof(head) ||
+        (net.length >= 0 && net.length != file_size) ||
         memcmp(fields.board, device->board, sizeof(fields.board)) ||
         !memchr(fields.release, 0, sizeof(fields.release)) || !fields.release[0])
         return false;
@@ -706,11 +712,10 @@ static bool begin_body(const unsigned char *rest, size_t n) {
         }
         /* A path keeps the host; anything else must be HTTPS. */
         if (location[0] == '/' && location[1] != '/') {
-            if (strlen(location) >= sizeof(net.path)) {
-                stop(true, "Redirect too long");
+            if (!set_path(location)) {
+                stop(true, "Invalid redirect path");
                 return false;
             }
-            strcpy(net.path, location);
         } else if (!parse_url(location)) {
             stop(true, "Redirect leaves HTTPS");
             return false;

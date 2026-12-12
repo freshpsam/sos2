@@ -67,7 +67,7 @@ struct pointer {
     struct field volume[2]; /* up, down: bits */
     struct usage_array consumer;
     uint8_t id, volume_id; /* the pointer's report and the volume keys' */
-    bool ids, used, pointing, volume_held[2];
+    bool ids, used, pointing, button_held, volume_held[2];
 };
 
 /* A gamepad: an XInput pad, or a HID one's controls in its report (id, where
@@ -99,7 +99,7 @@ static bool key_reset;
 static struct usb_pointer samples[SAMPLES];
 static unsigned sample_head, sample_tail;
 static int32_t pointer_x, pointer_y;
-static bool pointer_down;
+static bool ps2_down;
 static uint32_t screen_width = 1, screen_height = 1, area_left, area_top, area_width = 1,
                 area_height = 1;
 
@@ -170,8 +170,15 @@ static int32_t clamp(int64_t value, uint32_t start, uint32_t extent) {
                                               : (int32_t)value;
 }
 
+/* The shared pointer stays down until the last device holding it lets go. */
+static bool pointer_down(void) {
+    for (unsigned i = 0; i < POINTERS; ++i)
+        if (pointers[i].used && pointers[i].button_held) return true;
+    return ps2_down;
+}
+
 static void push_sample(int32_t wheel) {
-    struct usb_pointer sample = {pointer_x, pointer_y, wheel, pointer_down, true};
+    struct usb_pointer sample = {pointer_x, pointer_y, wheel, pointer_down(), true};
     unsigned next = (sample_tail + 1) % SAMPLES;
     if (next == sample_head) {
         /* Coalesce motion, but make room for a button transition: a final
@@ -188,6 +195,12 @@ static void push_sample(int32_t wheel) {
     }
     samples[sample_tail] = sample;
     sample_tail = next;
+}
+
+static void motion(int32_t dx, int32_t dy, int32_t wheel) {
+    pointer_x = clamp((int64_t)pointer_x + dx, area_left, area_width);
+    pointer_y = clamp((int64_t)pointer_y + dy, area_top, area_height);
+    push_sample(wheel);
 }
 
 static bool has_volume(const struct pointer *p) {
@@ -226,11 +239,10 @@ static void pointer_report(struct pointer *p, const uint8_t *report, uint32_t le
     }
     if (has_volume(p) && id == p->volume_id) volume_report(p, report, length);
     if (!p->pointing || id != p->id) return;
-    bool down = p->button.present && bits(report, length, p->button.offset, 1);
+    p->button_held = p->button.present && bits(report, length, p->button.offset, 1);
     int32_t wheel = p->wheel.present ? field_value(&p->wheel, report, length) : 0;
     if (p->x.relative) {
-        usb_hid_motion(field_value(&p->x, report, length), field_value(&p->y, report, length),
-                       wheel, down);
+        motion(field_value(&p->x, report, length), field_value(&p->y, report, length), wheel);
         return;
     }
     int64_t span_x = (int64_t)p->x.maximum - p->x.minimum + 1,
@@ -243,7 +255,6 @@ static void pointer_report(struct pointer *p, const uint8_t *report, uint32_t le
         pointer_y = clamp(((int64_t)field_value(&p->y, report, length) - p->y.minimum) *
                               screen_height / span_y,
                           area_top, area_height);
-    pointer_down = down;
     push_sample(wheel);
 }
 
@@ -717,24 +728,27 @@ bool usb_hid_attach(const struct usb_host *host, unsigned slot, unsigned interfa
 }
 
 void usb_hid_detach(const struct usb_host *host, unsigned slot) {
+    usb_hid_detach_endpoint(host, slot, 0);
+}
+
+/* DCI zero matches every endpoint on the device. */
+void usb_hid_detach_endpoint(const struct usb_host *host, unsigned slot, uint8_t dci) {
     for (unsigned i = 0; i < KEYBOARDS; ++i)
-        if (keyboard_is(&keyboards[i], host, slot)) {
+        if (keyboard_is(&keyboards[i], host, slot) && (!dci || keyboards[i].in.dci == dci)) {
             keyboards[i].used = false;
             key_reset = true;
         }
     for (unsigned i = 0; i < POINTERS; ++i)
-        if (pointer_is(&pointers[i], host, slot)) {
+        if (pointer_is(&pointers[i], host, slot) && (!dci || pointers[i].in.dci == dci)) {
             pointers[i].used = false;
             static const uint8_t codes[2] = {115, 114};
             for (unsigned k = 0; k < 2; ++k)
                 if (pointers[i].volume_held[k]) queue_key(codes[k], false);
-            if (pointer_down) {
-                pointer_down = false;
-                push_sample(0);
-            }
+            if (pointers[i].button_held && !pointer_down()) push_sample(0);
         }
     for (unsigned i = 0; i < USER_GAMEPAD_MAX; ++i)
-        if (gamepad_is(&gamepads[i], host, slot)) gamepads[i].used = false;
+        if (gamepad_is(&gamepads[i], host, slot) && (!dci || gamepads[i].in.dci == dci))
+            gamepads[i].used = false;
 }
 
 void usb_gamepad_read(struct user_gamepad *pads, unsigned count) {
@@ -745,10 +759,8 @@ void usb_gamepad_read(struct user_gamepad *pads, unsigned count) {
 void usb_hid_key(uint8_t code, bool down) { queue_key(code, down); }
 
 void usb_hid_motion(int32_t dx, int32_t dy, int32_t wheel, bool down) {
-    pointer_x = clamp((int64_t)pointer_x + dx, area_left, area_width);
-    pointer_y = clamp((int64_t)pointer_y + dy, area_top, area_height);
-    pointer_down = down;
-    push_sample(wheel);
+    ps2_down = down;
+    motion(dx, dy, wheel);
 }
 
 void usb_input_screen(uint32_t screen_w, uint32_t screen_h, uint32_t left, uint32_t top,

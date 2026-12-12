@@ -48,7 +48,10 @@ void board_handoff(struct platform_devices *d, uintptr_t dtb_address, struct fra
                      (size_t)desktop_left * 4;
     screen->width = desktop_width;
     screen->height = desktop_height;
-    /* A monitor's own pixels for the cursor, which stays on the desktop. */
+    /* Set the pointer bounds before network_init starts xHCI. Reports can
+     * arrive while the remaining USB devices are still being enumerated. */
+    usb_input_screen(monitor.width, monitor.height, desktop_left, desktop_top, desktop_width,
+                     desktop_height);
     cursor_init(screen, 1, 1);
     pci_scan(d);
     pc_devices_handoff(d, &monitor);
@@ -69,10 +72,7 @@ void board_pages_ready(struct platform_devices *d, struct framebuffer *screen) {
 }
 
 bool board_processes_ready(const struct platform_devices *d, const struct framebuffer *screen) {
-    (void)d;
     (void)screen;
-    usb_input_screen(monitor.width, monitor.height, desktop_left, desktop_top, desktop_width,
-                     desktop_height);
     acpi_power_start(d);
     pc_devices_start(d);
     return false;

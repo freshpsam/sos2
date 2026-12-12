@@ -874,6 +874,7 @@ static void restart_halted(void) {
             if (++t->halts > HALTS) {
                 pc_log("usb: device %u endpoint %u keeps failing: stopped", id, t->dci);
                 t->report = 0;
+                usb_hid_detach_endpoint(&xhci_usb_host, id, t->dci);
                 continue;
             }
             if (!usb_clear_halt(&(struct usb_endpoint){.slot = (uint8_t)id, .dci = t->dci})) {

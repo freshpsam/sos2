@@ -915,8 +915,7 @@ static bool desktop_pointer(const struct pointer_event *event) {
     int toolbar = header_hit(event->x, event->y);
     if (press) {
         toolbar_press = toolbar;
-        /* CLOSE takes the page's focus at once, HOME on release. */
-        if (toolbar == ACTION_CLOSE) set_focus(-1);
+        /* Keep focus until the action fires. A drag off Close cancels it. */
         if (toolbar >= 0) haptics_tap();
     }
     pressed = event->down && !event->cancelled;
@@ -1077,11 +1076,11 @@ void page_host_keyboard(const struct user_event *event) {
         page_host_home();
         return;
     }
-    /* A keyboard's Volume Down and Up (PCs, QEMU), a step a press and a
-     * repeat, as the devices' buttons step theirs. */
+    /* Volume Down and Up step the active output on each press and repeat. */
     if ((event->code == 114 || event->code == 115) && (event->flags & USER_EVENT_DOWN)) {
         key_owners[event->code] = -1;
-        page_host_volume(audio_volume_step(event->code == 115 ? 1 : -1), AUDIO_VOLUME_STEPS, false);
+        page_host_volume(audio_volume_step(event->code == 115 ? 1 : -1), AUDIO_VOLUME_STEPS,
+                         audio_headphones());
         return;
     }
     if (panel == PANEL_WIFI) {
@@ -1139,11 +1138,12 @@ static bool surface_changed(const struct page *p) {
 
 void page_host_screen_active(bool active) {
     if (!active) {
-        struct page *p = multitouch_page();
+        /* Boards discard input during standby, including key releases.
+         * Reset the focused page even if it doesn't request raw touch. */
+        current_modifiers = 0;
+        struct page *p = focused >= 0 ? page((unsigned)focused) : 0;
         if (p) {
-            /* Standby can end and start visibility between two event reads.
-             * Leave an explicit input reset ahead of any post-wake input. */
-            touch.raw |= touch.present != 0;
+            if (p->multitouch && touch.present) touch.raw = true;
             reset_page_input(p);
         } else {
             cancel_touches();

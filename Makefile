@@ -85,6 +85,10 @@ engine: sdk
 	$(PYTHON) tools/build_native_render.py build -j $(JOBS)
 	$(PYTHON) tools/build_native_webkit.py build -j $(JOBS)
 
+# When requested together, finish the bundle before any consumer checks it.
+DEVICES := redmi2 nexus5 gta7lite x64 x86
+run $(DEVICES): $(filter engine,$(MAKECMDGOALS))
+
 run: all
 	$(PROJECT) run --engine "$(ENGINE)" --storage "$(STORAGE)" -- $(RUN_ARGS)
 
@@ -110,10 +114,10 @@ x86: build/pc-x86/kernel.elf build/pc-x86/linux-boot.bin build/host/mkfs
 x64-run: $(filter x64,$(MAKECMDGOALS))
 	$(PROJECT) $@ -- $(RUN_ARGS)
 
-x86-run:
+x86-run: $(filter x86,$(MAKECMDGOALS))
 	$(PROJECT) $@ --storage "$(STORAGE)" -- $(RUN_ARGS)
 
-publish:
+publish: $(filter $(DEVICES),$(MAKECMDGOALS))
 	$(PROJECT) publish
 
 wpt-fetch:

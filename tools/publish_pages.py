@@ -15,12 +15,13 @@ import subprocess
 import sys
 import tempfile
 
+from android_boot import PAGE_SIZE, align
+from system_image import UPDATE_HEADER, update_header
 from targets import PAGES, TARGETS
 
 ROOT = Path(__file__).resolve().parents[1]
 BRANCH = 'gh-pages'
 DEVICES = [(t.name, t.title) for t in TARGETS.values()]
-WIRED = {t.name for t in TARGETS.values() if not t.wifi}
 
 
 def git(*args, env=None, data=None):
@@ -41,14 +42,16 @@ def pages_url():
     return f'https://{owner.lower()}.github.io/{repository}/'
 
 
-def load(directory, wired=False):
+def load(directory, device, url):
     """install.json and the files it lists, checked against their sizes and SHA-256s."""
     manifest_bytes = (directory/'install.json').read_bytes()
     manifest = json.loads(manifest_bytes)
+    target = TARGETS[device]
+    check_update_target(url, device, manifest)
     if manifest.get('wifi_profile') is not False:
         raise RuntimeError(f'{directory} carries a Wi-Fi profile, and Pages is public; '
                            'build it without REDMI2_WIFI_PROFILE, GTA7LITE_WIFI_PROFILE or NEXUS5_WIFI_PROFILE')
-    if not wired and manifest.get('wifi_firmware') is not True:
+    if target.wifi and manifest.get('wifi_firmware') is not True:
         raise RuntimeError(f'{directory}/install.json does not list the Wi-Fi firmware, and a device without it '
                            'could not update again; build it again with REDMI2_WIFI_FIRMWARE, '
                            'GTA7LITE_WIFI_FIRMWARE or NEXUS5_WIFI_FIRMWARE')
@@ -58,6 +61,16 @@ def load(directory, wired=False):
         if len(content) != entry['bytes'] or hashlib.sha256(content).hexdigest() != entry['sha256']:
             raise RuntimeError(f'{directory/name} does not match install.json; build it again')
         files[name] = content
+    if target.system_update:
+        update = files[target.update_file]
+        image = memoryview(update)[UPDATE_HEADER:]
+        if (not PAGE_SIZE < len(image) <= target.boot_limit or len(image) % PAGE_SIZE or
+                update[:UPDATE_HEADER] != update_header(manifest['release'], image, target.board.encode())):
+            raise RuntimeError(f'{directory}/{target.update_file} does not match the release')
+        if 'flash-boot.img' in files:
+            boot = files['flash-boot.img']
+            if image != boot.ljust(align(len(boot), PAGE_SIZE), b'\0'):
+                raise RuntimeError(f'{directory}/flash-boot.img does not match the update')
     files['install.json'] = manifest_bytes
     return manifest, files
 
@@ -104,8 +117,18 @@ def check_update_target(url, device, manifest):
         raise RuntimeError(f"the release manifest does not match the update target {device}")
     if device == 'x64':
         from package_pc import LOADER, PARTITION, RTWN_NOTICES
-        if set(manifest['files']) != {LOADER, PARTITION + '.xz', RTWN_NOTICES, target.update_file}:
-            raise RuntimeError('expected the x64 SATA release. Run make x64 before publishing')
+        expected = {LOADER, PARTITION + '.xz', RTWN_NOTICES, target.update_file}
+    elif device == 'x86':
+        from package_v86 import NAMES
+        expected = {NAMES[0], NAMES[1], NAMES[2] + '.xz'}
+    else:
+        expected = {'flash-boot.img', 'userdata.img', target.update_file}
+        if device == 'gta7lite':
+            expected.add('vbmeta-disabled.img')
+    # Publishing replaces this directory. A partial manifest would remove
+    # working first-install files from the site.
+    if set(manifest['files']) != expected:
+        raise RuntimeError(f'expected a complete {device} release. Run make {device} before publishing')
     if url != PAGES:
         raise RuntimeError(f'Update does not use {url}')
 
@@ -133,8 +156,7 @@ def publish(only=()):
         raise RuntimeError('no system images built')
     entries, releases, current = {}, {}, {}
     for device, title in built:
-        manifest, files = load(ROOT/'build'/(device+'-install'), device in WIRED)
-        check_update_target(url, device, manifest)
+        manifest, files = load(ROOT/'build'/(device+'-install'), device, url)
         entries.update({f'{device}/{name}': content for name, content in files.items()})
         releases[title] = manifest['release']
         current[device] = manifest

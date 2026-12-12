@@ -67,6 +67,8 @@ void usb_hid_report(const struct usb_host *host, unsigned slot, uint8_t dci, con
                     uint32_t length);
 /* A device gone: its keyboards, pointers and gamepads let go. */
 void usb_hid_detach(const struct usb_host *host, unsigned slot);
+/* A permanently stopped interrupt endpoint on a device still connected. */
+void usb_hid_detach_endpoint(const struct usb_host *host, unsigned slot, uint8_t dci);
 /* What an attached interface is, as these bits. */
 enum { USB_HID_KEYBOARD = 1, USB_HID_POINTER = 2, USB_HID_VOLUME = 4, USB_HID_GAMEPAD = 8 };
 unsigned usb_hid_kinds(const struct usb_host *host, unsigned slot, uint8_t dci);

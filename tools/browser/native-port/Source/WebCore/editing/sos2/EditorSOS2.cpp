@@ -56,9 +56,10 @@ static RefPtr<DocumentFragment> createFragmentFromPasteboardData(Pasteboard &pas
 
     if (!allowPlainText) return nullptr;
 
-    if (types.contains("text/plain;charset=utf-8"_s)) {
+    for (auto type : {"text/plain"_s, "text/plain;charset=utf-8"_s}) {
+        if (!types.contains(type)) continue;
         chosePlainText = true;
-        return createFragmentFromText(range, pasteboard.readString("text/plain;charset=utf-8"_s));
+        return createFragmentFromText(range, pasteboard.readString(type));
     }
 
     return nullptr;

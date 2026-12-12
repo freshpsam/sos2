@@ -418,7 +418,7 @@ and return zero while the send buffer is full. Other processes get
 | `USER_EVENT_KEY` (2) | A key of a keyboard or the touch keyboard. `code` is its physical key number, as Linux's input codes (28 Enter, 30 A). `flags`: `USER_EVENT_DOWN` for a press, with `USER_EVENT_REPEAT` when held; neither for a release. The kernel maps no layout: the program does. |
 | `USER_EVENT_WHEEL` (3) | Wheel steps `delta_x`, `delta_y` (up is positive) at (`x`, `y`). |
 | `USER_EVENT_FOCUS` (4) | The program gained (`USER_EVENT_FOCUSED` in `flags`) or lost the keyboard. |
-| `USER_EVENT_RESET` (5) | Input was lost (a full queue, a keyboard that failed or reset): no key or button is down any more. |
+| `USER_EVENT_RESET` (5) | After input loss or standby, treat all keys and buttons as released. |
 | `USER_EVENT_SURFACE` (6) | What the surface is now: `x` is its width and `y` the rows in view, 432, 218 above the touch keyboard, or 0 while the surface is not on screen, when a program may skip drawing. A process's first event is one, and another comes whenever any of this changes; it is never lost to a full queue. |
 | `USER_EVENT_COMMAND` (7) | A web page's: [`SYS_BROWSER_COMMAND`](#system-programs) has a command. |
 | `USER_EVENT_TOUCH` (8) | A contact at (`x`, `y`) on the surface. `code` is its ID, from 0 to `USER_TOUCH_CONTACT_MAX - 1`. `DOWN` with `TOUCH_BEGIN` starts a contact, `DOWN` alone moves it, no flags release it, and `CANCEL` ends it without a release. Motion can be coalesced per ID. Release and cancellation positions are the last known points in the surface. |
@@ -885,7 +885,7 @@ Shell's TinyCC compiler accepts C.
 | Queued events | 128 |
 | Gamepads | 4, USB |
 | Memory | 544 MiB (32-bit), 1 GiB (64-bit), within free RAM |
-| Threads | 64 |
+| Threads | 128 |
 | Open files and directories | 64 |
 | Path | 127 bytes |
 | Native file | Persistent SOS2 userdata up to 2,147,483,647 bytes, other writable volumes up to 32 MiB |

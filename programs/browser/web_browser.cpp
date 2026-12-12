@@ -81,12 +81,17 @@ static void load(WebCore::LocalFrame &frame, URL &&target) {
 
 bool browserCanGoBack() { return backAvailable; }
 
-bool browserNotice(const String &text) {
-    // At most the line's bytes, cut between characters.
-    auto encoded = text.simplifyWhiteSpace(isASCIIWhitespace<char16_t>).utf8();
+// Both titles and notices use the same byte budget. Cut between characters.
+static size_t titleLength(const CString &encoded) {
     size_t length = std::min<size_t>(encoded.length(), USER_BROWSER_TITLE_MAX);
     while (length < encoded.length() && length && (encoded.data()[length] & 0xc0) == 0x80)
         --length;
+    return length;
+}
+
+bool browserNotice(const String &text) {
+    auto encoded = text.simplifyWhiteSpace(isASCIIWhitespace<char16_t>).utf8();
+    size_t length = titleLength(encoded);
     return length && !sos2_browser_notice(encoded.data(), length);
 }
 
@@ -155,7 +160,7 @@ void publishBrowserState(WebCore::Page &page) {
     auto encoded = url.string().utf8(), title = frame->document()->title().utf8();
     if (encoded.length() <= USER_BROWSER_URL_MAX)
         memcpy(state.url, encoded.data(), encoded.length());
-    size_t length = std::min<size_t>(title.length(), USER_BROWSER_TITLE_MAX);
+    size_t length = titleLength(title);
     memcpy(state.title, title.data(), length);
     if (forcePublish || memcmp(&previous, &state, sizeof(state))) {
         if (!sos2_browser_state(&state)) {

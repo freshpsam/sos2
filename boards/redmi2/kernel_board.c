@@ -137,7 +137,7 @@ enum board_power board_power_poll(void) {
 /* The volume keys step the loudspeaker's level, which the header shows. */
 static void volume_poll(void) {
     int step = redmi2_volume_key();
-    if (step) page_host_volume(redmi2_audio_volume(step), AUDIO_VOLUME_STEPS, false);
+    if (step) page_host_volume(audio_volume_step(step), AUDIO_VOLUME_STEPS, false);
 }
 
 void board_input(struct pointer_event *event) {

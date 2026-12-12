@@ -101,7 +101,7 @@ void board_input(struct pointer_event *event) {
     nexus5_cpu_clock_poll(process_user_us());
     /* The volume keys step the loudspeaker's level, which the header shows. */
     int step = nexus5_volume_key();
-    if (step) page_host_volume(nexus5_audio_volume(step), AUDIO_VOLUME_STEPS, false);
+    if (step) page_host_volume(audio_volume_step(step), AUDIO_VOLUME_STEPS, false);
 }
 
 void board_after_frame(void) { }

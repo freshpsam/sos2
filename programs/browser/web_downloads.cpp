@@ -35,8 +35,7 @@ constexpr auto downloadsFolder = "/data/downloads"_s;
 constexpr size_t longestName = 96;
 
 // A name with what other systems refuse in one replaced, and the dots and
-// spaces around it gone, so no name is hidden, a folder's or empty; longer
-// than longestName, its end cut before its extension.
+// spaces around it gone, so no name is hidden or a folder's.
 String safeName(const String &name) {
     StringBuilder safe;
     for (unsigned i = 0; i < name.length(); ++i) {
@@ -44,19 +43,7 @@ String safeName(const String &name) {
         bool refused = c < 0x20 || c == 0x7f || (c < 0x80 && strchr("/\\:*?\"<>|", int(c)));
         safe.append(refused ? char16_t('_') : c);
     }
-    auto result = safe.toString().trim([](char16_t c) { return c == ' ' || c == '.'; });
-    if (result.utf8().length() <= longestName) return result;
-    size_t dot = result.reverseFind('.');
-    auto extension =
-        dot != notFound && result.length() - dot <= 16 ? result.substring(dot) : String();
-    auto base = result.left(result.length() - extension.length());
-    while (!base.isEmpty() && base.utf8().length() + extension.utf8().length() > longestName) {
-        // A surrogate pair goes whole.
-        unsigned length = base.length();
-        bool pair = length > 1 && (base[length - 1] & 0xfc00) == 0xdc00;
-        base = base.left(length - (pair ? 2 : 1));
-    }
-    return makeString(base, extension);
+    return safe.toString().trim([](char16_t c) { return c == ' ' || c == '.'; });
 }
 
 // What a download is called: see web_downloads.h.
@@ -70,7 +57,17 @@ String fileName(const String &suggested, const ResourceResponse &response, const
         auto extension = MIMETypeRegistry::preferredExtensionForMIMEType(response.mimeType());
         if (!extension.isEmpty()) name = makeString(name, '.', extension);
     }
-    return name;
+    // Count the extension too, including one supplied by the MIME type.
+    // Cut the base at a character boundary without re-encoding every prefix.
+    auto encoded = name.utf8();
+    if (encoded.length() <= longestName) return name;
+    size_t dot = name.reverseFind('.');
+    auto extension = dot != notFound && name.length() - dot <= 16 ? name.substring(dot) : String();
+    size_t length = longestName - extension.utf8().length();
+    while (length && (encoded.data()[length] & 0xc0) == 0x80) --length;
+    while (length && (encoded.data()[length - 1] == ' ' || encoded.data()[length - 1] == '.'))
+        --length;
+    return makeString(String::fromUTF8(std::span<const char>(encoded.data(), length)), extension);
 }
 
 // The n-th name for a file: " (n)" before its extension.
@@ -102,6 +99,11 @@ public:
     // Names the file from the response and opens its part. False, the
     // failure told, when it cannot.
     bool begin(const ResourceResponse &response) {
+        // Local resources can also return HTTP error pages.
+        if (response.httpStatusCode() >= 400) {
+            fail(makeString("the server answered "_s, response.httpStatusCode()));
+            return false;
+        }
         m_base = fileName(m_suggestedName, response, m_url);
         mkdir(downloadsFolder.characters(), 0700);
         // The first name free as a file and as a part (another download's).
@@ -207,9 +209,7 @@ private:
     // A server's error page is no download.
     void didReceiveResponseAsync(ResourceHandle *, ResourceResponse &&response,
                                  CompletionHandler<void()> &&completion) final {
-        if (response.httpStatusCode() >= 400)
-            fail(makeString("the server answered "_s, response.httpStatusCode()));
-        else begin(response);
+        begin(response);
         completion();
     }
 

@@ -115,6 +115,8 @@ static int copy_file(lfs_t *fs, const char *operation, const char *path, const c
                 break;
             }
         if (n < 0) r = (int)n;
+        /* A short final write may still be buffered when the disk fills. */
+        else if (fflush(stdout) || ferror(stdout)) r = LFS_ERR_IO;
     } else {
         size_t n;
         while ((n = fread(buffer, 1, sizeof(buffer), input))) {

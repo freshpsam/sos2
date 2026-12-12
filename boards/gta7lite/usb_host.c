@@ -372,6 +372,7 @@ static void endpoint_poll(unsigned ep) {
         write16(RXCSR, 0);
         if (++e->errors >= ERRORS) {
             e->armed = false;
+            usb_hid_detach_endpoint(&musb_host, 1, e->dci);
             host.problem = "it stopped answering";
         } else write16(RXCSR, RX_REQPKT);
     } else if (csr & RX_PKTRDY) {

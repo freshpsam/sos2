@@ -36,6 +36,12 @@ struct file {
     uint32_t queues;
 };
 
+/* Threads sharing the render node can create and use queues concurrently.
+ * Only the highest assigned id is shared, with no per-queue state. */
+static bool valid_queue(const struct file *file, uint32_t id) {
+    return id <= __atomic_load_n(&file->queues, __ATOMIC_RELAXED);
+}
+
 /* A buffer object: its kernel handle and where the kernel mapped it; no
  * mapping yet while its buffer is being made (reserve). */
 struct object {
@@ -286,7 +292,7 @@ static int gem_submit(struct file *file, struct drm_msm_gem_submit *s) {
     const uint32_t allowed = MSM_PIPE_ID_MASK | MSM_SUBMIT_NO_IMPLICIT | MSM_SUBMIT_FENCE_FD_IN;
     if ((s->flags & MSM_PIPE_ID_MASK) != MSM_PIPE_3D0 || (s->flags & ~allowed) ||
         s->nr_in_syncobjs || s->nr_out_syncobjs || !s->nr_cmds ||
-        s->nr_bos > USER_GPU_ADRENO_HANDLE_MAX || (s->queueid && s->queueid > file->queues))
+        s->nr_bos > USER_GPU_ADRENO_HANDLE_MAX || !valid_queue(file, s->queueid))
         return fail(EINVAL);
     const struct drm_msm_gem_submit_bo *bos = (const void *)(uintptr_t)s->bos;
     const struct drm_msm_gem_submit_cmd *cmds = (const void *)(uintptr_t)s->cmds;
@@ -369,7 +375,7 @@ static int msm_ioctl(struct file *file, unsigned long request, void *argument) {
         case DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT: return gem_submit(file, argument);
         case DRM_COMMAND_BASE + DRM_MSM_WAIT_FENCE: {
             const struct drm_msm_wait_fence *w = argument;
-            if (w->queueid > file->queues) return fail(EINVAL);
+            if (!valid_queue(file, w->queueid)) return fail(EINVAL);
             return w->fence ? adreno_wait(w->fence, 0, microseconds_left(&w->timeout)) : 0;
         }
         case DRM_COMMAND_BASE + DRM_MSM_GEM_MADVISE:
@@ -378,16 +384,14 @@ static int msm_ioctl(struct file *file, unsigned long request, void *argument) {
         case DRM_COMMAND_BASE + DRM_MSM_SUBMITQUEUE_NEW: {
             struct drm_msm_submitqueue *q = argument;
             if (q->flags & ~(uint32_t)MSM_SUBMITQUEUE_ALLOW_PREEMPT || q->prio) return fail(EINVAL);
-            pthread_mutex_lock(&lock);
-            q->id = ++file->queues;
-            pthread_mutex_unlock(&lock);
+            q->id = __atomic_add_fetch(&file->queues, 1, __ATOMIC_RELAXED);
             return 0;
         }
         case DRM_COMMAND_BASE + DRM_MSM_SUBMITQUEUE_CLOSE: return 0;
         case DRM_COMMAND_BASE + DRM_MSM_SUBMITQUEUE_QUERY: {
             struct drm_msm_submitqueue_query *q = argument;
             struct user_gpu_adreno_status status;
-            if (q->param != MSM_SUBMITQUEUE_PARAM_FAULTS || q->id > file->queues)
+            if (q->param != MSM_SUBMITQUEUE_PARAM_FAULTS || !valid_queue(file, q->id))
                 return fail(EINVAL);
             if (!q->data) {
                 q->len = sizeof(uint64_t);

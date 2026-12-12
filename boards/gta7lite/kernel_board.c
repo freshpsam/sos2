@@ -27,10 +27,10 @@ extern char __image_start[], __image_end[];
 static void volume_poll(void) {
     static bool headphones;
     int step = gta7lite_volume_key();
-    bool plugged = gta7lite_audio_headphones();
+    bool plugged = audio_headphones();
     if (!step && plugged == headphones) return;
     headphones = plugged;
-    page_host_volume(gta7lite_audio_volume(step), AUDIO_VOLUME_STEPS, plugged);
+    page_host_volume(audio_volume_step(step), AUDIO_VOLUME_STEPS, plugged);
 }
 
 /* Long boot work (expanding the ramdisk, page tables, zeroing pages) reports

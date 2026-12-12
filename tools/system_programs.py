@@ -19,16 +19,22 @@ def update_includes():
 
 
 def sources():
-    """System C sources, their headers, the SDK and the resource bundle packer."""
-    found = {ROOT/'tools/runtime_bundle.py', ROOT/'tools/build_native_runtime.py',
-             ROOT/'tools/targets.py', Path(__file__).resolve()}
+    """System programs, the browser port, the SDK and the resource bundle packer."""
+    tools = ROOT/'tools'
+    found = {tools/name for name in ('runtime_bundle.py', 'targets.py', 'system_programs.py',
+                                     'arch.py', 'browser_fonts.py', 'font_subset.cc',
+                                     'browser/icu-sos2.mk', 'browser/mbedtls-sos2.h')}
+    found.update(tools.glob('build_native_*.py'))
+    found.update((tools/'browser/patches').glob('*.patch'))
+    found.update((tools/'browser').glob('native-*.lock.json'))
     found.update(shell.sources())
     inputs = [ROOT/'kernel/graphics.c', *runtime.program_sources(UPDATE)]
     flags = [*runtime.sdk_flags(), *[f'-I{path}' for path in update_includes()]]
     listed = subprocess.run([arch.tool('gcc'), *flags, '-MM', *inputs], cwd=ROOT,
                             check=True, capture_output=True, text=True).stdout
     found.update((ROOT/word).resolve() for word in listed.replace('\\\n', ' ').split() if not word.endswith(':'))
-    found.update(path.resolve() for path in (ROOT/'sdk').rglob('*') if path.is_file())
+    for directory in ('sdk', 'programs/browser', 'tools/browser/native-port'):
+        found.update(path.resolve() for path in (ROOT/directory).rglob('*') if path.is_file())
     return sorted(found)
 
 

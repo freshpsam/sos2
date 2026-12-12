@@ -63,7 +63,8 @@ enum transfer { NO_TRANSFER, RETRIEVE, LIST, NAMES, FACTS, STORE };
 /* The worker's one-off steps. A transfer's reads and writes follow from its
  * state (step_wanted). */
 enum request {
-    NO_REQUEST, INFO, MAKE, REMOVE_FILE, REMOVE_DIRECTORY, RENAME, OPEN_FILE, CLOSE_FILE
+    NO_REQUEST, INFO, CHANGE_DIRECTORY, MAKE, REMOVE_FILE, REMOVE_DIRECTORY, RENAME,
+    OPEN_FILE, CLOSE_FILE
 };
 enum step { NO_STEP, REQUEST, TRUNCATE, READ, WRITE };
 
@@ -295,7 +296,9 @@ static int32_t open_transfer(struct session *s) {
     if (s->transfer == STORE) {
         /* Its file is emptied once the upload's data comes (step_wanted):
          * one whose data connection fails leaves the file as it was. */
-        handle = path_call(SYS_FILE_OPEN, s->path, USER_FILE_WRITE | USER_FILE_CREATE, 0);
+        unsigned flags = USER_FILE_WRITE;
+        if (!s->offset || s->append) flags |= USER_FILE_CREATE;
+        handle = path_call(SYS_FILE_OPEN, s->path, flags, 0);
         if (handle < 0) return handle;
         s->handle = (uint32_t)handle;
         s->truncate = !s->append && !s->offset;
@@ -323,9 +326,38 @@ static int32_t open_transfer(struct session *s) {
     return result < 0 ? result : 0;
 }
 
+/* Apply working directory changes in file operation order, even when a
+ * session's reply has to wait. Follow renamed ancestors in every session.
+ * On removal, step up to the parent. */
+static void directory_changed(const char *from, const char *to) {
+    size_t n = strlen(from);
+    for (unsigned i = 0; i < SESSIONS; ++i) {
+        struct session *s = &state.sessions[i];
+        char *cwd = s->cwd;
+        if (s->phase != READY || strlen(cwd) < n || memcmp(cwd, from, n) ||
+            (cwd[n] && cwd[n] != '/')) continue;
+        if (!to) {
+            (void)resolve(from, "..", cwd);
+            continue;
+        }
+        size_t length = strlen(to), suffix = strlen(cwd + n);
+        if (length + suffix > USER_PATH_MAX) suffix = 0;
+        memmove(cwd + length, cwd + n, suffix);
+        memcpy(cwd, to, length);
+        cwd[length + suffix] = 0;
+    }
+}
+
 static int32_t request(struct session *s) {
     switch (s->request) {
         case INFO: return path_call(SYS_PATH_INFO, s->path, pointer(&s->info), 0);
+        case CHANGE_DIRECTORY: {
+            int32_t result = path_call(SYS_PATH_INFO, s->path, pointer(&s->info), 0);
+            if (result) return result;
+            if (s->info.type != USER_PATH_DIRECTORY) return USER_ENOTDIR;
+            strcpy(s->cwd, s->path);
+            return 0;
+        }
         case MAKE: return path_call(SYS_PATH_MKDIR, s->path, 0, 0);
         case REMOVE_FILE:
         case REMOVE_DIRECTORY: {
@@ -336,9 +368,15 @@ static int32_t request(struct session *s) {
                 return USER_EISDIR;
             if (s->request == REMOVE_DIRECTORY && s->info.type != USER_PATH_DIRECTORY)
                 return USER_ENOTDIR;
-            return path_call(SYS_PATH_REMOVE, s->path, 0, 0);
+            result = path_call(SYS_PATH_REMOVE, s->path, 0, 0);
+            if (!result && s->request == REMOVE_DIRECTORY) directory_changed(s->path, 0);
+            return result;
         }
-        case RENAME: return path_call(SYS_PATH_RENAME, s->from, pointer(s->path), strlen(s->path));
+        case RENAME: {
+            int32_t result = path_call(SYS_PATH_RENAME, s->from, pointer(s->path), strlen(s->path));
+            if (!result) directory_changed(s->from, s->path);
+            return result;
+        }
         case OPEN_FILE: return open_transfer(s);
         case CLOSE_FILE: return close_file(s);
         default: return USER_EINVAL;
@@ -662,12 +700,7 @@ static void start_transfer(struct session *s, enum transfer kind, const char *ar
 }
 
 static void cwd_done(struct session *s) {
-    if (!s->result && s->info.type != USER_PATH_DIRECTORY) s->result = USER_ENOTDIR;
-    if (s->result) reply(s, error_text(s->result));
-    else {
-        strcpy(s->cwd, s->path);
-        reply(s, "250 Directory changed\r\n");
-    }
+    reply(s, s->result ? error_text(s->result) : "250 Directory changed\r\n");
 }
 
 static void size_done(struct session *s) {
@@ -847,8 +880,10 @@ static void execute(struct session *s, const char *verb, const char *argument) {
         char text[48 + 2 * PATH_BYTES];
         stpcpy(quoted(stpcpy(text, "257 "), s->cwd), " is the current directory\r\n");
         reply(s, text);
-    } else if (same(verb, "CWD") || same(verb, "XCWD")) path_command(s, argument, INFO, cwd_done);
-    else if (same(verb, "CDUP") || same(verb, "XCUP")) path_command(s, "..", INFO, cwd_done);
+    } else if (same(verb, "CWD") || same(verb, "XCWD"))
+        path_command(s, argument, CHANGE_DIRECTORY, cwd_done);
+    else if (same(verb, "CDUP") || same(verb, "XCUP"))
+        path_command(s, "..", CHANGE_DIRECTORY, cwd_done);
     else if (same(verb, "TYPE")) {
         char type = (char)(argument[0] & ~32);
         reply(s, type == 'A' || type == 'I' || type == 'L' ? "200 Type set\r\n"

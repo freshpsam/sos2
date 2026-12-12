@@ -700,10 +700,9 @@ desktop. Launch built apps from the dock.
 | Tablet | Speakers, or headphones in its jack | `boards/gta7lite/audio.c` ([details](gta7lite.md#loader-and-hardware)) |
 | PC | HD Audio | `boards/pc/hda.c` ([details](x64.md#its-devices)) |
 
-The devices' volume keys step the volume, with shared steps and key timing
-(`audio_mix_volume`, `kernel/volume_keys.c`). Where no codec keeps a volume
-(PC, QEMU), the drivers apply a mixer volume at the same steps, which a
-keyboard's volume keys step (`audio_volume_step`). `make run` plays through
+Keyboard volume keys and the devices' own buttons adjust the same mixer
+level (`audio_volume_step`, `audio_mix_volume`). The tablet keeps separate
+levels for its speakers and headphones. `make run` plays through
 PulseAudio or PipeWire when one runs; `RUN_ARGS='--audio none'` leaves the
 device out, and `'--audio wav:FILE'` records it.
 

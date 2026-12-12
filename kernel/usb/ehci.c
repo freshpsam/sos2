@@ -422,6 +422,7 @@ static void endpoint_poll(unsigned slot, unsigned i) {
          * kept, unless it keeps failing. */
         volatile struct qh *q = &interrupt_qhs[slot - 1][i];
         if (++e->errors >= ERRORS) {
+            usb_hid_detach_endpoint(&host, slot, e->dci);
             hc.problem = "it stopped answering";
             return;
         }

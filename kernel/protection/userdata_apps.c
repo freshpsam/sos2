@@ -75,14 +75,17 @@ static bool load(const char *id, struct vm_space *space, user_ptr *entry) {
     return !lfs_file_close(fs, &io.file) && ok;
 }
 
+/* The dock must still let the user return to the running instance.
+ * It keeps its original identity until the process closes. */
+static bool defer_refresh(struct app *app) {
+    if (!app || !process_app_running(app)) return false;
+    app->changed = true;
+    return true;
+}
+
 static void refresh(const char *id) {
     struct app *app = apps_find(id);
-    if (app && process_app_running(app)) {
-        /* The dock must still let the user return to the running instance.
-         * It keeps its original identity until the process closes. */
-        app->changed = true;
-        return;
-    }
+    if (defer_refresh(app)) return;
     char path[PATH_BYTES];
     char *end = stpcpy(stpcpy(path, "/apps/"), id);
     struct lfs_info info;
@@ -91,6 +94,8 @@ static void refresh(const char *id) {
     struct app_launcher label;
     bool named = directory && launcher(path, &label);
     bool runnable = named && load(id, 0, 0);
+    /* File reads can yield to a tap on the old icon. */
+    if (defer_refresh(app)) return;
     apps_publish(id, directory, named ? &label : 0, runnable);
 }
 

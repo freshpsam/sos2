@@ -42,6 +42,8 @@ struct audio_device {
      * says so; NULL where there is none. */
     bool (*pending)(void);
     void (*service)(void);
+    /* True when the output has switched to headphones, if supported. */
+    bool (*headphones)(void);
 };
 
 /* The target's output driver. A missing device leaves the mixer playing silently. */
@@ -65,10 +67,9 @@ enum { AUDIO_VOLUME_STEPS = 15 };
  * for a single loudspeaker. */
 void audio_mix_volume(struct audio_frame *out, uint32_t count, unsigned level, bool mono);
 
-/* The volume the drivers apply where no codec of the board's keeps one (a
- * PC's HD Audio, QEMU's virtio-sound): 12 at boot, as the devices start;
- * step moves it by one, up or down, which a keyboard's volume keys do
- * (page_host.c), and returns it. */
+/* Device buttons and keyboard volume keys adjust the same output. Speakers
+ * and headphones keep separate levels, initially 12 and 7 respectively. */
+bool audio_headphones(void);
 unsigned audio_volume(void);
 unsigned audio_volume_step(int step);
 #endif

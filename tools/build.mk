@@ -274,21 +274,23 @@ build/nexus5/boot.dtb: boards/nexus5/boot.dts tools/dtc.py
 	@mkdir -p $(@D)
 	$(PYTHON) tools/dtc.py -I dts -O dtb -o $@ $<
 
-# The host tools, each compiled in one step: a preprocessing pass writes their headers'
-# rules (-MMD would keep only the last source's), so $^ holds headers too.
+# Each tool is compiled in one step. Generate dependencies separately since
+# -MMD would keep only the last source's. Don't compile from $^ because
+# old dependency files can still name sources removed from a tool.
 HOST_FS_FLAGS := -Iinclude -Ithird_party/littlefs -DLFS_CONFIG=sos2_lfs_config.h -DSOS2_LFS_HOST
 HOST_TOOLS := build/host/mkfs build/host/fs-image build/host/install-pc
+.SECONDEXPANSION:
 build/host/mkfs: HOST_TOOL_FLAGS := $(HOST_FS_FLAGS)
-build/host/mkfs: tools/mkfs.c third_party/littlefs/lfs.c
+build/host/mkfs: HOST_TOOL_SOURCES := tools/mkfs.c third_party/littlefs/lfs.c
 build/host/fs-image: HOST_TOOL_FLAGS := $(HOST_FS_FLAGS) -Iarch/x64/include
-build/host/fs-image: tools/fs_image.c third_party/littlefs/lfs.c
+build/host/fs-image: HOST_TOOL_SOURCES := tools/fs_image.c third_party/littlefs/lfs.c
 build/host/install-pc: HOST_TOOL_FLAGS := -Iinclude -Iarch/x64/include
 build/host/install-pc: HOST_TOOL_LIBS := -lblkid
-build/host/install-pc: tools/install_pc.c kernel/protection/disk_partition.c kernel/protection/sha256.c
-$(HOST_TOOLS): tools/build.mk
+build/host/install-pc: HOST_TOOL_SOURCES := tools/install_pc.c kernel/protection/disk_partition.c kernel/protection/sha256.c
+$(HOST_TOOLS): tools/build.mk $$(HOST_TOOL_SOURCES)
 	@mkdir -p $(@D)
-	$(HOST_CC) $(HOST_CFLAGS) $(HOST_TOOL_FLAGS) -MM -MP -MT $@ $(filter %.c,$^) > $@.d
-	$(HOST_CC) $(HOST_CFLAGS) $(HOST_TOOL_FLAGS) $(filter %.c,$^) $(HOST_TOOL_LIBS) -o $@
+	$(HOST_CC) $(HOST_CFLAGS) $(HOST_TOOL_FLAGS) -MM -MP -MT $@ $(HOST_TOOL_SOURCES) > $@.d
+	$(HOST_CC) $(HOST_CFLAGS) $(HOST_TOOL_FLAGS) $(HOST_TOOL_SOURCES) $(HOST_TOOL_LIBS) -o $@
 
 # Update identifies the board. The store and AHCI also use its boot limit.
 $(filter %/kernel/protection/system_update.o %/kernel/protection/emmc_store.o %/boards/pc/ahci.o,$(PHONE_OBJECTS) $(GTA7LITE_OBJECTS) $(NEXUS5_OBJECTS) $(PC_OBJECTS) $(PC_X86_OBJECTS)): $(TARGETS_MK)

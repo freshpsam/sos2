@@ -119,14 +119,17 @@ void audio_mix(struct audio_frame *out, uint32_t count) {
     }
 }
 
-static unsigned volume = 12;
+static unsigned volume[2] = {12, 7};
 
-unsigned audio_volume(void) { return volume; }
+bool audio_headphones(void) { return device.headphones && device.headphones(); }
+
+unsigned audio_volume(void) { return volume[audio_headphones()]; }
 
 unsigned audio_volume_step(int step) {
-    if (step > 0 && volume < AUDIO_VOLUME_STEPS) ++volume;
-    if (step < 0 && volume > 0) --volume;
-    return volume;
+    unsigned *level = &volume[audio_headphones()];
+    if (step > 0 && *level < AUDIO_VOLUME_STEPS) ++*level;
+    if (step < 0 && *level) --*level;
+    return *level;
 }
 
 /* Q15 gains of the volume's steps. */

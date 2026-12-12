@@ -1008,6 +1008,7 @@ int pthread_rwlockattr_destroy(pthread_rwlockattr_t *a) {
 
 static struct barrier {
     uint32_t used, count, arrived, generation;
+    struct sos2_lock lock;
 } barriers[BARRIERS];
 
 static struct barrier *barrier(pthread_barrier_t *handle) {
@@ -1035,7 +1036,10 @@ int pthread_barrier_init(pthread_barrier_t *handle, const pthread_barrierattr_t 
 int pthread_barrier_destroy(pthread_barrier_t *handle) {
     struct barrier *b = barrier(handle);
     if (!b) return EINVAL;
-    if (sos2_load(&b->arrived)) return EBUSY;
+    sos2_lock(&b->lock);
+    unsigned arrived = b->arrived;
+    sos2_unlock(&b->lock);
+    if (arrived) return EBUSY;
     sos2_store(handle, 0);
     sos2_store(&b->used, 0);
     return 0;
@@ -1044,13 +1048,18 @@ int pthread_barrier_destroy(pthread_barrier_t *handle) {
 int pthread_barrier_wait(pthread_barrier_t *handle) {
     struct barrier *b = barrier(handle);
     if (!b) return EINVAL;
+    /* An arrival must join the generation it sampled. With more callers
+     * than participants, the next round can start before anyone wakes. */
+    sos2_lock(&b->lock);
     uint32_t generation = sos2_load(&b->generation);
-    if (__atomic_add_fetch(&b->arrived, 1, __ATOMIC_ACQ_REL) == b->count) {
-        sos2_store(&b->arrived, 0);
-        __atomic_add_fetch(&b->generation, 1, __ATOMIC_RELEASE);
+    if (++b->arrived == b->count) {
+        b->arrived = 0;
+        sos2_store(&b->generation, generation + 1);
+        sos2_unlock(&b->lock);
         sos2_thread_wake(&b->generation, UINT32_MAX);
         return PTHREAD_BARRIER_SERIAL_THREAD;
     }
+    sos2_unlock(&b->lock);
     while (sos2_load(&b->generation) == generation)
         sos2_thread_wait(&b->generation, generation, USER_THREAD_WAIT_FOREVER);
     return 0;

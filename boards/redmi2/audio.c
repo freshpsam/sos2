@@ -191,8 +191,7 @@ enum {
     STALL_US = 500000,
     LAP_US = RING * 1000000ull / USER_AUDIO_RATE, /* 256 ms */
     IDLE_US = 3000000,
-    MIX_FRAMES = 512,
-    SPEAKER_VOLUME = 12
+    MIX_FRAMES = 512
 };
 
 /* Static, so uncached and at its physical address (boards/redmi2/kernel.ld,
@@ -201,8 +200,6 @@ enum {
 static uint32_t ring[RING] __attribute__((aligned(4096)));
 
 static enum { OFF, ON, FAILED } state;
-
-static unsigned volume = SPEAKER_VOLUME;
 
 /* Frame counts since power-up: played by the DMA, as its position moved;
  * audio written; and the ring written up to, audio or silence. read_at is
@@ -508,17 +505,11 @@ static void mix(uint64_t at, uint32_t count) {
     static struct audio_frame frames[MIX_FRAMES] __attribute__((section(".cpu_private")));
     while (count) {
         uint32_t n = count < MIX_FRAMES ? count : MIX_FRAMES;
-        audio_mix_volume(frames, n, volume, true);
+        audio_mix_volume(frames, n, audio_volume(), true);
         ring_write(at, frames, n);
         at += n;
         count -= n;
     }
-}
-
-unsigned redmi2_audio_volume(int step) {
-    if (step > 0 && volume < AUDIO_VOLUME_STEPS) ++volume;
-    if (step < 0 && volume) --volume;
-    return volume;
 }
 
 bool redmi2_audio_quiet(void) { return state != ON; }

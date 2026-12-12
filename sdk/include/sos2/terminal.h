@@ -55,8 +55,8 @@ void term_start(void);
 int term_getchar(void);
 int term_keyboard(void);
 void term_touch_keyboard(int wanted);
-/* The pointer or finger: the button mask (left 1, right 2, middle 4; a finger
- * is the left button) and its position in display pixels. */
+/* The pointer or finger: the primary button (1 down, 0 up) and its
+ * position in display pixels. */
 int term_mouse(int *x, int *y);
 void term_gestures(int enabled);
 void term_tap(int *col, int *row);

@@ -204,10 +204,7 @@ bool nexus5_q6_close(void);
  * the reverse. */
 const char *nexus5_speaker(bool on);
 
-/* The loudspeaker's level (audio.c): the volume step after a key's step
- * (+1, -1, or 0 to read it); the volume keys (keys.c): +1 for a Volume Up
- * step, -1 for Volume Down, else 0. */
-unsigned nexus5_audio_volume(int step);
+/* The volume keys (keys.c): +1 for a Volume Up step, -1 for Volume Down, else 0. */
 int nexus5_volume_key(void);
 
 /* The other three cores (smp.c), for arch/arm32/smp.c on CPU 0: prepare

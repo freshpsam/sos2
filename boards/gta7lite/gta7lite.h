@@ -33,13 +33,6 @@ bool gta7lite_pmic_update(uint16_t address, uint16_t value, uint16_t mask);
  * press and repeated while held; 0 otherwise. */
 int gta7lite_volume_key(void);
 
-/* The volume of the output in use (audio.c), from 0, silent, to
- * AUDIO_VOLUME_STEPS (include/audio.h), after stepping it by step; and
- * whether that output is headphones in the jack, which turns the speakers
- * off. */
-unsigned gta7lite_audio_volume(int step);
-bool gta7lite_audio_headphones(void);
-
 /* I2C (i2c.c): one register written, or read, of the device at a 7-bit
  * address. I2C5 is as LK left it; I2C3, whose registers for the AP are its
  * channel 0x100 in (the stock DT's ch_offset_default), needs its init. */

@@ -113,10 +113,6 @@ enum {
     LAP_US = RING * 1000000ull / USER_AUDIO_RATE, /* 144 ms */
     IDLE_US = 3000000,
     MIX_FRAMES = 512,
-    /* The volume: 3 dB a step below full scale, from the speakers' 12
-     * (-9 dB) and the headphones' 7 (-24 dB) at each start. */
-    SPEAKER_VOLUME = 12,
-    HEADPHONE_VOLUME = 7,
     /* The MTKAIF pins, GPIO 136-139 (AUD_CLK_MOSI, AUD_SYNC_MOSI,
      * AUD_DAT_MOSI0 and 1), each 4 bits of one mode register with set and
      * clear registers after it; the stock kernel switches the clock and the
@@ -354,8 +350,6 @@ static const uint8_t amp_address[2] = {0x58, 0x59};
 
 static enum { OFF, ON, FAILED } state;
 
-static unsigned volume[2] = {SPEAKER_VOLUME, HEADPHONE_VOLUME};
-
 /* The jack: whether ACCDET is sensing it, its last sample, the state taken. */
 static struct {
     bool ready, sample, plugged;
@@ -576,7 +570,7 @@ static void mix(uint64_t at, uint32_t count) {
     static struct audio_frame frames[MIX_FRAMES] __attribute__((section(".cpu_private")));
     while (count) {
         uint32_t n = count < MIX_FRAMES ? count : MIX_FRAMES;
-        audio_mix_volume(frames, n, volume[jack.plugged], false);
+        audio_mix_volume(frames, n, audio_volume(), false);
         ring_write(at, frames, n);
         at += n;
         count -= n;
@@ -616,14 +610,7 @@ static bool jack_init(void) {
            gta7lite_pmic_update(ACCDET_CON1, EINT0_EN, EINT0_EN);
 }
 
-unsigned gta7lite_audio_volume(int step) {
-    unsigned *level = &volume[jack.plugged];
-    if (step > 0 && *level < AUDIO_VOLUME_STEPS) ++*level;
-    if (step < 0 && *level) --*level;
-    return *level;
-}
-
-bool gta7lite_audio_headphones(void) { return jack.plugged; }
+static bool headphones(void) { return jack.plugged; }
 
 static uint32_t latency(void) {
     return state == ON && written > played ? (uint32_t)(written - played) : 0;
@@ -704,6 +691,6 @@ bool board_audio_init(const struct platform_devices *devices, struct audio_devic
     clocks(false);
     jack.ready = jack_init();
     state = OFF;
-    *out = (struct audio_device){.poll = poll, .latency = latency};
+    *out = (struct audio_device){.poll = poll, .latency = latency, .headphones = headphones};
     return true;
 }

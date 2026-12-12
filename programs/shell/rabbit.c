@@ -2517,6 +2517,9 @@ static value_t eval(int n) {
             value_t result = fi >= 0 ? call_fn(fi, &troots[mark], nargs, nd->line)
                                      : call_builtin(nd->si, &troots[mark], nargs, nd->line);
             ntroot = mark;
+            /* A builtin can poll even in the last statement. Stop before
+             * its caller can use a partial result or commit an assignment. */
+            if (term_stop) error(nd->line, "stopped");
             return result;
         }
 

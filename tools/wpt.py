@@ -129,8 +129,8 @@ def manifest(name):
 
 
 def testharness_tests():
-    """Every testharness test variant: its URL and its manifest extras (a
-    long timeout, testdriver, jsshell, pac, ...)."""
+    """Every testharness test variant: its URL, its manifest extras (a long
+    timeout, testdriver, jsshell, pac, ...) and its source in the checkout."""
     tests = []
 
     def walk(node, prefix):
@@ -138,7 +138,8 @@ def testharness_tests():
             if isinstance(value, list):
                 for variant in value[1:]:
                     extras = variant[1] if len(variant) > 1 else {}
-                    tests.append(('/' + variant[0] if variant[0] else prefix + key, extras))
+                    source = prefix + key
+                    tests.append(('/' + variant[0] if variant[0] else source, extras, source))
             else:
                 walk(value, prefix + key + '/')
 
@@ -154,9 +155,10 @@ def flags(url):
             set(urllib.parse.parse_qs(query).get('wpt_flags', ())))
 
 
-def within_paths(url, paths):
+def within_paths(url, paths, source=None):
     path = url.partition('?')[0].strip('/')
-    return any(path == prefix or path.startswith(prefix + '/') for prefix in paths)
+    return ((source and source[1:] in paths) or
+            any(path == prefix or path.startswith(prefix + '/') for prefix in paths))
 
 
 def select(paths):
@@ -165,9 +167,10 @@ def select(paths):
     www subdomain, as WPT's own runner opens it."""
     wanted = None if paths == ['all'] else [p.strip('/') for p in paths]
     queue = []
-    for url, extras in sorted(testharness_tests(), key=lambda test: test[0]):
+    for url, extras, source in sorted(testharness_tests(), key=lambda test: test[0]):
         path = url.split('?')[0]
-        if wanted is not None and not within_paths(url, wanted):
+        # A single .any.js file can generate several .html test URLs.
+        if wanted is not None and not within_paths(url, wanted, source):
             continue
         marks = flags(url)
         if (extras.get('testdriver') or extras.get('jsshell') or extras.get('pac') or
@@ -481,12 +484,12 @@ def area_of(test, areas):
     return path.split('/')[1]
 
 
-def summarize(results, areas):
+def summarize(results, areas, sources):
     rows = collections.OrderedDict()
     for area in areas:
         rows[area] = [0, 0, 0, 0]
     for test, result in results.items():
-        row = rows.setdefault(area_of(test, areas), [0, 0, 0, 0])
+        row = rows.setdefault(area_of(sources.get(test, test), areas), [0, 0, 0, 0])
         passed, total = counts(result)
         row[0] += 1
         row[1] += result['status'] == 'OK'
@@ -573,7 +576,13 @@ def report(args):
     print(f'{len(results)} of {queued} tests reported ({commit[:12]}, {arch}): ' +
           ', '.join(f'{n} {s}' for s, n in statuses.most_common()) +
           f'; {passed}/{total} subtests pass ({percent(passed, total)})')
-    rows = summarize(results, areas)
+    # Group and compare generated variants under a selected JavaScript file,
+    # including variants that have yet to report in an interrupted run.
+    prefixes = [p.strip('/') for p in paths or ()]
+    scripts = {'/' + p for p in areas + prefixes if p.endswith('.js')}
+    sources = ({url: source for url, _, source in testharness_tests() if source in scripts}
+               if scripts else {})
+    rows = summarize(results, areas, sources)
     width = max(len(r[0]) for r in rows) if rows else 10
     for area, tests, ok, p, t in rows:
         print(f'  {area:{width}}  {tests:5d} tests  {ok:5d} OK  {p:6d}/{t:<6d} {percent(p, t):>6}')
@@ -582,8 +591,11 @@ def report(args):
     if expected.is_file():
         previous = expected.read_text().splitlines()
         if paths and paths != ['all']:
-            prefixes = [p.strip('/') for p in paths]
-            previous = [line for line in previous if within_paths(line.rsplit(' ', 2)[0], prefixes)]
+            def selected(line):
+                test = line.rsplit(' ', 2)[0]
+                return within_paths(test, prefixes, sources.get(test))
+
+            previous = [line for line in previous if selected(line)]
         diff = changes(previous, current)
         lines = [f'- {old}\n+ {new}' for old, new in diff]
         (out / f'{name}-changes.txt').write_text('\n'.join(lines) + '\n' if lines else '')

@@ -32,8 +32,7 @@ enum {
     LINK_US = 10000000,
     STALL_US = 500000,
     RETRY_US = 10000000,
-    ATTEMPTS = 3,
-    SPEAKER_VOLUME = 12
+    ATTEMPTS = 3
 };
 
 /* Uncached and at its physical address, as the DSP reads it. */
@@ -41,7 +40,7 @@ static int16_t ring[MAP_BYTES / 2] __attribute__((aligned(4096)));
 
 static enum { DORMANT, LOADING, LINKING, IDLE, PLAYING, FAILED } state;
 
-static unsigned volume = SPEAKER_VOLUME, failures;
+static unsigned failures;
 /* silent_at: when the streams last began to pass unheard, and silent_frames
  * the frames they have passed since. */
 static uint64_t linking_since, silent_at, silent_frames, heard_at, done_at, retry_at;
@@ -91,7 +90,7 @@ static void fill(uint64_t period) {
     }
     heard_at = time_us();
     audible_end = period + 1;
-    audio_mix_volume(frames, PERIOD, volume, true);
+    audio_mix_volume(frames, PERIOD, audio_volume(), true);
     for (unsigned i = 0; i < PERIOD; ++i) slot[i] = frames[i].left;
 }
 
@@ -195,12 +194,6 @@ static bool poll(void) {
             return true;
     }
     return false;
-}
-
-unsigned nexus5_audio_volume(int step) {
-    if (step > 0 && volume < AUDIO_VOLUME_STEPS) ++volume;
-    if (step < 0 && volume) --volume;
-    return volume;
 }
 
 bool board_audio_init(const struct platform_devices *devices, struct audio_device *out) {
