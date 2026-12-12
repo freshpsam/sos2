@@ -7,7 +7,7 @@
 
 /* USB as a host, shared by the controller drivers (a PC's xHCI, the phones'
  * ChipIdea EHCI, the tablet's MUSB) and the class drivers above them: the
- * keyboards, pointers and gamepads of kernel/usb/hid.c, and a PC's stick.
+ * keyboards, pointers and gamepads of kernel/usb/hid.c, and PC Wi-Fi.
  * Everything is polled on CPU 0. */
 
 /* A configured endpoint: a device ("slot", numbered by its controller's
@@ -34,11 +34,10 @@ struct usb_host {
     void (*close_in)(unsigned slot, uint8_t dci);
 };
 
-enum { USB_CLASS_HID = 3, USB_CLASS_STORAGE = 8 };
+enum { USB_CLASS_HID = 3 };
 enum usb_speed { USB_FULL_SPEED, USB_LOW_SPEED, USB_HIGH_SPEED };
 
-/* An interface a class driver takes: HID with an interrupt IN endpoint, or
- * mass storage (SCSI, bulk only) with bulk IN and OUT. */
+/* A HID interrupt IN endpoint, or the PC radio's bulk IN and OUT pair. */
 struct usb_interface {
     uint8_t number, class, subclass, protocol;
     uint16_t report_length;
@@ -46,10 +45,9 @@ struct usb_interface {
     uint8_t in_interval;
 };
 
-/* A configuration descriptor's interfaces of those kinds, up to limit
- * (kernel/usb/host.c); storage only when storage is true. */
+/* List up to limit HID interfaces from a configuration descriptor. */
 unsigned usb_parse_configuration(const uint8_t *c, unsigned size, unsigned slot,
-                                 struct usb_interface *out, unsigned limit, bool storage);
+                                 struct usb_interface *out, unsigned limit);
 
 /* A device just reset on a root port of a controller without its own
  * addressing (EHCI, MUSB), answering at address 0: its descriptors read, the

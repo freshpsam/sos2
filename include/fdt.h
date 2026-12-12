@@ -62,6 +62,7 @@ struct platform_devices {
     /* A PC: the GPT GUID of the disk SOS2's UEFI loader started it from
      * (include/boot/sos2_boot_info.h), where its system and data are. */
     uint8_t boot_disk_guid[16];
+    uint32_t install_lba;
     bool has_boot_disk;
     /* PCI Express configuration space (ACPI's MCFG) for segment 0: buses
      * ecam_first_bus to ecam_last_bus, 1 MiB each from ecam. */

@@ -2,6 +2,7 @@
 #include "platform.h"
 #include "wire.h"
 #include "sha256.h"
+#include "boot/pc_image.h"
 
 enum { SECTOR = 512, ENTRIES = 128, ENTRY = 128 };
 
@@ -19,8 +20,8 @@ static bool zero(const unsigned char *p, unsigned size) {
 /* The primary header, at LBA 1: its fields for this device, the entries at
  * LBA 2, and a CRC over its own size, from 92 bytes to a whole sector (the
  * Galaxy Tab A7 Lite's is 512). Its backup header may lie before the
- * device's end: an image written to a larger disk (a PC's USB stick), as
- * Linux allows. */
+ * device's end when an image was copied to a larger disk. The shared
+ * SATA installation requires an exact match in disk_partition_install. */
 static bool header(const unsigned char *p, uint64_t sectors) {
     uint32_t size = le32(p + 12);
     if (memcmp(p, "EFI PART", 8) || le32(p + 8) != 0x10000 || size < 92 || size > SECTOR ||
@@ -142,5 +143,46 @@ bool disk_partition_named(disk_read_sector read, void *context, uint64_t sectors
     }
     if (!found.sectors) return false;
     *out = found;
+    return true;
+}
+
+bool disk_partition_install(disk_read_sector read, void *context, uint64_t sectors,
+                            const uint8_t guid[16], uint32_t first, struct disk_partition *out) {
+    if (!out || !guid) return false;
+    *out = (struct disk_partition){0};
+    if (!first || first % 8 || !validate(read, context, sectors) || entries != ENTRIES)
+        return false;
+
+    /* Unlike the removable images, require the backup at the actual end,
+     * with the same usable LBAs, disk GUID and byte-for-byte entry array. */
+    unsigned char primary[SECTOR], backup[SECTOR];
+    if (!read(context, 1, primary) || !header(primary, sectors) ||
+        le64(primary + 32) != sectors - 1 || memcmp(primary + 56, guid, 16) ||
+        le32(primary + 80) != entries || le32(primary + 88) != crc32_ieee(table, sizeof(table)) ||
+        !read(context, sectors - 1, backup) || memcmp(primary, backup, 16) ||
+        le32(backup + 20) || le64(backup + 24) != sectors - 1 || le64(backup + 32) != 1 ||
+        memcmp(primary + 40, backup + 40, 32) || le64(backup + 72) != sectors - 33 ||
+        memcmp(primary + 80, backup + 80, 12))
+        return false;
+    uint32_t crc = le32(backup + 16);
+    memset(backup + 16, 0, 4);
+    if (crc32_ieee(backup, le32(backup + 12)) != crc) return false;
+    for (unsigned i = 0; i < sizeof(table) / SECTOR; ++i)
+        if (!read(context, sectors - 33 + i, backup) ||
+            memcmp(backup, table + i * SECTOR, SECTOR))
+            return false;
+
+    static const uint8_t type[16] = PC_INSTALL_GUID_BYTES;
+    uint64_t size = 0;
+    for (unsigned i = 0; i < entries; ++i) {
+        const unsigned char *p = table + i * ENTRY;
+        bool typed = !memcmp(p, type, 16), named = label(p + 56, PC_INSTALL_NAME);
+        if (typed != named || label(p + 56, "sos2-system")) return false;
+        if (!typed) continue;
+        if (size || le64(p + 32) != first || le64(p + 48)) return false;
+        size = (le64(p + 40) - first + 1) & ~(uint64_t)7;
+    }
+    if (size < PC_INSTALL_MIN) return false;
+    *out = (struct disk_partition){first, size};
     return true;
 }

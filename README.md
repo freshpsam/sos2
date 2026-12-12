@@ -9,7 +9,7 @@ page on SOS2's own kernel, with no Linux.
 |---|---|---|
 | ARM32 | QEMU, Xiaomi [Redmi 2](docs/redmi2.md) (MSM8916, WT88047), [Nexus 5](docs/nexus5.md) (hammerhead) | interpreter |
 | AArch64 | QEMU, [Galaxy Tab A7 Lite](docs/gta7lite.md) (SM-T220) | JIT |
-| [x64](docs/x64.md) | QEMU's microvm; a PC from a USB stick | JIT |
+| [x64](docs/x64.md) | QEMU's microvm and UEFI PCs with a [SATA partition](docs/x64.md#install-beside-linux-and-windows) | JIT |
 | [x86](docs/x86.md), 32-bit | the [v86](docs/x86.md#on-copysh) emulator in a browser; QEMU's BIOS PC | interpreter |
 
 ## Using it
@@ -51,6 +51,7 @@ page on SOS2's own kernel, with no Linux.
 | `ARCH=x64` | the host's GCC/G++, NASM, `qemu-system-x86_64`; `/dev/kvm` for KVM |
 | `ARCH=x86` | as x64, plus `gcc-multilib` and `qemu-system-i386` |
 | `make x64-run` | OVMF |
+| `make build/host/install-pc` | libblkid development headers |
 | `make engine` | CMake, Ninja, Meson, Ruby, Perl with JSON::PP, gperf, Bison, flex, Python's Mako, pkg-config, patch |
 
 All compilers are the distro's. AArch64, x64 and x86 use its GCC and binutils
@@ -66,9 +67,10 @@ make run       # start the desktop in QEMU, its data in RAM
 make redmi2    # the Redmi 2's boot.img, installed system
 make nexus5    # the Nexus 5's boot.img, installed system
 make gta7lite  # the Galaxy Tab A7 Lite's boot.img and installed system
-make x64       # a PC's USB stick, installed system
+make x64       # the PC's SATA partition image, EFI loader and update
 make x86       # the 32-bit system for the v86 emulator: bzImage, initrd, data disk
-make x64-run   # start the x64 stick on QEMU's PC (x86-run: make x86's, on its BIOS PC)
+make x64-run   # boot the PC build on a temporary q35 SATA disk
+make x86-run   # boot the v86 build on QEMU's BIOS PC
 make publish   # publish built system releases to gh-pages
 make publish-apps ARCH=arm32 APP=calculator   # publish just this package and its catalog entry
 make help      # every target and option
@@ -82,9 +84,11 @@ See [Building and installing apps](docs/manual.md#building-and-installing).
 The download targets are `make fetch`, `make sdk-fetch` and `make wpt-fetch`. No target touches a
 phone or tablet.
 `ARCH=arm64` or `x64` picks QEMU's system; device targets set it
-themselves (`make ARCH=x86 engine` builds x86's engine). `STORAGE=persistent` keeps data (on a QEMU disk image, or a PC's
-stick). New QEMU disks and x64 USB images default to 4 GiB. Set `DISK_MIB`
-to size a new disk for its medium. The x86/v86 image defaults to 194 MiB.
+themselves (`make ARCH=x86 engine` builds x86's engine). Use
+`make run ARCH=x64 STORAGE=persistent` to keep data on a microvm disk.
+`make x64-run` uses the installed system on a fresh virtual SATA disk
+that goes away when QEMU closes. `DISK_MIB` sets the size of a new QEMU
+disk in MiB. The default is 4096 for x64 and 194 for x86/v86.
 `RUN_ARGS` passes options such as `--cpus 1` to
 `tools/run_qemu.py`.
 

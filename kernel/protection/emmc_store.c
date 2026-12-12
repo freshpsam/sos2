@@ -89,23 +89,29 @@ bool block_sync(void) { return ready && emmc_card.serving() && emmc_card.flush()
 bool system_store_init(const struct platform_devices *devices) {
     if (store_ready && emmc_card.serving()) return true;
     if (!emmc_card.adopt(devices, &card_sectors)) return false;
+    if (emmc_card.layout == EMMC_SYSTEM_PARTITION) {
+        /* The driver exposes only the validated partition, relative to
+         * its first sector. Even an update cannot address the shared ESP. */
+        const unsigned slot = SYSTEM_BOOT_LIMIT / 512;
+        if (card_sectors < 2 * slot + 4096) return false;
+        regions[SYSTEM_BOOT] = (struct disk_partition){0, slot};
+        regions[SYSTEM_CACHE] = (struct disk_partition){slot, slot};
+        regions[SYSTEM_USERDATA] = (struct disk_partition){2 * slot, card_sectors - 2 * slot};
+        store_ready = true;
+        return true;
+    }
     struct disk_partition data = {0};
-    bool android = emmc_card.layout == EMMC_ANDROID;
-    if (android) {
+    if (emmc_card.layout == EMMC_DATA_DISK) {
+        if (!disk_partition_find(read_sector, 0, card_sectors, &data)) return false;
+    } else {
         if (disk_partition_named(read_sector, 0, card_sectors, "userdata", &data)) {
             if (data.start % 8 || data.sectors < 4096) data.sectors = 0;
             data.sectors &= ~(uint64_t)7;
         }
-    } else {
-        (void)disk_partition_find(read_sector, 0, card_sectors, &data);
-    }
-    if (emmc_card.layout == EMMC_DATA_DISK) {
-        if (!data.sectors) return false;
-    } else {
         struct disk_partition boot, cache;
         unsigned kept = emmc_card.loader_sectors;
-        if (!disk_partition_named(read_sector, 0, card_sectors, android ? "boot" : "sos2-system", &boot) ||
-            !disk_partition_named(read_sector, 0, card_sectors, android ? "cache" : "sos2-cache", &cache) ||
+        if (!disk_partition_named(read_sector, 0, card_sectors, "boot", &boot) ||
+            !disk_partition_named(read_sector, 0, card_sectors, "cache", &cache) ||
             boot.sectors < kept + SYSTEM_BOOT_LIMIT / 512 || cache.sectors < SYSTEM_BOOT_LIMIT / 512)
             return false;
         regions[SYSTEM_BOOT] = (struct disk_partition){boot.start + kept, boot.sectors - kept};

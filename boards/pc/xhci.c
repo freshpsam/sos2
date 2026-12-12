@@ -1,18 +1,19 @@
 #include "pc.h"
 #include "platform.h"
 #include "kernel_io.h"
+#include "wire.h"
 
 static bool usb_interrupt_in(const struct usb_endpoint *e, void *data, uint32_t length);
 
 /* The class drivers reach the xHCI controllers through this. */
-const struct usb_host xhci_usb_host = {.control = usb_control, .interrupt_in = usb_interrupt_in};
+static const struct usb_host xhci_usb_host = {.control = usb_control, .interrupt_in = usb_interrupt_in};
 
 /* USB on a PC's xHCI controllers, polled: each controller taken from the
  * firmware and reset, with one command ring and one event ring, and devices
  * on its root ports (hubs come later) enumerated at start and as they come
  * and go. Each device's first configuration is set; its HID interfaces (an
- * interrupt IN endpoint) go to kernel/usb/hid.c and a mass storage one (bulk
- * IN and OUT, BOT) to usb_storage.c, as many as its rings take. Devices are numbered
+ * interrupt IN endpoint) go to kernel/usb/hid.c. The RTL8821AU uses bulk
+ * IN and OUT endpoints. Devices are numbered
  * across the controllers, and the class drivers name them by that number.
  * Every structure a controller reads or writes is static, below 4 GiB,
  * aligned so that contexts keep within a page and rings within 64 KiB, and
@@ -131,7 +132,7 @@ struct ring {
 struct transfer {
     struct ring ring;
     uint8_t dci, code;
-    bool done;
+    bool done, receiving;
     uint32_t residual;
     /* An interrupt IN endpoint's buffer, started again after each report;
      * halted once a completion failed, until xhci_service starts it again,
@@ -181,8 +182,6 @@ struct controller {
 };
 
 static struct controller controllers[CONTROLLERS];
-/* Static, as everything a controller reads: an installed system opens its
- * stick before the page pool exists (system_update_init). */
 static uint8_t scratchpads[SCRATCHPADS][4096] __attribute__((aligned(4096)));
 static unsigned scratchpads_used;
 static struct device devices[DEVICES + 1];
@@ -340,7 +339,7 @@ static void poll(struct controller *c) {
     if (consumed) rt_write64(c, ERDP, (uintptr_t)&c->events[c->event_dequeue] | 8);
 }
 
-void xhci_poll(void) {
+static void xhci_poll(void) {
     for (unsigned i = 0; i < controller_count; ++i)
         if (controllers[i].running) poll(&controllers[i]);
 }
@@ -448,7 +447,7 @@ bool usb_control(unsigned id, uint8_t type, uint8_t request, uint16_t value, uin
 bool usb_bulk(const struct usb_endpoint *e, void *data, uint32_t length, uint32_t *done,
               uint32_t timeout_us) {
     struct transfer *t = transfer_for(e->slot, e->dci);
-    if (!t || length > 0x10000) return false;
+    if (!t || t->receiving || length > 0x10000) return false;
     const struct device *d = &devices[e->slot];
     uint32_t generation = d->generation;
     t->done = false;
@@ -459,6 +458,30 @@ bool usb_bulk(const struct usb_endpoint *e, void *data, uint32_t length, uint32_
     /* One that halted, or is still queued, is left behind. */
     if (!ok) (void)endpoint_restart(e->slot, generation, t, false);
     return ok;
+}
+
+bool usb_receive_start(const struct usb_endpoint *e, void *data, uint32_t length) {
+    struct transfer *t = transfer_for(e->slot, e->dci);
+    if (!t || t->receiving || !(e->dci & 1) || !length ||
+        length > 0x10000 - ((uintptr_t)data & 0xffff))
+        return false;
+    t->receiving = true;
+    t->done = false;
+    ring_push(&t->ring, (uintptr_t)data, length, TRB_TYPE(TRB_NORMAL) | TRB_IOC | TRB_ISP);
+    ring_doorbell(devices[e->slot].host, devices[e->slot].slot, e->dci);
+    return true;
+}
+
+int usb_receive_poll(const struct usb_endpoint *e, uint32_t length, uint32_t *done) {
+    struct transfer *t = transfer_for(e->slot, e->dci);
+    if (!t || !t->receiving) return -1;
+    xhci_poll();
+    if (!t->done) return 0;
+    t->receiving = false;
+    if ((t->code != COMPLETION_SUCCESS && t->code != COMPLETION_SHORT) || t->residual > length)
+        return -1;
+    *done = length - t->residual;
+    return 1;
 }
 
 /* An interrupt IN transfer started; its completion reaches the class
@@ -473,7 +496,7 @@ static bool usb_interrupt_in(const struct usb_endpoint *e, void *data, uint32_t 
     return true;
 }
 
-bool usb_clear_halt(const struct usb_endpoint *e) {
+static bool usb_clear_halt(const struct usb_endpoint *e) {
     struct transfer *t = transfer_for(e->slot, e->dci);
     if (!t) return false;
     uint32_t generation = devices[e->slot].generation;
@@ -486,7 +509,7 @@ static void release(unsigned id) {
     struct device *d = &devices[id];
     if (!id || id > DEVICES || !d->used) return;
     usb_hid_detach(&xhci_usb_host, id);
-    usb_storage_detach(id);
+    rtl8821au_detach(id);
     d->used = false;
     struct controller *c = d->host;
     (void)command(c, 0, TRB_TYPE(TRB_DISABLE_SLOT) | (uint32_t)d->slot << 24, 0);
@@ -603,7 +626,8 @@ static bool enumerate(struct controller *c, unsigned port) {
     delay_us(ADDRESS_RECOVERY_US);
     /* A full-speed device's endpoint 0 takes the packet size it states. */
     step = "device descriptor";
-    if (!usb_control(id, 0x80, 6, 0x0100, 0, descriptor, 8, 500000)) goto failed;
+    if (!usb_control(id, 0x80, 6, 0x0100, 0, descriptor, speed == 3 ? 18 : 8, 500000)) goto failed;
+    bool wifi = speed == 3 && le16(descriptor + 8) == 0x0bda && le16(descriptor + 10) == 0xa811;
     if (speed < 3 && descriptor[7] && descriptor[7] != packet) {
         packet = descriptor[7];
         memset(d->input, 0, sizeof(d->input));
@@ -620,7 +644,8 @@ static bool enumerate(struct controller *c, unsigned port) {
         !usb_control(id, 0x80, 6, 0x0200, 0, descriptor, (uint16_t)total, 500000))
         goto failed;
     struct usb_interface interfaces[4];
-    unsigned found = usb_parse_configuration(descriptor, total, id, interfaces, 4, true);
+    unsigned found = wifi ? rtl8821au_interface(id, descriptor, total, interfaces)
+                          : usb_parse_configuration(descriptor, total, id, interfaces, 4);
     if (!usb_control(id, 0x00, 9, descriptor[5], 0, 0, 0, 500000)) goto failed;
     memset(d->input, 0, sizeof(d->input));
     unsigned last = 1, rings = RINGS - 1, kept = 0;
@@ -665,9 +690,11 @@ static bool enumerate(struct controller *c, unsigned port) {
                    kinds & USB_HID_POINTER ? ", a pointer" : "",
                    kinds & USB_HID_VOLUME ? ", volume keys" : "",
                    kinds & USB_HID_GAMEPAD ? ", a gamepad" : "");
-        } else attached = usb_storage_attach(id, f->number, &f->in, &f->out);
+        } else {
+            attached = rtl8821au_attach(f);
+        }
         pc_log("usb: port %u interface %u: %s, protocol %u: %s", port, f->number,
-               f->class == USB_CLASS_HID ? "HID" : "storage", f->protocol,
+               wifi ? "RTL8821AU" : "HID", f->protocol,
                attached ? "attached" : "not attached");
     }
     return true;
@@ -677,8 +704,7 @@ failed:
     return false;
 }
 
-/* The controllers' windows, mapped with the kernel's devices, and at once,
- * since the stick they hold is opened before them (system_update_init). */
+/* Map the controllers' windows with the kernel's devices. */
 void xhci_probe(struct platform_devices *d) {
     controller_count = 0;
     for (unsigned i = 0; controller_count < CONTROLLERS; ++i) {

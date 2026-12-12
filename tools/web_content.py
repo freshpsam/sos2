@@ -3,10 +3,7 @@
 
 Every page shares the browser profile (/data/profiles/browser); its local website,
 https://www.sos2.local/, is /data/www. Existing files are preserved unless
---replace is given. With --stick, the disk is a PC's stick image
-(tools/package_pc.py) whose sos2-data partition holds a provisioned
-littlefs volume
-(include/system_store.h).
+--replace is given. The image must be a provisioned littlefs data volume.
 """
 import argparse
 import os
@@ -18,7 +15,7 @@ TOOL=ROOT/'build/host/fs-image'
 PROFILE='browser'
 
 
-def install_files(disk,files,replace=False,stick=False):
+def install_files(disk,files,replace=False):
     if not TOOL.is_file():raise RuntimeError('Build the disk editor with make build/host/fs-image')
     # Publish the entry document last. Each individual file is atomically renamed.
     operation = 'put' if replace else 'create'
@@ -27,12 +24,8 @@ def install_files(disk,files,replace=False,stick=False):
         path=Path(name)
         if path.is_absolute() or '..' in path.parts or '\\' in name:raise ValueError('Invalid site path: '+name)
         guest = '/www/' + name
-        if stick:
-            batch.extend(os.fsencode(guest) + b'\0' + os.fsencode(source) + b'\0')
-        else:
-            subprocess.run([TOOL, disk, PROFILE, operation, guest, source], check=True)
-    if stick:
-        subprocess.run([TOOL, '--stick', disk, PROFILE, operation], input=batch, check=True)
+        batch.extend(os.fsencode(guest) + b'\0' + os.fsencode(source) + b'\0')
+    subprocess.run([TOOL, '--batch', disk, PROFILE, operation], input=batch, check=True)
 
 
 def site_files(directory):
@@ -50,10 +43,9 @@ def main():
     parser.add_argument('disk',type=Path)
     parser.add_argument('--site',type=Path,required=True,help='folder with index.html: the local website, https://www.sos2.local/')
     parser.add_argument('--replace',action='store_true',help='explicitly replace supplied files; unrelated files are preserved')
-    parser.add_argument('--stick',action='store_true',help='the disk is a PC stick image whose data volume SOS2 formatted')
     args=parser.parse_args()
     try:
-        install_files(args.disk,site_files(args.site),args.replace,args.stick)
+        install_files(args.disk,site_files(args.site),args.replace)
     except (OSError,ValueError,RuntimeError,subprocess.CalledProcessError) as error:parser.exit(1,str(error)+'\n')
     print('Web content installed under /data/www; '+('selected files updated' if args.replace else 'existing files preserved'))
 

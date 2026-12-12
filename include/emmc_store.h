@@ -8,7 +8,7 @@
  * cache regions (system_store_*, include/system_store.h), over the board's
  * card driver, which moves 512-byte sectors of the user area: one at a
  * time, or several in one transfer where it can. */
-enum emmc_layout { EMMC_ANDROID, EMMC_SYSTEM_DISK, EMMC_DATA_DISK };
+enum emmc_layout { EMMC_ANDROID, EMMC_DATA_DISK, EMMC_SYSTEM_PARTITION };
 
 struct emmc_card {
     enum emmc_layout layout;
@@ -37,7 +37,7 @@ struct emmc_card {
     bool dedicated_partition;
 };
 
-/* The board's driver: boards/<board>/emmc.c. */
+/* Each board links exactly one storage driver. */
 extern const struct emmc_card emmc_card;
 
 /* Another partition, found by its GPT name, for reading only: Android's

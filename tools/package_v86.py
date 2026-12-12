@@ -7,12 +7,12 @@ BIOS PC starts too (make x86-run); never accesses a disk. Writes to
                     arch/x86/linux_boot.S (--setup), with the command line
                     sos2.storage=installed in its boot information: v86's
                     "Kernel image (bzimage)"
-  sos2-x86.initrd   its resources, engine included, as x64's stick carries
-                    them (tools/package_pc.py): SORZ-compressed, without the
+  sos2-x86.initrd   its resources, engine included, as on x64
+                    (tools/package_pc.py): SORZ-compressed, without the
                     apps, which the updater installs, and with a RAM-only
                     storage policy, which that command line lifts for a data
                     disk
-  sos2-x86-data.img that data disk: a GPT with x64's sos2-data partition
+  sos2-x86-data.img that data disk: a GPT with a sos2-data partition
                     alone, provisioned with the apps and data roots and expanded
                     on first boot (boards/pc/ata.c): v86's "Hard
                     disk image", 194 MiB, under the 256 MiB v86 keeps in
@@ -29,14 +29,15 @@ import struct
 import sys
 
 import package_pc
+import pc_disk
 from host_tools import write_outputs
+from pc_disk import SECTOR
 from runtime_bundle import ELF_X86, PackagingError, static_executable
 from system_image import fresh_userdata
-from targets import TARGETS
+from targets import MIB, TARGETS
 
-SECTOR = package_pc.SECTOR
-# The data disk: x64's sos2-data partition, 1 MiB in.
-DATA_DISK_SIZE = 194 * package_pc.MIB
+# The data disk: the sos2-data partition, 1 MiB in.
+DATA_DISK_SIZE = 194 * MIB
 COMMAND_LINE = b'sos2.storage=installed'
 PT_LOAD = 1
 # arch/x86/linux_boot.S: the Linux boot protocol's fields, and its own.
@@ -104,13 +105,20 @@ def bzimage(setup, kernel):
 
 
 def data_disk(release, userdata, size=DATA_DISK_SIZE):
-    """A data-only GPT disk containing the same provisioned littlefs as the stick."""
-    start = package_pc.MIB
-    regions = package_pc.gpt(size // SECTOR, [
-        (package_pc.DATA_TYPE, package_pc.release_guid(release, 'v86-data'), start,
-         package_pc.data_size(size, start), 'sos2-data')], package_pc.release_guid(release, 'v86-disk'))
+    """A data-only GPT disk containing a provisioned littlefs."""
+    start = MIB
+    regions = pc_disk.gpt(size // SECTOR, [
+        (pc_disk.DATA_TYPE, pc_disk.release_guid(release, 'v86-data'), start,
+         pc_disk.partition_size(size, start, len(userdata)), 'sos2-data')], pc_disk.release_guid(release, 'v86-disk'))
     regions[start] = userdata
     return regions
+
+
+def disk_bytes(regions):
+    image = bytearray(DATA_DISK_SIZE)
+    for offset, data in regions.items():
+        image[offset:offset + len(data)] = data
+    return bytes(image)
 
 
 def install_files(release, image, ramdisk, disk):
@@ -135,7 +143,7 @@ def main(argv=None):
     parser.add_argument('--resources', type=Path, required=True, help="x86's native-web.bundle")
     parser.add_argument('--release', required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
-    parser.add_argument('--disk-mib', type=int, default=DATA_DISK_SIZE // package_pc.MIB,
+    parser.add_argument('--disk-mib', type=int, default=DATA_DISK_SIZE // MIB,
                         help='local IDE disk capacity in MiB')
     parser.add_argument('--install-dir', type=Path, help='write the release for make publish here')
     args = parser.parse_args(argv)
@@ -145,13 +153,13 @@ def main(argv=None):
         image = bzimage(args.setup.read_bytes(), kernel)
         ramdisk = package_pc.pc_resources(args.resources.read_bytes(), args.release, 'x86')
         userdata = fresh_userdata()
-        size = args.disk_mib * package_pc.MIB
+        size = args.disk_mib * MIB
         disk = data_disk(args.release, userdata, size)
         args.output_dir.mkdir(parents=True, exist_ok=True)
         write_outputs([(args.output_dir / NAMES[0], image), (args.output_dir / NAMES[1], ramdisk)])
-        package_pc.write_stick(args.output_dir / NAMES[2], disk, size)
+        pc_disk.write_disk(args.output_dir / NAMES[2], disk, size)
         if args.install_dir:
-            outputs = install_files(args.release, image, ramdisk, package_pc.disk_bytes(data_disk(args.release, userdata), DATA_DISK_SIZE))
+            outputs = install_files(args.release, image, ramdisk, disk_bytes(data_disk(args.release, userdata)))
             args.install_dir.mkdir(parents=True, exist_ok=True)
             write_outputs([(args.install_dir / name, data) for name, data in outputs.items()])
     except (OSError, PackagingError) as error:

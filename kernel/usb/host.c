@@ -19,7 +19,7 @@ static uint8_t descriptor[CONFIGURATION];
 static unsigned endpoint_dci(uint8_t address) { return (address & 15) * 2 + (address >> 7); }
 
 unsigned usb_parse_configuration(const uint8_t *c, unsigned size, unsigned slot,
-                                 struct usb_interface *out, unsigned limit, bool storage) {
+                                 struct usb_interface *out, unsigned limit) {
     unsigned count = 0;
     struct usb_interface *current = 0;
     for (unsigned at = 0; at + 2 <= size && c[at] >= 2 && at + c[at] <= size; at += c[at]) {
@@ -28,35 +28,29 @@ unsigned usb_parse_configuration(const uint8_t *c, unsigned size, unsigned slot,
             current = 0;
             /* An Xbox 360 pad's XInput interface reads as a HID boot interface
              * of its own protocol, which kernel/usb/hid.c takes as a gamepad. */
-            bool xinput = d[5] == 0xff && d[6] == USB_HID_XINPUT && d[7] == 1,
-                 hid = d[5] == USB_CLASS_HID || xinput,
-                 stick = storage && d[5] == USB_CLASS_STORAGE && d[6] == 6 && d[7] == 0x50;
-            if (!d[3] && (hid || stick) && count < limit) {
+            bool xinput = d[5] == 0xff && d[6] == USB_HID_XINPUT && d[7] == 1;
+            if (!d[3] && (d[5] == USB_CLASS_HID || xinput) && count < limit) {
                 current = &out[count++];
                 *current = (struct usb_interface){.number = d[2],
-                                                  .class = hid ? USB_CLASS_HID : d[5],
+                                                  .class = USB_CLASS_HID,
                                                   .subclass = xinput ? 1 : d[6],
                                                   .protocol = xinput ? USB_HID_XINPUT : d[7]};
             }
-        } else if (d[1] == 0x21 && d[0] >= 9 && current && current->class == USB_CLASS_HID) {
+        } else if (d[1] == 0x21 && d[0] >= 9 && current) {
             if (d[6] == 0x22) current->report_length = (uint16_t)(d[7] | d[8] << 8);
         } else if (d[1] == 5 && d[0] >= 7 && current) {
             unsigned type = d[3] & 3;
             uint16_t packet = (uint16_t)((d[4] | d[5] << 8) & 0x7ff);
             struct usb_endpoint e = {(uint8_t)slot, (uint8_t)endpoint_dci(d[2]), packet};
-            if (current->class == USB_CLASS_HID && type == 3 && (d[2] & 0x80) && !current->in.dci) {
+            if (type == 3 && (d[2] & 0x80) && !current->in.dci) {
                 current->in = e;
                 current->in_interval = d[6];
-            } else if (current->class == USB_CLASS_STORAGE && type == 2) {
-                if ((d[2] & 0x80) && !current->in.dci) current->in = e;
-                if (!(d[2] & 0x80) && !current->out.dci) current->out = e;
             }
         }
     }
     unsigned kept = 0;
     for (unsigned i = 0; i < count; ++i)
-        if (out[i].in.dci && (out[i].class == USB_CLASS_HID || out[i].out.dci))
-            out[kept++] = out[i];
+        if (out[i].in.dci) out[kept++] = out[i];
     return kept;
 }
 
@@ -88,7 +82,7 @@ const char *usb_enumerate(const struct usb_host *host, unsigned slot, uint8_t ad
         return "its configuration did not come";
     struct usb_interface interfaces[INTERFACES];
     unsigned found =
-        usb_parse_configuration(descriptor, total, slot, interfaces, INTERFACES, false);
+        usb_parse_configuration(descriptor, total, slot, interfaces, INTERFACES);
     if (!found) return "it is not a keyboard, mouse or gamepad";
     if (!host->control(slot, 0x00, 9, descriptor[5], 0, 0, 0, REQUEST_US))
         return "it refused its configuration";

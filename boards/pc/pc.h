@@ -10,8 +10,8 @@
 
 /* A PC's drivers (boards/pc): PCI, and the devices beside it, which differ
  * by architecture (tools/build.mk). x64's kernel drives a real PC's
- * (pc_devices.c): USB on xHCI with its keyboards, mice and the stick SOS2
- * started from, Intel's network cards, HD Audio and the boot log. x86's
+ * (pc_devices.c): USB on xHCI with keyboards, mice, Wi-Fi and mass storage,
+ * SATA on AHCI, Intel's network cards, HD Audio and the USB boot log. x86's
  * drives the v86 emulator's (v86_devices.c, docs/x86.md): the PS/2 keyboard
  * and mouse, an NE2000 and an IDE data disk. Everything is polled on CPU 0,
  * as the kernel's other drivers are. Drivers find their functions and ask
@@ -53,7 +53,7 @@ void pci_write32(const struct pci_function *f, unsigned offset, uint32_t value);
  * kernel maps their windows next; started once it has; and served on CPU
  * 0's loop (board_poll). The network card and sound, for kernel/net and
  * kernel/audio. The eMMC store's card (include/emmc_store.h) is the
- * architecture's too: the stick on x64 (usb_storage.c), the IDE disk on x86
+ * architecture's too: USB or SATA on x64, the IDE disk on x86
  * (ata.c). */
 struct net_device;
 struct audio_device;
@@ -68,20 +68,16 @@ bool acpi_power_pressed(void);
 
 /* A real PC's (x64). */
 
+/* Only for a system loaded from a shared disk's SOS2 partition. */
+void ahci_probe(struct platform_devices *d);
+
 /* USB on the xHCI controllers (xhci.c). */
 void xhci_probe(struct platform_devices *d);
 /* The controllers reset and their devices enumerated, once, after
  * vm_init; true while any runs. */
 bool xhci_start(void);
-/* Events: transfers completed (reports to their drivers) and ports
- * changed; in every wait. */
-void xhci_poll(void);
-/* xhci_poll, then devices gone released and new ones enumerated: on CPU
- * 0's loop (board_poll). */
+/* Process events and re-enumerate changed ports on CPU 0. */
 void xhci_service(void);
-/* Devices are numbered ("slot") across the controllers, which the class
- * drivers reach through xhci_usb_host (include/usb_host.h). */
-extern const struct usb_host xhci_usb_host;
 /* A control transfer on endpoint 0, waited for (up to timeout_us). */
 bool usb_control(unsigned slot, uint8_t type, uint8_t request, uint16_t value, uint16_t index,
                  void *data, uint16_t length, uint32_t timeout_us);
@@ -89,15 +85,16 @@ bool usb_control(unsigned slot, uint8_t type, uint8_t request, uint16_t value, u
  * moved in *done. */
 bool usb_bulk(const struct usb_endpoint *e, void *data, uint32_t length, uint32_t *done,
               uint32_t timeout_us);
-/* An endpoint's halt cleared on the device (CLEAR_FEATURE ENDPOINT_HALT)
- * and on the controller: the data toggle starts afresh on both, and the
- * ring again past what was queued. */
-bool usb_clear_halt(const struct usb_endpoint *e);
-/* The stick's class driver, which xhci.c calls for each mass storage
- * interface it configures, and as its device goes. */
-bool usb_storage_attach(unsigned slot, unsigned interface, const struct usb_endpoint *in,
-                        const struct usb_endpoint *out);
-void usb_storage_detach(unsigned slot);
+/* An idle radio can leave one bulk IN request outstanding indefinitely.
+ * Completion is polled separately, -1 failed, 0 pending, 1 complete. */
+bool usb_receive_start(const struct usb_endpoint *e, void *data, uint32_t length);
+int usb_receive_poll(const struct usb_endpoint *e, uint32_t length, uint32_t *done);
+/* The OptiPlex's high-speed USB Wi-Fi adapter, Realtek 0bda:a811. */
+bool rtl8821au_interface(unsigned slot, const uint8_t *config, unsigned length,
+                         struct usb_interface *out);
+bool rtl8821au_attach(const struct usb_interface *interface);
+void rtl8821au_detach(unsigned slot);
+bool rtl8821au_network(struct net_device *device);
 /* The network card: an Intel I225 or I226, or the 82576 QEMU emulates as
  * "igb" (igc.c), else an Intel 82574L (e1000e.c), QEMU's PC card. */
 void igc_probe(struct platform_devices *d);
@@ -108,19 +105,8 @@ bool e1000e_init(const struct platform_devices *d, struct net_device *device);
  * first codec has an analog output. */
 void hda_probe(struct platform_devices *d);
 bool hda_init(struct audio_device *device);
-/* The boot log (pc_log.c): a line of printf-style text (%s %c %d %u %x,
- * 0-padding, widths, l and ll), kept, then written to SOS2/LOG.TXT in an
- * installed stick's EFI partition by the service worker: from the first
- * pc_log_flush, then every few seconds while lines arrive (pc_log_poll).
- * Its access to the stick (usb_storage.c) fails only itself, never the
- * stick's storage, and needs the stick the store adopted. */
+/* Timestamped boot diagnostics in memory (pc_log.c). */
 void pc_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
-void pc_log_flush(const struct platform_devices *d);
-void pc_log_poll(const struct platform_devices *d);
-bool usb_storage_log_stick(uint64_t *sectors);
-bool usb_storage_log_read(uint64_t sector, void *data);
-bool usb_storage_log_write(uint64_t sector, const void *data, unsigned count);
-bool usb_storage_log_flush(void);
 
 /* v86's (x86). */
 

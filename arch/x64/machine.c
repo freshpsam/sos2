@@ -468,6 +468,7 @@ static bool pc_boot(const struct sos2_boot_info *b, struct platform_devices *d) 
         panic("ACPI: no valid root table or MADT, or no enabled processor in it" V86_ACPI);
     for (size_t i = 0; i < sizeof(b->disk_guid); ++i) d->has_boot_disk |= b->disk_guid[i] != 0;
     memcpy(d->boot_disk_guid, b->disk_guid, sizeof(d->boot_disk_guid));
+    d->install_lba = b->install_lba;
     return true;
 }
 

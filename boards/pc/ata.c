@@ -8,8 +8,7 @@
 /* v86's hard disk as the eMMC store's card (include/emmc_store.h): an ATA
  * disk on the legacy IDE channels, polled PIO, LBA28 or LBA48, 512-byte
  * sectors, interrupts off (nIEN). Of the disks present it takes the one
- * whose GPT has a partition named sos2-data, laid out as a stick's
- * (include/system_store.h): v86's data disk (docs/x86.md). Two such disks
+ * whose GPT has the sos2-data partition (docs/x86.md). Two such disks
  * leave both unused. A command that fails, or a disk that stops answering,
  * stops it for the boot. Sectors move 32 bits at a time through the data
  * port, which v86 and QEMU take.

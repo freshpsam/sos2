@@ -5,6 +5,12 @@
 static const unsigned char broadcast[6] = {255, 255, 255, 255, 255, 255};
 static const unsigned char snap[6] = {0xaa, 0xaa, 3, 0, 0, 0};
 static const unsigned char supported[] = {2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108};
+static const uint8_t default_channels[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0};
+
+static void first_channel(struct wifi_station *s) {
+    s->scan_index = 0;
+    s->channel = s->profile.channel ? s->profile.channel : s->io.channels[0];
+}
 
 static bool unicast(const unsigned char *p) { return !(p[0] & 1) && memcmp(p, "\0\0\0\0\0\0", 6); }
 
@@ -42,13 +48,21 @@ static bool start_station(struct wifi_station *s, const struct wifi_profile *p,
                           const struct wifi_ops *io, uint64_t now, bool survey) {
     if (!s || !p || !io || !io->configure || !io->send || !io->receive || !unicast(p->mac) ||
         (!p->ssid_length && !survey) || p->ssid_length > 32 || p->security > WIFI_WPA3_SAE ||
-        p->channel > 11 || now > UINT64_MAX - 60000000)
+        now > UINT64_MAX - 60000000)
         return false;
+    const uint8_t *channels = io->channels ? io->channels : default_channels;
+    if (!channels[0]) return false;
+    if (p->channel) {
+        const uint8_t *at = channels;
+        while (*at && *at != p->channel) ++at;
+        if (!*at) return false;
+    }
     if (p->security && (!io->random || !io->drained)) return false;
     if (p->security == WIFI_WPA3_SAE && (!p->password_length || p->password_length > 63))
         return false;
-    *s = (struct wifi_station){
-        .profile = *p, .io = *io, .channel = p->channel ? p->channel : 1, .survey = survey};
+    *s = (struct wifi_station){.profile = *p, .io = *io, .survey = survey};
+    s->io.channels = channels;
+    first_channel(s);
     enter(s, WIFI_SCAN_SETUP, now);
     return true;
 }
@@ -362,7 +376,7 @@ bool wifi_station_poll(struct wifi_station *s, uint64_t now) {
     if (s->state == WIFI_BACKOFF) {
         if (now >= s->deadline && !s->standby) {
             s->leaving = false;
-            s->channel = s->profile.channel ? s->profile.channel : 1;
+            first_channel(s);
             enter(s, WIFI_SCAN_SETUP, now);
         }
         return false;
@@ -378,7 +392,8 @@ bool wifi_station_poll(struct wifi_station *s, uint64_t now) {
     switch (s->state) {
         case WIFI_SCAN_SETUP: configure(s, WIFI_SCAN_INIT, WIFI_SCAN_CHANNEL, now); break;
         case WIFI_SCAN_CHANNEL:
-            if (configure(s, WIFI_SCAN_START, WIFI_SCANNING, now) == 1) s->deadline = now + 400000;
+            if (configure(s, WIFI_SCAN_START, WIFI_SCANNING, now) == 1)
+                s->deadline = fresh_time(s, now) + (s->channel > 14 ? 220000 : 400000);
             break;
         case WIFI_SCANNING:
             if (s->found || now >= s->deadline) enter(s, WIFI_SCAN_STOP, now);
@@ -386,12 +401,12 @@ bool wifi_station_poll(struct wifi_station *s, uint64_t now) {
         case WIFI_SCAN_STOP:
             if (configure(s, WIFI_SCAN_END, WIFI_SCAN_CHANNEL, now) == 1) {
                 if (s->found) enter(s, WIFI_SCAN_DONE, now);
-                else if (s->profile.channel || ++s->channel > 11) {
-                    s->channel = s->profile.channel ? s->profile.channel : 1;
+                else if (s->profile.channel || !s->io.channels[++s->scan_index]) {
+                    first_channel(s);
                     if (s->survey) enter(s, WIFI_SCAN_DONE, now);
                     else if (++s->sweeps == 3)
                         wifi_station_reconnect(s, "configured access point not found", now);
-                }
+                } else s->channel = s->io.channels[s->scan_index];
             }
             break;
         case WIFI_SCAN_DONE:
@@ -485,6 +500,7 @@ static void beacon(struct wifi_station *s, const unsigned char *p, unsigned n, u
                         : type == 48  ? 8
                         : type == 50  ? 16
                         : type == 244 ? 32
+                        : type == 61 && s->channel > 14 ? 64
                                       : 0;
         if (mask && (seen & mask)) return;
         seen |= mask;
@@ -495,6 +511,12 @@ static void beacon(struct wifi_station *s, const unsigned char *p, unsigned n, u
         }
         if (type == 3) {
             if (len != 1 || p[at] != s->channel) return;
+            channel = true;
+        }
+        /* 5 GHz beacons normally omit the DS element. HT Operation
+         * supplies the primary channel, even for a legacy 20 MHz client. */
+        if (type == 61 && s->channel > 14) {
+            if (len != 22 || p[at] != s->channel) return;
             channel = true;
         }
         if (type == 48 || (type == 221 && len >= 4 && !memcmp(p + at, "\0\x50\xf2\1", 4)))

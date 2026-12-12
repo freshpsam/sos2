@@ -160,20 +160,22 @@ X86_SOURCES := $(filter-out $(ARM32_SOURCES),$(QEMU_SOURCES)) $(addprefix arch/x
 
 # A PC (SOS2_BOARD_PC), with the PC's drivers (boards/pc) in place of
 # microvm's virtio display, input, disk, network and sound: on x64 a real
-# PC, entered at uefi_start by SOS2's UEFI loader from a USB stick, with the
-# loader's GOP framebuffer as the screen, USB, Intel network cards and HD
+# PC, entered at uefi_start by SOS2's UEFI loader from SATA, with the
+# loader's GOP framebuffer as the screen, USB, Intel Ethernet, Wi-Fi and HD
 # Audio (pc_devices.c); on x86 the v86 emulator, entered at x86_start by the
 # Linux boot protocol front arch/x86/linux_boot.S, which tools/package_v86.py
 # puts before the kernel's bytes in a bzImage, with the Bochs display, PS/2,
 # an NE2000 and an IDE disk (v86_devices.c).
 PC_FAMILY := -DSOS2_DEVICE=1
-PC_X64_DEVICES := $(addprefix boards/pc/,e1000e.c hda.c igc.c pc_devices.c pc_log.c usb_storage.c xhci.c) \
-    kernel/usb/host.c
+PC_X64_DEVICES := $(addprefix boards/pc/,ahci.c e1000e.c hda.c igc.c pc_devices.c pc_log.c \
+    rtl8821au.c xhci.c) \
+    kernel/usb/host.c kernel/wifi/wifi_ccmp.c
 PC_X86_DEVICES := $(addprefix boards/pc/,ata.c ne2k.c ps2.c v86_devices.c)
 PC_ONLY := kernel/protection/emmc_store.c kernel/usb/hid.c \
-    $(filter-out $(PC_X64_DEVICES) $(PC_X86_DEVICES),$(wildcard boards/pc/*.c))
+    $(addprefix boards/pc/,acpi_power.c entropy.c kernel_board.c pci.c)
 PC_FLAGS := $(X64_FLAGS) -DSOS2_BOARD_PC=1 $(PC_FAMILY) -Iboards/pc $(TARGET_FLAGS_x64)
-PC_SOURCES := $(filter-out $(QEMU_ONLY),$(X64_SOURCES)) $(PC_ONLY) $(PC_X64_DEVICES)
+PC_SOURCES := $(filter-out $(QEMU_ONLY),$(X64_SOURCES)) $(PC_ONLY) $(PC_X64_DEVICES) \
+    $(WIFI_SOURCES) $(HOSTAP_SOURCES) $(WIFI_MBEDTLS_SOURCES)
 PC_OBJECTS := $(patsubst %.c,build/pc-x64/%.o,$(PC_SOURCES)) \
     $(patsubst %,build/pc-x64/arch/x64/%.o,boot entry)
 build/pc-x64/%.o: %.c Makefile tools/build.mk | $(X64_TOOLS)
@@ -183,7 +185,7 @@ build/pc-x64/%.o: %.S Makefile tools/build.mk | $(X64_TOOLS)
 	@mkdir -p $(@D)
 	$(X64_CC) $(PC_FLAGS) -c $< -o $@
 build/pc-x64/kernel.elf: $(PC_OBJECTS) arch/x64/kernel.ld
-	$(X64_CC) $(PC_FLAGS) -nostdlib -Wl,-T,arch/x64/kernel.ld,-e,uefi_start,-Map,$(@:.elf=.map),--build-id=none,-z,noexecstack,-z,max-page-size=4096 $(PC_OBJECTS) -lgcc -o $@
+	$(X64_CC) $(PC_FLAGS) -nostdlib -Wl,-T,arch/x64/kernel.ld,-e,uefi_start,--gc-sections,-Map,$(@:.elf=.map),--build-id=none,-z,noexecstack,-z,max-page-size=4096 $(PC_OBJECTS) -lgcc -o $@
 PC_X86_FLAGS := $(X86_FLAGS) -DSOS2_BOARD_PC=1 $(PC_FAMILY) -Iboards/pc $(TARGET_FLAGS_x86)
 PC_X86_SOURCES := $(filter-out $(QEMU_ONLY),$(X86_SOURCES)) $(PC_ONLY) $(PC_X86_DEVICES)
 PC_X86_OBJECTS := $(patsubst %.c,build/pc-x86/%.o,$(PC_X86_SOURCES)) \
@@ -202,7 +204,7 @@ build/pc-x86/linux-boot.bin: arch/x86/linux_boot.S include/boot/sos2_boot_info.h
 	$(X86_CC) -m32 -Iinclude/boot -nostdlib -Wl,-Ttext=0,--oformat=binary,--build-id=none,-z,noexecstack $< -o $@
 
 # SOS2's UEFI loader (boot/uefi): a position-independent ELF that
-# tools/elf2efi.py turns into the PE32+ EFI application on the stick. Calls
+# tools/elf2efi.py turns into the PE32+ EFI application on the ESP. Calls
 # into the firmware use Microsoft's convention (boot/uefi/efi.h).
 UEFI_FLAGS := -std=c11 -O2 -g -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector \
     -fpie -mno-red-zone -mgeneral-regs-only -m64 -march=x86-64-v2 -fno-unwind-tables \
@@ -214,7 +216,7 @@ build/pc-x64/boot/uefi/%.o: boot/uefi/%.c Makefile tools/build.mk | $(X64_TOOLS)
 build/pc-x64/loader.elf: $(UEFI_OBJECTS) boot/uefi/loader.ld
 	$(X64_PREFIX)ld -pie --no-dynamic-linker -z text -z noexecstack -z max-page-size=4096 \
 	    -T boot/uefi/loader.ld -Map $(@:.elf=.map) -o $@ $(UEFI_OBJECTS)
-build/pc-x64/BOOTX64.EFI: build/pc-x64/loader.elf tools/elf2efi.py
+build/pc-x64/SOS2X64.EFI: build/pc-x64/loader.elf tools/elf2efi.py
 	$(PYTHON) tools/elf2efi.py $< $@
 
 # The Galaxy Tab A7 Lite (SM-T220): the arm64 kernel with the tablet's
@@ -274,18 +276,23 @@ build/nexus5/boot.dtb: boards/nexus5/boot.dts tools/dtc.py
 
 # The host tools, each compiled in one step: a preprocessing pass writes their headers'
 # rules (-MMD would keep only the last source's), so $^ holds headers too.
-build/host/mkfs: HOST_TOOL_FLAGS := -Iinclude -Ithird_party/littlefs -DLFS_CONFIG=sos2_lfs_config.h -DSOS2_LFS_HOST
+HOST_FS_FLAGS := -Iinclude -Ithird_party/littlefs -DLFS_CONFIG=sos2_lfs_config.h -DSOS2_LFS_HOST
+HOST_TOOLS := build/host/mkfs build/host/fs-image build/host/install-pc
+build/host/mkfs: HOST_TOOL_FLAGS := $(HOST_FS_FLAGS)
 build/host/mkfs: tools/mkfs.c third_party/littlefs/lfs.c
-build/host/fs-image: HOST_TOOL_FLAGS := -Iinclude -Iarch/x64/include -Ithird_party/littlefs -DLFS_CONFIG=sos2_lfs_config.h -DSOS2_LFS_HOST -DSOS2_BOARD_PC
-build/host/fs-image: tools/fs_image.c kernel/protection/disk_partition.c kernel/protection/sha256.c third_party/littlefs/lfs.c
-build/host/mkfs build/host/fs-image:
+build/host/fs-image: HOST_TOOL_FLAGS := $(HOST_FS_FLAGS) -Iarch/x64/include
+build/host/fs-image: tools/fs_image.c third_party/littlefs/lfs.c
+build/host/install-pc: HOST_TOOL_FLAGS := -Iinclude -Iarch/x64/include
+build/host/install-pc: HOST_TOOL_LIBS := -lblkid
+build/host/install-pc: tools/install_pc.c kernel/protection/disk_partition.c kernel/protection/sha256.c
+$(HOST_TOOLS): tools/build.mk
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_CFLAGS) $(HOST_TOOL_FLAGS) -MM -MP -MT $@ $(filter %.c,$^) > $@.d
-	$(HOST_CC) $(HOST_CFLAGS) $(HOST_TOOL_FLAGS) $(filter %.c,$^) -o $@
+	$(HOST_CC) $(HOST_CFLAGS) $(HOST_TOOL_FLAGS) $(filter %.c,$^) $(HOST_TOOL_LIBS) -o $@
 
-# Only the updater consumes the board ID from the target table.
-$(filter %/kernel/protection/system_update.o %/kernel/protection/emmc_store.o,$(PHONE_OBJECTS) $(GTA7LITE_OBJECTS) $(NEXUS5_OBJECTS) $(PC_OBJECTS) $(PC_X86_OBJECTS)): $(TARGETS_MK)
+# The updater identifies the board. The store and AHCI also use its boot limit.
+$(filter %/kernel/protection/system_update.o %/kernel/protection/emmc_store.o %/boards/pc/ahci.o,$(PHONE_OBJECTS) $(GTA7LITE_OBJECTS) $(NEXUS5_OBJECTS) $(PC_OBJECTS) $(PC_X86_OBJECTS)): $(TARGETS_MK)
 
 -include $(QEMU_OBJECTS:.o=.d) $(PHONE_OBJECTS:.o=.d) $(ARM64_OBJECTS:.o=.d) $(X64_OBJECTS:.o=.d) \
     $(GTA7LITE_OBJECTS:.o=.d) $(NEXUS5_OBJECTS:.o=.d) $(PC_OBJECTS:.o=.d) $(PC_X86_OBJECTS:.o=.d) \
-    $(UEFI_OBJECTS:.o=.d) build/host/mkfs.d build/host/fs-image.d
+    $(UEFI_OBJECTS:.o=.d) $(addsuffix .d,$(HOST_TOOLS))

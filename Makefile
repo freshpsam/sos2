@@ -9,6 +9,7 @@ TARGETS_MK := build/targets.mk
 $(TARGETS_MK): tools/targets.py
 	$(PYTHON) $< $@
 include $(TARGETS_MK)
+GOAL_ARCH_x64-run := x64
 
 DEVICE_ARCH := $(sort $(foreach goal,$(MAKECMDGOALS),$(GOAL_ARCH_$(goal))))
 ifneq ($(word 2,$(DEVICE_ARCH)),)
@@ -111,16 +112,17 @@ nexus5: build/nexus5-arm32/kernel.img build/nexus5/boot.dtb build/host/mkfs
 gta7lite: build/gta7lite-arm64/kernel.img build/host/mkfs
 	$(PROJECT) gta7lite --engine "$(ENGINE)"
 
-# A PC's USB stick, which SOS2's UEFI loader starts.
-x64: build/pc-x64/kernel.elf build/pc-x64/BOOTX64.EFI build/host/mkfs
-	$(PROJECT) $@ --engine "$(ENGINE)" --storage "$(STORAGE)"
+# The installed SATA system, its UEFI loader and matching release.
+x64: build/pc-x64/kernel.elf build/pc-x64/SOS2X64.EFI build/host/mkfs
+	$(PROJECT) $@ --engine "$(ENGINE)"
 
 # The 32-bit system for the v86 emulator: a bzImage, an initrd and an empty
 # data disk.
 x86: build/pc-x86/kernel.elf build/pc-x86/linux-boot.bin build/host/mkfs
 	$(PROJECT) $@ --engine "$(ENGINE)"
 
-x64-run:
+# When building and launching together, wait for the new release.
+x64-run: $(filter x64,$(MAKECMDGOALS))
 	$(PROJECT) $@ -- $(RUN_ARGS)
 
 x86-run:

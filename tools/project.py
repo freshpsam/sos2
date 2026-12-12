@@ -25,10 +25,12 @@ HELP = """SOS2 (README.md)
   make redmi2     the Redmi 2's boot image and installed system (STORAGE=ram)
   make nexus5     the Nexus 5's RAM boot image, installed system
   make gta7lite   the Galaxy Tab A7 Lite's images and installed system
-  make x64        a PC's USB stick, installed system
+  make x64        the PC's SATA partition image, EFI loader and update
+  make build/host/install-pc   Linux helper for a prepared SATA partition
   make x86        the 32-bit system for v86 (copy.sh/v86): bzImage, initrd,
                   data disk
-  make x64-run    start make x64's stick on QEMU's PC
+  make x64-run    boot make x64's files on a disposable QEMU SATA disk
+  make test-pc-wifi   test the radio and Wi-Fi details screen with synthetic data
   make x86-run    start make x86's bzImage and initrd on QEMU's BIOS PC
   make publish    push the built devices' releases to GitHub Pages
   make publish-apps  build and publish the ARCH catalog (APP=id updates one published app)
@@ -40,8 +42,8 @@ Device targets never touch the device, and set ARCH themselves: redmi2 and
 nexus5 arm32, gta7lite arm64, x64 and x86 their own.
 
   ARCH=arm32      QEMU's system: arm32 (default), arm64 or x64 (x86: make x86-run)
-  STORAGE=ram     run, redmi2, x64, x86-run: persistent keeps data
-  DISK_MIB=N      new local QEMU/PC disks: 4096 MiB by default, 194 MiB on x86
+  STORAGE=ram     run, redmi2, x86-run: persistent keeps data
+  DISK_MIB=N      new QEMU disks: 4096 MiB by default, 194 MiB on x86
   ENGINE=path     the engine bundle; run takes none for an empty desktop
   JOBS=8          parallel jobs for make engine
   RUN_ARGS='...'  run, x64-run, x86-run: tools/run_qemu.py --help,
@@ -169,23 +171,27 @@ def gta7lite(engine):
     run(*args)
 
 
-def x64(engine, storage):
-    """A PC's USB stick (tools/package_pc.py), and beside it the installed
-    system for make publish. STORAGE=persistent keeps data on
-    the stick, as an installed system does."""
+def x64(engine):
+    """Package the installed SATA system and its matching update."""
     run(sys.executable, ROOT / 'tools/package_pc.py',
-        '--kernel', ROOT / 'build/pc-x64/kernel.elf', '--loader', ROOT / 'build/pc-x64/BOOTX64.EFI',
+        '--kernel', ROOT / 'build/pc-x64/kernel.elf', '--loader', ROOT / 'build/pc-x64/SOS2X64.EFI',
         '--resources', engine, '--release', release_name(),
-        '--storage', 'installed' if storage == 'persistent' else 'ram',
-        '--disk-mib', os.environ.get('DISK_MIB', '4096'),
         '--output-dir', ROOT / 'build/x64', '--install-dir', ROOT / 'build/x64-install')
 
 
 def x64_run(extra):
-    stick = ROOT / 'build/x64/sos2-x64.img'
-    if not stick.is_file():
-        raise OSError('no stick yet; run make x64')
-    run(sys.executable, ROOT / 'tools/run_qemu.py', '--machine', 'pc', '--stick', stick, *extra)
+    from package_pc import LOADER, PARTITION
+    from pc_disk import MIB, sata_regions, write_disk
+
+    images = ROOT / 'build/x64'
+    if not all((images / name).is_file() for name in (LOADER, PARTITION)):
+        raise OSError('missing SATA image or EFI loader. Run make x64 first')
+    size = int(os.environ.get('DISK_MIB', '4096')) * MIB
+    with tempfile.TemporaryDirectory(prefix='sos2-q35-') as directory:
+        disk = Path(directory) / 'sata.img'
+        write_disk(disk, sata_regions((images / LOADER).read_bytes(),
+                                      (images / PARTITION).read_bytes(), size), size)
+        run(sys.executable, ROOT / 'tools/run_qemu.py', '--machine', 'pc', '--disk', disk, *extra)
 
 
 def x86(engine):
@@ -287,7 +293,7 @@ def main():
         elif command == 'nexus5':
             nexus5(engine)
         elif command == 'x64':
-            x64(engine, args.storage)
+            x64(engine)
         elif command == 'x86':
             x86(engine)
         else:

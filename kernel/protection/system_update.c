@@ -167,8 +167,7 @@ static int32_t failure(const char *text, int32_t error) {
 
 static const char storage_failed[] = "Storage failed; restart to try again";
 #ifdef SOS2_BOARD_PC
-/* tools/package_pc.py names the stick for the board. */
-static const char boot_failed[] = "System write failed; write sos2-" SOS2_UPDATE_BOARD_ID ".img to the stick";
+static const char boot_failed[] = "System write failed. Keep the SOS2 partition intact and boot Linux.";
 #else
 static const char boot_failed[] = "Boot image write failed; flash flash-boot.img";
 #endif
@@ -338,8 +337,7 @@ static bool pc_part_valid(uint32_t offset, uint32_t size, uint32_t expected) {
  * UEFI loader starts it (x64's; x86's v86 data disk holds none): its header
  * whole, the kernel's ELF, as this kernel's, and the compressed resources, a
  * SORZ header of their size, in order at 4 KiB boundaries and ending the
- * image, and a command line that keeps data on the stick, within the 255
- * bytes of sos2.* arguments the kernel keeps. */
+ * image, with the installed SATA command line. */
 static bool pc_image_valid(void) {
     static struct pc_image_header h;
     static unsigned char header[PC_IMAGE_HEADER];
@@ -363,10 +361,7 @@ static bool pc_image_valid(void) {
         le32(resources + 8) != BOOT_BUNDLE_HEADER ||
         le32(resources + 12) != h.ramdisk_size - BOOT_BUNDLE_HEADER)
         return false;
-    const char *end = memchr(h.command_line, 0, sizeof(h.command_line));
-    return end &&
-           (size_t)(end - h.command_line) < sizeof(((struct platform_devices *)0)->bootargs) &&
-           storage_installed(h.command_line, sizeof(h.command_line)) &&
+    return !memcmp(h.command_line, PC_INSTALL_COMMAND, sizeof(PC_INSTALL_COMMAND)) &&
            pc_part_valid((uint32_t)h.kernel_offset, (uint32_t)h.kernel_size, h.kernel_crc) &&
            pc_part_valid((uint32_t)h.ramdisk_offset, (uint32_t)h.ramdisk_size, h.ramdisk_crc);
 }

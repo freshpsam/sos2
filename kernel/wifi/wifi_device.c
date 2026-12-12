@@ -146,7 +146,8 @@ static bool start_station(uint64_t now, bool survey) {
                            .random = authentication_random,
                            .drained = drained,
                            .clock = clock_now,
-                           .discovered = discovered};
+                           .discovered = discovered,
+                           .channels = radio->channels};
     bool result = survey ? wifi_station_survey(&station, profile.mac, &ops, now)
                          : wifi_station_start(&station, &profile, &ops, now);
     if (!result) {

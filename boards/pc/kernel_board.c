@@ -55,8 +55,8 @@ void board_handoff(struct platform_devices *d, uintptr_t dtb_address, struct fra
 }
 
 void board_network_init(const struct platform_devices *d, struct net_device *out) {
-    (void)pc_network_init(d, out);
     wifi_setup_init(0, 0);
+    (void)pc_network_init(d, out);
 }
 
 void board_before_pages(const struct platform_devices *d) { (void)d; }

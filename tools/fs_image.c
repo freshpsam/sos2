@@ -8,22 +8,20 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include "apps.h"
-#include "disk_partition.h"
 #include "lfs.h"
-#include "system_store.h"
+#include "userdata.h"
 
 /* Host-side access to an existing native disk. An exclusive whole-file lock
  * also conflicts with QEMU's byte-range locks: never edit a mounted guest disk. */
 struct disk {
     FILE *file;
-    off_t base;
     lfs_size_t blocks;
 };
 
 static int position(const struct lfs_config *c, lfs_block_t block, lfs_off_t off, lfs_size_t size) {
     struct disk *d = c->context;
     return block < d->blocks && off <= 4096 && size <= 4096 - off &&
-                   !fseeko(d->file, d->base + (off_t)block * 4096 + off, SEEK_SET)
+                   !fseeko(d->file, (off_t)block * 4096 + off, SEEK_SET)
                ? 0
                : LFS_ERR_IO;
 }
@@ -138,24 +136,10 @@ static int copy_file(lfs_t *fs, const char *operation, const char *path, const c
     return r;
 }
 
-static bool read_sector(void *context, uint64_t sector, void *data) {
-    FILE *file = context;
-    return !fseeko(file, (off_t)sector * 512, SEEK_SET) && fread(data, 1, 512, file) == 512;
-}
-
-static bool volume_bounds(struct disk *disk, bool stick, off_t *bytes) {
+static bool volume_bounds(FILE *file, off_t *bytes) {
     struct stat st;
-    if (fstat(fileno(disk->file), &st) ||
-        !(S_ISREG(st.st_mode) || (stick && S_ISBLK(st.st_mode))) ||
-        fseeko(disk->file, 0, SEEK_END) || (*bytes = ftello(disk->file)) < 0)
-        return false;
-    if (stick) {
-        struct disk_partition part;
-        if (*bytes % 512 || !disk_partition_find(read_sector, disk->file, (uint64_t)*bytes / 512, &part))
-            return false;
-        disk->base = (off_t)part.start * 512;
-        *bytes = (off_t)part.sectors * 512;
-    }
+    if (fstat(fileno(file), &st) || !S_ISREG(st.st_mode)) return false;
+    *bytes = st.st_size;
     return *bytes >= 2 * 1024 * 1024 && *bytes <= (off_t)USERDATA_MAX_MIB * 1024 * 1024 &&
            *bytes % 4096 == 0;
 }
@@ -194,18 +178,18 @@ static int import_files(lfs_t *fs, const char *profile, const char *operation) {
 }
 
 int main(int argc, char **argv) {
-    bool stick = argc > 1 && !strcmp(argv[1], "--stick");
-    if (stick) {
+    bool batch = argc > 1 && !strcmp(argv[1], "--batch");
+    if (batch) {
         --argc;
         ++argv;
     }
     bool writing = argc >= 4 && (!strcmp(argv[3], "put") || !strcmp(argv[3], "create"));
     bool reading = argc == 5 && !strcmp(argv[3], "get");
-    bool valid = stick ? writing && argc == 4
+    bool valid = batch ? writing && argc == 4
                        : (reading || (writing && argc == 6)) && valid_path(argv[4]);
     if (!valid) {
         fprintf(stderr, "usage: fs-image IMAGE PROFILE get PATH | put|create PATH HOST_FILE\n"
-                        "       fs-image --stick IMAGE PROFILE put|create (NUL-separated path/source pairs on stdin)\n"
+                        "       fs-image --batch IMAGE PROFILE put|create (NUL-separated path/source pairs on stdin)\n"
                         "PROFILE is browser (every web page) or apps/<id>\n");
         return 2;
     }
@@ -220,14 +204,13 @@ int main(int argc, char **argv) {
     }
     struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0};
     if (fcntl(fileno(f), F_SETLK, &lock)) {
-        perror(stick ? "stick is in use; stop QEMU before editing"
-                     : "disk is in use; stop QEMU before editing");
+        perror("disk is in use; stop QEMU before editing");
         fclose(f);
         return 1;
     }
     struct disk disk = {.file = f};
     off_t bytes;
-    if (!volume_bounds(&disk, stick, &bytes)) {
+    if (!volume_bounds(f, &bytes)) {
         fprintf(stderr, "invalid disk image or data volume\n");
         fclose(f);
         return 1;
@@ -260,7 +243,7 @@ int main(int argc, char **argv) {
             lfs_stat(&fs, "/data", &info) || info.type != LFS_TYPE_DIR)
             r = LFS_ERR_INVAL;
         if (!r && writing && fs.block_count < disk.blocks) r = lfs_fs_grow(&fs, disk.blocks);
-        if (!r) r = stick ? import_files(&fs, argv[2], argv[3])
+        if (!r) r = batch ? import_files(&fs, argv[2], argv[3])
                   : profile_file(&fs, argv[2], argv[3], argv[4], writing ? argv[5] : NULL);
         int u = lfs_unmount(&fs);
         if (!r) r = u;

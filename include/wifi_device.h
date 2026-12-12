@@ -4,7 +4,7 @@
 #include "wifi_station.h"
 
 /* The network device over a board's Wi-Fi radio (kernel/wifi/wifi_device.c),
- * on the Redmi 2, the Nexus 5 and the tablet: the desktop's Wi-Fi setup chooses networks and keeps
+ * on the phones, tablet and PC. The desktop's Wi-Fi setup chooses networks and keeps
  * credentials, the station builds and parses 802.11 and runs WPA2/WPA3, and
  * lwIP stays on the main loop. The radio and the station run on the
  * serialized service worker; only bounded frame copies cross to lwIP. */
@@ -28,6 +28,8 @@ struct wifi_radio {
     bool (*drained)(void);
     /* The radio cannot protect management frames (wifi_rsn_pmf). */
     bool no_pmf;
+    /* Optional zero-terminated list of channels for passive scans. */
+    const uint8_t *channels;
 };
 
 /* Resets the device with this radio and starts the desktop's Wi-Fi setup,

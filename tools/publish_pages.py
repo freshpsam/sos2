@@ -153,6 +153,10 @@ def check_updater(url, device, apps_folder, manifest):
     if (manifest['board'] != target.board or apps_folder != target.catalog or
             updates(device, manifest) != target.system_update):
         raise RuntimeError(f"the release manifest does not match the updater target {device}")
+    if device == 'x64':
+        from package_pc import LOADER, PARTITION, RTWN_NOTICES
+        if set(manifest['files']) != {LOADER, PARTITION + '.xz', RTWN_NOTICES, target.update_file}:
+            raise RuntimeError('expected the x64 SATA release. Run make x64 before publishing')
     check_apps_url(url, apps_folder)
 
 

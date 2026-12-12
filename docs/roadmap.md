@@ -60,8 +60,8 @@ Open work; the other documents describe what exists.
 10. **Nexus 5.** The cores' power-down in standby (TrustZone's power
     collapse through each core's SPM); the Wi-Fi chip's own sleep in standby
     (KSO); the GPU above 320 MHz, with a temperature watch.
-11. **PCs.** Secure Boot, more network cards, NVMe and AHCI and installing
-    onto them, HDMI audio, and split page tables (KPTI) on CPUs that
+11. **PCs.** Secure Boot, more Wi-Fi adapters, Ethernet cards,
+    NVMe, RAID, HDMI audio, and split page tables (KPTI) on CPUs that
     Meltdown affects; then a desktop made for monitors (desktop sites,
     sharper text). The 32-bit [x86](x86.md) system needs starts for PCs with
     32-bit UEFI, a loader and VESA screen for BIOS PCs, and mappings for RAM

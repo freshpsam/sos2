@@ -136,7 +136,7 @@ every profile and the kernel's settings, and all the boot files.
 | RAM (`sos2.storage=ram`, the default for `make run` and `make redmi2`) | 32 MiB in RAM, until reboot |
 | Persistent (`sos2.storage=disk`) | One littlefs volume over the whole disk, which the kernel never formats: `build/native-<arch>/userdata.img` in QEMU, a [dedicated partition](redmi2.md#persistent-storage) on the Redmi 2. While QEMU is stopped, `build/host/fs-image` reads and writes a profile's files and `tools/web_content.py` installs the local website. |
 | Installed phones and tablet | The stock `userdata` GPT partition holds `/apps` and `/data`. The stock `cache` partition stages system updates. |
-| Installed x64 PC | A USB stick holds the EFI loader, `sos2-system`, `sos2-cache` for system updates and a final `sos2-data` partition for apps and data. |
+| Installed x64 PC on SATA | The existing ESP holds `EFI/SOS2/SOS2X64.EFI`. One [SOS2 partition](x64.md#install-beside-linux-and-windows) contains the system and update staging (64 MiB each), then littlefs. |
 | x86 BIOS and v86 | The kernel and initrd are host files. The optional IDE disk holds one `sos2-data` partition. |
 
 Fresh images contain a marked littlefs with `/apps`, `/data/settings` and
@@ -210,14 +210,15 @@ GitHub Pages and hands each to the kernel (`kernel/protection/system_update.c`).
 A mounted SOS2 userdata volume enables app installs. The kernel streams an
 app into an inactive directory, verifies its files, then atomically selects
 that version. QEMU and v86 update apps on their persistent disks. Phones,
-the tablet and the x64 stick can also update their bootable system. The
+the tablet and installed x64 PCs can also update their bootable system. The
 kernel verifies the downloaded image in cache before writing boot, commits
 its first sector last, and reads the installation back.
 
 ## Networking
 
 - lwIP provides IPv4, DHCP, DNS and TCP over virtio Ethernet (QEMU), a PC's
-  Ethernet ([x64](x64.md)) or the devices' own Wi-Fi drivers. TCP reports
+  Ethernet or [USB Wi-Fi](x64.md#dell-optiplex-7050), or the mobile devices'
+  Wi-Fi drivers. TCP reports
   segments past a gap with SACK, so a lost Wi-Fi frame costs one resend.
   Pages only connect; the ports that listen are the
   [remote desktop](#remote-desktop)'s and its [file server](#file-transfer)'s,

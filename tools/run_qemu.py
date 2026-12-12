@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Launch SOS2 in QEMU with optional writable storage: QEMU's ARM machine, its
 AArch64 one with --arch arm64, or its x64 microvm with --arch x64; or, with
---machine pc, a PC (q35 with OVMF's UEFI) started from the USB stick that
-make x64 builds; or, with --machine bios, the 32-bit system on a BIOS-era PC
+--machine pc, a PC (q35 with OVMF's UEFI) started from a SATA disk
+as in make x64-run; or, with --machine bios, the 32-bit system on a BIOS-era PC
 as the v86 emulator has one, started from the bzImage and initrd that make
 x86 builds."""
 import argparse
@@ -110,20 +110,18 @@ def screen_size(screen):
         raise ValueError("--screen: WIDTHxHEIGHT, such as 1280x720 or 1920x1200")
     return int(width), int(height)
 
-def pc_command(stick, display="gtk", cpus=4, audio=None, accel=None, pointer="tablet", screen=None,
+def pc_command(disk, display="gtk", cpus=4, audio=None, accel=None, pointer="tablet", screen=None,
                nic="e1000e", remote_port=None, files_port=None):
-    """A PC: q35 with OVMF, whose writable variable store sits beside the
-    stick; std VGA, whose GOP framebuffer is the screen (screen: the mode
-    it offers OVMF first); the stick, a USB keyboard and a USB tablet or
-    mouse on xHCI; an Intel network card (e1000e, the 82574L, or igb, the
-    82576, whose registers Intel's I225 keeps) and HD Audio."""
+    """Boot q35 from its onboard AHCI controller. OVMF stores variables
+    beside the disk. Use a GOP framebuffer, USB keyboard and pointer on
+    xHCI, Intel networking and optional HD Audio."""
     if nic not in ("e1000e", "igb"):
         raise ValueError("--nic: e1000e or igb")
     accel = accel or ("kvm" if kvm_usable() else "tcg")
     if not 1 <= cpus <= MACHINES["x64"][3]:
         raise ValueError(f"CPU count must be between 1 and {MACHINES['x64'][3]}")
     code, template = ovmf()
-    variables = Path(stick).resolve().with_name("ovmf-vars.fd")
+    variables = Path(disk).resolve().with_name("ovmf-vars.fd")
     create_if_missing(variables, lambda pending: shutil.copyfile(template, pending))
     audio = audio or default_audio(display)
     backend, _, wav = audio.partition(":")
@@ -136,8 +134,8 @@ def pc_command(stick, display="gtk", cpus=4, audio=None, accel=None, pointer="ta
            "-display", display, "-serial", "none", "-monitor", "none",
            "-device", "VGA" + (",xres=%d,yres=%d" % screen_size(screen) if screen else ""),
            "-device", "qemu-xhci,id=xhci",
-           "-drive", f"if=none,id=stick,format=raw,file={path(stick)}",
-           "-device", "usb-storage,bus=xhci.0,drive=stick,bootindex=0",
+           "-drive", f"if=none,id=sata,format=raw,file={path(disk)}",
+           "-device", "ide-hd,bus=ide.0,drive=sata,bootindex=0",
            "-device", "usb-kbd,bus=xhci.0", "-device", f"usb-{pointer},bus=xhci.0",
            "-netdev", network(None, remote_port, files_port), "-device", f"{nic},netdev=sos2net,mac=52:54:00:53:4f:53"]
     if audio != "none":
@@ -264,10 +262,9 @@ def main():
     parser.add_argument("--arch", choices=tuple(MACHINES), default=os.environ.get("SOS2_ARCH", "arm32"),
                         help="QEMU machine and kernel (default: SOS2_ARCH or arm32)")
     parser.add_argument("--machine", choices=("qemu", "pc", "bios"), default="qemu",
-                        help="pc: a PC (q35 with OVMF) started from --stick; bios: a BIOS-era PC as v86 has, "
+                        help="pc: a PC (q35 with OVMF) started from --disk; bios: a BIOS-era PC as v86 has, "
                              "started from --kernel and --bundle (make x86's); --arch does not apply")
     parser.add_argument("--kernel", type=Path, help="--machine bios: make x86's sos2-x86.bzimage")
-    parser.add_argument("--stick", type=Path, help="the USB stick image make x64 builds, for --machine pc")
     parser.add_argument("--nic", choices=("e1000e", "igb"), default="e1000e",
                         help="--machine pc's network card: e1000e (the 82574L) or igb (the 82576, as Intel's I225 "
                              "is driven)")
@@ -285,7 +282,8 @@ def main():
                         help="JavaScriptCore options for pages, comma-separated: on arm64 and x64 "
                              "useJIT=false runs the interpreter, useDFGJIT=false stops at the baseline JIT "
                              "(ARM32 runs the interpreter alone)")
-    parser.add_argument("--display", default="gtk", choices=("gtk", "sdl"))
+    parser.add_argument("--display", default="gtk", choices=("gtk", "sdl", "none"),
+                        help="QEMU window backend, or none for a headless run")
     parser.add_argument("--screen", metavar="WIDTHxHEIGHT",
                         help="the screen's size, whose shape sets the desktop's width: virtio-gpu's "
                              "display, or with --machine pc the VGA mode offered first "
@@ -309,7 +307,8 @@ def main():
                                                     "initrd on arm64, x64 and --machine bios (raw or "
                                                     "SORZ-compressed)")
     parser.add_argument("--disk", type=Path, help="existing writable disk image; make run STORAGE=persistent creates one "
-                                                  "safely; with --machine bios a v86 data disk (make x86-run "
+                                                  "safely; with --machine pc a full SATA disk (make x64-run); "
+                                                  "with --machine bios a v86 data disk (make x86-run "
                                                   "STORAGE=persistent)")
     args = parser.parse_args()
     if args.bundle and not args.bundle.is_file():
@@ -319,12 +318,11 @@ def main():
     cpus = args.cpus or (1 if args.machine == "bios" else 4)
     try:
         if args.machine == "pc":
-            if not args.stick or not args.stick.is_file():
-                parser.error("--machine pc needs --stick, the image make x64 builds")
-            if args.bundle or args.disk or args.ram_only or args.jsc or args.remote is not None:
-                parser.error("--machine pc starts the stick's own system: --bundle, --disk, --ram-only, --jsc "
-                             "and --remote are for the QEMU machines")
-            launch(parser, pc_command(args.stick, display=args.display, cpus=cpus, audio=args.audio,
+            if not args.disk:
+                parser.error("--machine pc needs a SATA --disk with a GPT and ESP. Use make x64-run")
+            if args.bundle or args.ram_only or args.jsc or args.remote is not None:
+                parser.error("--machine pc boots from SATA. Omit --bundle, --ram-only, --jsc and --remote")
+            launch(parser, pc_command(args.disk, display=args.display, cpus=cpus, audio=args.audio,
                                       accel=args.accel, pointer=args.pointer, screen=args.screen, nic=args.nic,
                                       remote_port=args.remote_port, files_port=args.files_port),
                    "qemu-system-x86_64", " on a PC")

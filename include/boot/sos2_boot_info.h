@@ -47,7 +47,8 @@ struct sos2_boot_info {
     uint32_t width, height, stride, format; /* stride in bytes */
     uint8_t disk_guid[16];
     char command_line[SOS2_BOOT_COMMAND_LINE];
-    uint32_t memmap_entries, reserved;
+    /* First LBA of the SATA installation partition, zero for BIOS boots. */
+    uint32_t memmap_entries, install_lba;
     struct sos2_memmap_entry memmap[SOS2_BOOT_MEMMAP_MAX];
 };
 #endif

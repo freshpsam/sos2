@@ -2,10 +2,10 @@
 #define SOS2_SYSTEM_STORE_H
 #include "fdt.h"
 
-/* Installed devices keep the bootable system, disposable update staging,
- * and persistent apps and data in separate GPT partitions. lk2nd keeps
- * the first 512 KiB of the Redmi 2 boot partition. The x64 USB stick also
- * has an EFI partition. The x86 data disk has only sos2-data. */
+/* The boot image, update staging and persistent data occupy separate
+ * GPT partitions on Android devices and regions of one partition on x64.
+ * lk2nd keeps the first 512 KiB of the Redmi 2 boot partition. The x86
+ * data disk has only sos2-data. */
 enum system_region { SYSTEM_BOOT, SYSTEM_CACHE, SYSTEM_USERDATA, SYSTEM_REGIONS };
 
 enum {

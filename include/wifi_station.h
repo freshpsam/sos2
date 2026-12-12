@@ -55,9 +55,10 @@ struct wifi_ops {
     bool (*drained)(void *);
     uint64_t (*clock)(void *);
     void (*discovered)(void *, const struct wifi_network *);
+    const uint8_t *channels; /* zero-terminated, NULL for 1-11 */
 };
 
-/* Protected data is admitted only after firmware integrity/replay validation.
+/* Protected data is admitted only after radio or host integrity/replay validation.
  * Unmodified BIP frames can instead be verified against the private IGTK. */
 /* data_offset locates LLC within a received data MPDU. Zero denotes a compact
  * raw 802.11 frame without hardware padding (e.g. a software radio). */
@@ -73,7 +74,7 @@ struct wifi_station {
     const char *error;
     char disconnect_detail[48];
     unsigned char bssid[6], rates[12];
-    unsigned channel, rate_count, beacon_interval, capabilities, aid, sequence, attempts, sweeps;
+    unsigned channel, scan_index, rate_count, beacon_interval, capabilities, aid, sequence, attempts, sweeps;
     uint64_t deadline, last_rx, probe_deadline, probe_next;
     bool found, sent;
     struct wifi_rsn rsn;

@@ -5,10 +5,8 @@
 #include "smp.h"
 
 /* A real PC's devices beside PCI, which x64's PC kernel drives
- * (tools/build.mk): USB on xHCI, with its keyboards, mice and the stick
- * SOS2 started from (usb_storage.c, the store's card), Intel's network
- * cards and HD Audio, and the boot log on the stick (pc_log.c). */
-static const struct platform_devices *logged; /* the boot log's, once USB runs */
+ * (tools/build.mk): USB input and Wi-Fi on xHCI, SATA on AHCI,
+ * Intel Ethernet and HD Audio. */
 
 /* The firmware's handoff, in the boot log. */
 static void log_handoff(const struct platform_devices *d, const struct framebuffer *monitor) {
@@ -35,8 +33,7 @@ static void log_handoff(const struct platform_devices *d, const struct framebuff
                    (unsigned long long)f->bar[bar], (unsigned long long)f->bar_size[bar],
                    f->bridge >= 0 ? ", behind a bridge" : "");
     }
-    /* The boot log is a file on the stick. Keep the remote desktop password
-     * out of it while retaining the other arguments for diagnostics. */
+    /* Keep the remote desktop password out of diagnostics. */
     char arguments[sizeof(d->bootargs)];
     memcpy(arguments, d->bootargs, sizeof(arguments));
     const char key[] = "sos2.remote=";
@@ -52,6 +49,7 @@ static void log_handoff(const struct platform_devices *d, const struct framebuff
 
 void pc_devices_handoff(struct platform_devices *d, const struct framebuffer *monitor) {
     log_handoff(d, monitor);
+    if (d->install_lba) ahci_probe(d);
     xhci_probe(d);
     igc_probe(d);
     e1000e_probe(d);
@@ -59,22 +57,20 @@ void pc_devices_handoff(struct platform_devices *d, const struct framebuffer *mo
 }
 
 void pc_devices_start(const struct platform_devices *d) {
+    (void)d;
     bool usb = xhci_start();
     pc_log("cpu: %u running (mask %x), %s, counter %u Hz; %u pages free",
            __builtin_popcount(smp_online()), smp_online(),
            machine_get()->timer.x2apic ? "x2APIC" : "xAPIC", arch_counter_frequency(),
            pages_available());
     pc_log("usb: %s", usb ? "running" : "no controller started");
-    logged = d;
-    pc_log_flush(d);
 }
 
-void pc_devices_poll(void) {
-    xhci_service();
-    if (logged) pc_log_poll(logged);
-}
+void pc_devices_poll(void) { xhci_service(); }
 
 bool pc_network_init(const struct platform_devices *d, struct net_device *device) {
+    /* Enumerate the USB radio before falling back to Ethernet. */
+    if (xhci_start() && rtl8821au_network(device)) return true;
     if (igc_init(d, device) || e1000e_init(d, device)) return true;
     pc_log("network: no card SOS2 drives");
     return false;

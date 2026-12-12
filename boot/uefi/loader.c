@@ -1,6 +1,6 @@
-/* SOS2's UEFI loader, EFI/BOOT/BOOTX64.EFI on a PC's stick
- * (tools/package_pc.py). It finds the GPT disk it was started from, reads
- * the system image from that disk's sos2-system partition
+/* SOS2's UEFI loader (EFI/SOS2/SOS2X64.EFI on the shared SATA disk).
+ * It finds the GPT disk it was started from, reads the system image
+ * at the start of that disk's sos2 partition
  * (include/boot/pc_image.h), loads the kernel's ELF where it is linked and
  * the resources below 2 GiB, keeps a GOP mode with at least the desktop's
  * 480 lines where the monitor has one, and starts the kernel at its entry,
@@ -124,7 +124,7 @@ static void release(enum page_use use) {
 
 static bool read_sectors(EFI_BLOCK_IO_PROTOCOL *io, uint64_t lba, uint64_t count, void *buffer) {
     EFI_STATUS status = io->read_blocks(io, io->media->media_id, lba, count * SECTOR, buffer);
-    return !EFI_ERROR(status) || fail("the stick could not be read", status);
+    return !EFI_ERROR(status) || fail("the boot disk could not be read", status);
 }
 
 /* The unique GUID of the GPT partition the loader came from: its device
@@ -176,21 +176,21 @@ static bool read_gpt(EFI_BLOCK_IO_PROTOCOL *io, unsigned char *scratch, struct g
 
 /* A GPT entry's name, UTF-16 at byte 56, is exactly name (ASCII). */
 static bool partition_named(const unsigned char *entry, const char *name) {
-    unsigned i = 0;
-    for (; name[i]; ++i)
-        if (entry[56 + 2 * i] != (unsigned char)name[i] || entry[57 + 2 * i]) return false;
-    return i == 36 || (!entry[56 + 2 * i] && !entry[57 + 2 * i]);
+    for (unsigned i = 0; i < 36; ++i) {
+        if (entry[56 + 2 * i] != (unsigned char)*name || entry[57 + 2 * i]) return false;
+        if (*name) ++name;
+    }
+    return !*name;
 }
 
 struct system_disk {
     EFI_BLOCK_IO_PROTOCOL *io;
     uint8_t guid[16];
-    uint64_t first, sectors; /* the sos2-system partition */
+    uint64_t first;
 };
 
-/* Among the whole disks, the one holding the loader's partition, and its
- * sos2-system partition. Copies of one stick share their GUIDs, so with two
- * of them which one the firmware started from is unknown: none is used. */
+/* Require exactly one disk containing the loader's partition GUID and
+ * exactly one SOS2 installation on it. Cloned disks can share GUIDs. */
 static bool find_system(EFI_HANDLE image, unsigned char *scratch, struct system_disk *out) {
     EFI_LOADED_IMAGE_PROTOCOL *loaded;
     EFI_STATUS status = services->handle_protocol(image, &loaded_image_guid, (void **)&loaded);
@@ -210,59 +210,60 @@ static bool find_system(EFI_HANDLE image, unsigned char *scratch, struct system_
             io->media->block_size != SECTOR || !read_gpt(io, scratch, &gpt))
             continue;
         const unsigned char *system = 0;
-        bool mine = false;
+        bool mine = false, ambiguous = false;
+        static const uint8_t install_type[16] = PC_INSTALL_GUID_BYTES;
         for (uint32_t n = 0; n < gpt.count; ++n) {
             const unsigned char *entry = scratch + (uint64_t)n * gpt.size;
             static const uint8_t unused[16];
             if (!memcmp(entry, unused, sizeof(unused))) continue;
-            if (!memcmp(entry + 16, partition, 16)) mine = true;
-            if (partition_named(entry, "sos2-system")) system = entry;
+            if (!memcmp(entry + 16, partition, 16)) {
+                if (mine) ambiguous = true;
+                mine = true;
+            }
+            bool typed = !memcmp(entry, install_type, 16);
+            bool named = partition_named(entry, PC_INSTALL_NAME);
+            if (typed != named || partition_named(entry, "sos2-system")) ambiguous = true;
+            if (typed) {
+                if (system) ambiguous = true;
+                system = entry;
+            }
         }
         if (!mine || ++found > 1) continue;
-        if (!system) {
-            fail("the stick has no sos2-system partition", 0);
+        if (!system || ambiguous) {
+            fail("the boot disk needs one unambiguous SOS2 partition", 0);
             break;
         }
-        uint64_t first, last;
+        uint64_t first, last, attributes;
         memcpy(&first, system + 32, 8);
         memcpy(&last, system + 40, 8);
-        if (last < first || last > io->media->last_block) {
-            fail("the sos2-system partition is invalid", 0);
+        memcpy(&attributes, system + 48, 8);
+        if (!first || first % 8 || attributes || io->media->last_block >= UINT32_MAX ||
+            last < first || last > io->media->last_block || last - first + 1 < PC_INSTALL_MIN) {
+            fail("the SOS2 partition is invalid", 0);
             break;
         }
         out->io = io;
         memcpy(out->guid, gpt.disk_guid, 16);
         out->first = first;
-        out->sectors = last - first + 1;
     }
     services->free_pool(handles);
     if (!found) return fail("the loader's own disk was not found", 0);
-    if (found > 1) return fail("two sticks hold this system: start with one of them only", 0);
+    if (found > 1) return fail("two disks hold the same loader partition", 0);
     return out->io != 0;
 }
 
-static bool terminated(const char *text, size_t size) {
-    for (size_t i = 0; i < size; ++i)
-        if (!text[i]) return true;
-    return false;
-}
-
 /* The 4 KiB image header, checked: magic, version, CRC-32, and every part
- * inside the partition at a 4 KiB boundary, in order. */
+ * inside the system slot at a 4 KiB boundary, in order. */
 static bool read_header(const struct system_disk *disk, struct pc_image_header *header) {
-    if (disk->sectors < PC_IMAGE_HEADER / SECTOR)
-        return fail("the sos2-system partition is too small", 0);
     if (!read_sectors(disk->io, disk->first, PC_IMAGE_HEADER / SECTOR, header)) return false;
     if (memcmp(header->magic, PC_IMAGE_MAGIC, 8))
-        return fail("the sos2-system partition holds no system, as an interrupted update "
-                    "leaves it: write the stick again",
-                    0);
+        return fail("no system image in the SOS2 partition (possibly an interrupted update)", 0);
     uint32_t expected = header->header_crc;
     header->header_crc = 0;
     if (header->version != PC_IMAGE_VERSION || header->header_size != PC_IMAGE_HEADER ||
         !crc_matches(header, PC_IMAGE_HEADER, expected))
         return fail("the system image's header is damaged", 0);
-    uint64_t space = disk->sectors * SECTOR;
+    uint64_t space = PC_SLOT_SECTORS * SECTOR;
     if (header->image_size > space || header->kernel_offset % PAGE ||
         header->ramdisk_offset % PAGE || header->kernel_offset < PC_IMAGE_HEADER ||
         header->kernel_size < 64 || header->kernel_offset > header->image_size ||
@@ -270,7 +271,7 @@ static bool read_header(const struct system_disk *disk, struct pc_image_header *
         header->ramdisk_offset < header->kernel_offset + header->kernel_size ||
         !header->ramdisk_size || header->ramdisk_offset > header->image_size ||
         header->ramdisk_size > header->image_size - header->ramdisk_offset ||
-        !terminated(header->command_line, sizeof(header->command_line)))
+        memcmp(header->command_line, PC_INSTALL_COMMAND, sizeof(PC_INSTALL_COMMAND)))
         return fail("the system image's layout is invalid", 0);
     return true;
 }
@@ -480,6 +481,7 @@ static bool start(EFI_HANDLE image) {
     info->module = ramdisk;
     info->module_size = header->ramdisk_size;
     memcpy(info->disk_guid, disk.guid, 16);
+    info->install_lba = (uint32_t)disk.first;
     memcpy(info->command_line, header->command_line, sizeof(info->command_line));
     if (!choose_screen(info)) return false;
 

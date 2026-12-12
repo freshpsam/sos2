@@ -116,7 +116,7 @@ static void clear_password(void) {
  * changed since (a profile it saves turns Connect into Forget and moves the
  * nearby networks down a row). */
 struct drawn_screen {
-    bool valid, detail, forget, saved, previous, next;
+    bool valid, detail, forget, edit_password, saved, previous, next;
     unsigned cards, grid_y, per_page;
     struct wifi_network saved_network, card[CARDS_MAX];
 };
@@ -185,6 +185,13 @@ static unsigned preferred(unsigned modes) {
 static bool saved_selection(void) {
     const struct wifi_setup_view *v = wifi_setup_view();
     return v->has_saved && same_name(&selected, &v->saved) && (v->saved.modes & (1u << security));
+}
+
+/* A derived WPA2 key can reconnect but has no text for Show. Let the user
+ * enter the passphrase without forgetting the working connection first. */
+static bool key_only(void) {
+    return security == WIFI_WPA2_PSK && !length && !editing &&
+           saved_selection() && !wifi_setup_saved_password(0);
 }
 
 /* The field starts with the saved password when this network and mode are
@@ -259,7 +266,7 @@ static int hit(unsigned x, unsigned y) {
             return x < right_x() + BUTTON_WIDTH ? WPA2 : x >= right_x() + BUTTON_PITCH ? WPA3 : -1;
         if (y >= FIELD_Y && y < FIELD_Y + CONTROL_HEIGHT && security != WIFI_OPEN) {
             if (x < DESKTOP_MARGIN + password_width()) return PASSWORD;
-            if (x >= show_x()) return SHOW;
+            if (x >= show_x()) return drawn.edit_password ? PASSWORD : SHOW;
         }
         if (y >= ACTION_Y && y < ACTION_Y + CONTROL_HEIGHT) {
             if (x < DESKTOP_MARGIN + pair_width()) return drawn.forget ? FORGET : CONNECT;
@@ -282,6 +289,7 @@ static void action(unsigned action) {
         if (wifi_setup_scan()) page = 0;
         else message = "Wi-Fi is busy or unavailable";
     } else if (action == PASSWORD) {
+        if (drawn.edit_password) reveal = false;
         editing = true;
         all = length != 0;
     } else if (action == SHOW) reveal = !reveal;
@@ -450,12 +458,8 @@ static void render_password(struct framebuffer *s, unsigned x, unsigned y) {
     char line[sizeof(password)] = {0};
     for (unsigned i = 0; i < shown && offset + i < length; ++i)
         line[i] = reveal ? password[offset + i] : '*';
-    /* A WPA2 profile imported as a PMK alone has no password to show. */
-    bool pmk_only = !length && !editing && saved_selection() && !wifi_setup_saved_password(0);
-    page_host_text_field(
-        s, x, y, width,
-        pmk_only ? (wifi_setup_view()->session ? "Session password" : "Saved password") : line,
-        editing && all, editing ? (int)(cursor - offset) : -1);
+    page_host_text_field(s, x, y, width, drawn.edit_password ? "Not stored" : line,
+                         editing && all, editing ? (int)(cursor - offset) : -1);
     wifi_secret_clear(line, sizeof(line));
 }
 
@@ -590,11 +594,13 @@ void desktop_wifi_render(struct framebuffer *s) {
             gfx_text(s, (int)(w - DESKTOP_MARGIN - (unsigned)gfx_text_width(label, 1)), TITLE_Y + 4,
                      label, 1, 0xb9c9d0);
         }
-        drawn = (struct drawn_screen){.valid = true, .detail = true, .forget = saved_credential()};
+        drawn = (struct drawn_screen){.valid = true, .detail = true, .forget = saved_credential(),
+                                      .edit_password = key_only()};
         if (security != WIFI_OPEN) {
             gfx_text(s, DESKTOP_MARGIN, LABEL_Y, "PASSWORD", 1, 0xb9c9d0);
             render_password(s, DESKTOP_MARGIN, FIELD_Y);
-            page_host_button(s, show_x(), FIELD_Y, BUTTON_WIDTH, reveal ? "HIDE" : "SHOW", false);
+            page_host_button(s, show_x(), FIELD_Y, BUTTON_WIDTH,
+                             drawn.edit_password ? "EDIT" : reveal ? "HIDE" : "SHOW", false);
         } else
             gfx_text(s, DESKTOP_MARGIN, FIELD_Y + (CONTROL_HEIGHT - 7) / 2,
                      "OPEN NETWORK / NO PASSWORD", 1, 0xb9c9d0);

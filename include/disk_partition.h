@@ -25,4 +25,8 @@ bool disk_partition_find(disk_read_sector read, void *context, uint64_t sectors,
  * or several, or the GPT is invalid. */
 bool disk_partition_named(disk_read_sector read, void *context, uint64_t sectors, const char *name,
                           struct disk_partition *out);
+/* A PC sharing its disk with other systems. Both GPTs must agree on
+ * the disk handed over by UEFI and its single SOS2 partition. */
+bool disk_partition_install(disk_read_sector read, void *context, uint64_t sectors,
+                            const uint8_t guid[16], uint32_t first, struct disk_partition *out);
 #endif
