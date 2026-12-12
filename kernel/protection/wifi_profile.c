@@ -14,11 +14,8 @@ bool wifi_profile_read(struct wifi_profile *p, const void *data, size_t size) {
     if (!p) return false;
     *p = (struct wifi_profile){0};
     const unsigned char *b = data;
-    if (!b || (size != 80 && size != 160) || memcmp(b, "SOWF", 4) || !b[5] || b[5] > 32 ||
-        b[6] > WIFI_WPA3_SAE || b[7] > 11 || !wifi_mac_valid(b + 8) || b[15])
-        return false;
-    if ((b[4] == 1 && (size != 80 || b[6] || b[14])) || (b[4] == 2 && size != 160) ||
-        (b[4] != 1 && b[4] != 2))
+    if (!b || size != WIFI_PROFILE_BYTES || memcmp(b, "SOWF", 4) || b[4] != 2 ||
+        !b[5] || b[5] > 32 || b[6] > WIFI_WPA3_SAE || b[7] > 11 || !wifi_mac_valid(b + 8) || b[15])
         return false;
     for (unsigned i = 16 + b[5]; i < 48; ++i)
         if (b[i]) return false;
@@ -33,12 +30,10 @@ bool wifi_profile_read(struct wifi_profile *p, const void *data, size_t size) {
     if (b[6] != WIFI_WPA2_PSK)
         for (unsigned i = 48; i < 80; ++i)
             if (b[i]) return false;
-    if (size == 160) {
-        for (unsigned i = 80 + password; i < 160; ++i)
-            if (b[i]) return false;
-        for (unsigned i = 0; i < password; ++i)
-            if (!b[80 + i]) return false;
-    }
+    for (unsigned i = 80 + password; i < WIFI_PROFILE_BYTES; ++i)
+        if (b[i]) return false;
+    for (unsigned i = 0; i < password; ++i)
+        if (!b[80 + i]) return false;
     memcpy(p->mac, b + 8, 6);
     memcpy(p->ssid, b + 16, b[5]);
     memcpy(p->pmk, b + 48, 32);

@@ -99,7 +99,7 @@ runs a RAM session.
 
 | Path in Filer | Contents |
 | --- | --- |
-| `/apps/<id>/` | Read-only `program`, `icon` and `name` of the active installation |
+| `/apps/<id>/` | The active installation's read-only `program` and `launcher` (package header with the name, followed by the icon) |
 | `/data/settings/` | System settings |
 | `/data/profiles/browser/`, `/data/profiles/updater/`, `/data/profiles/apps/<id>/` | Persistent files. Each ordinary process sees its own profile as `/data`. |
 | `/tmp/` | 24 MiB RAM filesystem, cleared at restart |

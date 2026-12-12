@@ -24,9 +24,7 @@ INDEX_MAX = 8192  # programs/updater/updater.c
 def target_abi(arch):
     declarations = (ROOT / 'include/user_abi.h').read_text()
     revision = int(re.search(r'^#define USER_ABI_REVISION (\d+)$', declarations, re.M)[1])
-    # The original ARM32 ABI predates the machine tag in the high 16 bits.
-    machine = 0 if arch == 'arm32' else ELF[arch][1]
-    return (machine << 16) | revision
+    return (ELF[arch][1] << 16) | revision
 
 
 def validate_id(app_id):
@@ -105,7 +103,7 @@ def write_package(path, app_id, name, icon, executable, arch):
 
 
 def preview_files(directory, app, arch):
-    """Read one checked package as the three files the RAM desktop discovers."""
+    """Split a checked package into the same two files as an installation."""
     path = directory / f'{app.id}.sos2app'
     if path.stat().st_size != app.size or app.size > 256 * 1024 * 1024:
         raise PackagingError(f'{path}: incorrect size or too large for the RAM preview')
@@ -122,8 +120,7 @@ def preview_files(directory, app, arch):
     program = data[PROGRAM_OFFSET:]
     static_executable(program, ELF[arch], app.id, 'rebuild its package')
     prefix = f'/apps/{app.id}/'.encode()
-    return {prefix + b'name': app.name.encode(), prefix + b'icon': data[HEADER_SIZE:PROGRAM_OFFSET],
-            prefix + b'program': program}
+    return {prefix + b'launcher': data[:PROGRAM_OFFSET], prefix + b'program': program}
 
 
 def ram_preview(engine, catalog, selected, output, arch):
@@ -139,9 +136,9 @@ def ram_preview(engine, catalog, selected, output, arch):
     total = engine.stat().st_size
     shown = 0
     for app in ([entries[selected]] if selected else entries.values()):
-        # Leave space for the three page-aligned files and their table entries.
-        cost = app.size + 4 * 4096
-        if shown == 10 or len(files) + 3 > 128 or total + cost > limit:
+        # Leave space for the two page-aligned files and their table entries.
+        cost = app.size + 3 * 4096
+        if shown == 10 or len(files) + 2 > 128 or total + cost > limit:
             if selected:
                 raise PackagingError(f'{app.id} exceeds the RAM preview capacity; install it on persistent storage')
             print(f'Skipping {app.id} in the RAM preview (dock or bundle full)', flush=True)

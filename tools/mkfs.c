@@ -37,21 +37,18 @@ static int sync_blocks(const struct lfs_config *c) {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1 && !strcmp(argv[1], "--userdata")) {
-        ++argv;
-        --argc;
-    }
-    if (argc != 3) {
-        fprintf(stderr, "usage: mkfs [--userdata] NEW_IMAGE SIZE_MIB\n");
+    if (argc != 4 || strcmp(argv[1], "--userdata")) {
+        fprintf(stderr, "usage: mkfs --userdata NEW_IMAGE SIZE_MIB\n");
         return 2;
     }
+    const char *image = argv[2];
     char *end;
-    unsigned long mib = strtoul(argv[2], &end, 10);
+    unsigned long mib = strtoul(argv[3], &end, 10);
     if (*end || mib < 2 || mib > USERDATA_MAX_MIB) {
         fprintf(stderr, "invalid size\n");
         return 2;
     }
-    FILE *f = fopen(argv[1], "w+bx");
+    FILE *f = fopen(image, "w+bx");
     if (!f) {
         perror("create new image (existing files are never replaced)");
         return 1;
@@ -85,10 +82,10 @@ int main(int argc, char **argv) {
     }
     if (fclose(f)) ok = false;
     if (!ok) {
-        unlink(argv[1]);
+        unlink(image);
         fprintf(stderr, "format failed\n");
         return 1;
     }
-    printf("Created %s: %lu MiB, one native littlefs volume\n", argv[1], mib);
+    printf("Created %s: %lu MiB, one native littlefs volume\n", image, mib);
     return 0;
 }

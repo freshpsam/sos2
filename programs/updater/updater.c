@@ -115,6 +115,7 @@ static void measure(void) {
 }
 
 static struct user_update_info info;
+static const struct device *device;
 static struct user_update_app installed[APPS_MAX];
 static unsigned installed_count;
 static char available[48], status[128];
@@ -284,13 +285,6 @@ static int receive_bytes(void *context, unsigned char *data, size_t size) {
 
 static bool installs(void) { return info.flags & USER_UPDATE_INSTALLS; }
 
-/* This device's entry, by the board the kernel names. */
-static const struct device *device(void) {
-    for (size_t i = 0; i < sizeof devices / sizeof devices[0]; ++i)
-        if (!memcmp(info.board, devices[i].board, sizeof(info.board))) return &devices[i];
-    return &devices[0];
-}
-
 static bool refresh_info(void) {
     bool changed = false;
     struct user_update_info next = {0};
@@ -388,9 +382,7 @@ static void build_rows(void) {
         r->action = ACTION_NONE;
         if (a && !stored) snprintf(r->detail, sizeof(r->detail), "Built into this system");
         else if (l && !fits && !stored)
-            snprintf(r->detail, sizeof(r->detail), "%s",
-                     l->abi > USER_ABI_VERSION ? "Needs a newer system first"
-                                               : "Built for an older system");
+            snprintf(r->detail, sizeof(r->detail), "Built for a different system");
         else if (!installs())
             snprintf(r->detail, sizeof(r->detail), "%s; this SOS2 installs no apps", size);
         else if (stored && (a->flags & USER_UPDATE_APP_RUNNING))
@@ -571,7 +563,7 @@ static void render_system(void) {
         text_in(MARGIN + INSET, SYSTEM_Y + 70, line, 1, MUTED, room);
     } else
         text_in(MARGIN + INSET, SYSTEM_Y + 54,
-                device()->update_url ? "Available: not checked yet" : "Updates with new files", 1,
+                device->update_url ? "Available: not checked yet" : "Updates with new files", 1,
                 MUTED, room);
 }
 
@@ -741,7 +733,7 @@ static bool request(const char *url, enum sink sink) {
 static bool network_ready(void) {
     struct user_net_info network;
     if (sos2_net_info(&network) || !(network.flags & USER_NET_ADDRESS)) {
-        say(true, "%s", device()->wifi ? "Connect to Wi-Fi first" : "Connect to a network first");
+        say(true, "%s", device->wifi ? "Connect to Wi-Fi first" : "Connect to a network first");
         render();
         return false;
     }
@@ -792,7 +784,7 @@ static bool read_system_header(void) {
     memcpy(&file_size, head + SYSTEM_FILE_SIZE, 4);
     if (memcmp(fields.magic, "SOS2UPDT", 8) || fields.version != 2 ||
         fields.header_size != USER_UPDATE_HEADER ||
-        memcmp(fields.board, device()->board, sizeof(fields.board)) ||
+        memcmp(fields.board, device->board, sizeof(fields.board)) ||
         !memchr(fields.release, 0, sizeof(fields.release)) || !fields.release[0])
         return false;
     for (const char *c = fields.release; *c; ++c)
@@ -829,13 +821,13 @@ static void index_done(void) {
     }
     apps_checked = true;
     refresh_info();
-    if (device()->update_url && !system_checked) {
+    if (device->update_url && !system_checked) {
         char message[128];
         snprintf(message, sizeof(message), "Apps checked. System: %s", system_check_error);
         stop(true, message);
         return;
     }
-    stop(false, !device()->update_url              ? "Apps checked"
+    stop(false, !device->update_url                ? "Apps checked"
                 : !strcmp(available, info.release) ? "System up to date"
                                                    : "System update available");
 }
@@ -1195,7 +1187,7 @@ static bool step_finish(void) {
             megabytes(all, sizeof(all), info.total);
             say(false, "%s %s of %s; keep the %s on",
                 info.state == USER_UPDATE_WRITING ? "Writing" : "Verifying", done, all,
-                device()->name);
+                device->name);
         }
         render_progress(true);
         return true;
@@ -1274,7 +1266,7 @@ static void act(int target) {
     if (!enabled(target)) return;
     if (target == CHECK) {
         installing = NULL;
-        if (device()->update_url) start(CHECKING_SYSTEM, device()->update_url, HEADER, 0);
+        if (device->update_url) start(CHECKING_SYSTEM, device->update_url, HEADER, 0);
         else start(CHECKING_APPS, APPS_URL "index.txt", INDEX, 0);
     } else if (target == INSTALL_SYSTEM && download_mode()) {
         say(false, "Restarting into download mode...");
@@ -1286,7 +1278,7 @@ static void act(int target) {
         }
     } else if (target == INSTALL_SYSTEM) {
         installing = NULL;
-        start(INSTALLING, device()->update_url, STREAM, available_size);
+        start(INSTALLING, device->update_url, STREAM, available_size);
     } else if (target == PREVIOUS_APPS || target == NEXT_APPS) {
         if (target == PREVIOUS_APPS) row_offset -= ROWS;
         else row_offset += ROWS;
@@ -1337,6 +1329,9 @@ static void handle(const struct user_event *event) {
 int main(void) {
     measure();
     refresh_info();
+    for (size_t i = 0; i < sizeof devices / sizeof devices[0]; ++i)
+        if (!memcmp(info.board, devices[i].board, sizeof(info.board))) device = &devices[i];
+    if (!device) return 1;
     /* What ended the last update, such as a boot image left unwritten. */
     if (info.state == USER_UPDATE_FAILED && info.message[0]) say(true, "%s", info.message);
     else if (info.flags & USER_UPDATE_RESTART_DUE) say(false, "Installed; restart to use it");

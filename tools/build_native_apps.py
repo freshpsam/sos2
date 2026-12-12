@@ -17,47 +17,56 @@ ROOT = runtime.ROOT
 ICON_SIZE = app_package.ICON_SIZE
 
 
-def icon_pixels(path):
-    """Decode a square icon.txt into little-endian ARGB8888 pixels."""
-    palette, rows = {'.': None}, []
-    for number, line in enumerate(path.read_text().splitlines(), 1):
-        if not line.strip() or line.startswith('# '):
-            continue
-        if line.startswith('color '):
-            parts = line.split()
-            if len(parts) != 3 or len(parts[1]) != 1 or parts[1] in palette or not re.fullmatch(r'[0-9a-fA-F]{6}', parts[2]):
-                raise RuntimeError(f'{path}:{number}: expected "color <character> <RRGGBB>"')
-            palette[parts[1]] = int(parts[2], 16)
-            continue
-        rows.append((number, line))
+def icon_pixels(icon, path):
+    """Expand the manifest's square pixel art into little-endian ARGB8888."""
+    if (not isinstance(icon, dict) or not isinstance(icon.get('colors'), dict) or
+            not isinstance(icon.get('rows'), list)):
+        raise ValueError(f'{path}: "icon" needs a "colors" object and a "rows" array')
+    palette = {'.': bytes(4)}
+    for symbol, rgb in icon['colors'].items():
+        if len(symbol) != 1 or symbol == '.':
+            raise ValueError(f'{path}: icon color keys must be single characters other than "."')
+        if not isinstance(rgb, str) or not re.fullmatch(r'[0-9a-fA-F]{6}', rgb):
+            raise ValueError(f'{path}: expected RRGGBB for icon color {symbol!r}')
+        palette[symbol] = struct.pack('<I', 0xff000000 | int(rgb, 16))
+    rows = icon['rows']
     cells = len(rows)
     if not cells or ICON_SIZE % cells:
-        raise RuntimeError(f'{path}: {cells} rows; the side must divide {ICON_SIZE}')
-    for number, line in rows:
-        if len(line) != cells:
-            raise RuntimeError(f'{path}:{number}: rows must be {cells} cells wide')
-        unknown = set(line)-set(palette)
-        if unknown:
-            raise RuntimeError(f'{path}:{number}: undefined colors {"".join(sorted(unknown))}')
-    scale = ICON_SIZE//cells
+        raise ValueError(f'{path}: the icon must have a positive number of rows that divides {ICON_SIZE}')
+    scale = ICON_SIZE // cells
     pixels = bytearray()
-    for y in range(ICON_SIZE):
-        line = rows[y//scale][1]
-        for x in range(ICON_SIZE):
-            color = palette[line[x//scale]]
-            pixels += struct.pack('<I', 0 if color is None else 0xff000000 | color)
+    for number, row in enumerate(rows, 1):
+        if not isinstance(row, str) or len(row) != cells:
+            raise ValueError(f'{path}: icon row {number} must be a string {cells} cells wide')
+        unknown = set(row) - palette.keys()
+        if unknown:
+            raise ValueError(f'{path}: icon row {number} has undefined colors {"".join(sorted(unknown))!r}')
+        pixels += b''.join(palette[cell] * scale for cell in row) * scale
     return bytes(pixels)
 
 
 def build(directory, work):
     app_id = directory.name
     app_package.validate_id(app_id)
-    manifest = json.loads((directory/'app.json').read_text())
-    name, libraries = manifest['name'], manifest.get('libraries', [])
+    path = directory/'app.json'
+
+    # A repeated color must not silently repaint the earlier one.
+    def unique_fields(pairs):
+        fields = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ValueError(f'{path}: duplicate key {key!r}')
+            fields[key] = value
+        return fields
+
+    manifest = json.loads(path.read_text(), object_pairs_hook=unique_fields)
+    if not isinstance(manifest, dict):
+        raise ValueError(f'{path}: expected an app object')
+    name, libraries = manifest.get('name'), manifest.get('libraries', [])
     app_package.validate_name(name)
     if not isinstance(libraries, list) or not all(isinstance(lib, str) for lib in libraries):
-        raise ValueError(f'{directory}/app.json: "libraries" must be a list of SDK library names')
-    icon = icon_pixels(directory/'icon.txt')
+        raise ValueError(f'{path}: "libraries" must be a list of SDK library names')
+    icon = icon_pixels(manifest.get('icon'), path)
     program = runtime.build_program(directory, work/app_id, libraries)
     package = work/f'{app_id}.sos2app'
     return package, app_package.write_package(package, app_id, name, icon, program, arch.ARCH)

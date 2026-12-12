@@ -42,7 +42,7 @@ TARGETS = {target.name: target for target in (
 
 
 def updater_header(directory, arch):
-    """Each architecture's existing default device comes first, followed by its QEMU entry."""
+    """List the boards for this architecture, including QEMU."""
     targets = [t for t in TARGETS.values() if t.arch == arch]
     rows = []
     for target in targets:

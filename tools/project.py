@@ -84,7 +84,7 @@ def launch(engine, storage, extra):
     else:
         disk = ROOT / f'build/native-{arch.ARCH}/userdata.img'
         mib = os.environ.get('DISK_MIB', '4096')
-        create_if_missing(disk, lambda pending: run(ROOT / 'build/host/mkfs', pending, mib))
+        create_if_missing(disk, lambda pending: run(ROOT / 'build/host/mkfs', '--userdata', pending, mib))
         args += ['--disk', disk]
     if engine:
         catalog = ROOT/'build'/('apps-'+arch.ARCH)

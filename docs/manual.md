@@ -143,9 +143,9 @@ struct user_start {
   fault does. Writable memory is never executable in an app.
 - A fault ends the process and nothing else. So does **Close** on the top
   bar. All of the process's files, connections, audio and memory go with it.
-- `USER_ABI_VERSION` (5, with the ELF machine number above it except on
-  ARM32) names this interface. The kernel starts an installed app only if
-  it was built for the kernel's own.
+- `USER_ABI_VERSION` holds the ELF machine number in the high 16 bits and
+  the interface revision (5) in the low 16 bits. The kernel starts an
+  installed app only when both match.
 
 ## Process and time
 
@@ -374,8 +374,7 @@ keeps its own copy of what was presented, and scales it to the screen.
   surface event tells.
 - **`SYS_SURFACE_MULTITOUCH`** opts a native app in (1) or out (0) of
   per-contact events from built-in touchscreens. Mouse and remote input
-  still send pointer events. An older kernel returns `USER_ENOSYS`, so the
-  app can continue consuming its single-pointer events.
+  still send pointer events.
 - **`SYS_EVENT_READ`** stores up to `count` waiting events and returns how
   many. With none waiting it returns 0 at once for a timeout of 0, and
   otherwise waits for the first event, for at most the timeout
@@ -518,14 +517,36 @@ its own `/data`.
 
 ## An app's files
 
-An app is a directory `apps/<id>/`. The id, 1 to 15 lowercase letters,
-digits and hyphens, also names its profile.
+An app is a directory `apps/<id>/` containing `app.json` and the program's
+C sources. The id, 1 to 15 lowercase letters, digits and hyphens, also names
+its profile. The SDK compiles every `*.c` in the directory and its
+subdirectories with `-Wall -Wextra -Werror` and links the drawing library.
 
-| File | |
-| --- | --- |
-| `app.json` | `{"name": "Calculator"}`: the name under its icon, 1 to 12 printable ASCII characters. Optionally `"libraries": ["terminal"]`, SDK libraries to link: `terminal` (the [terminal](#sos2terminalh)), `gles` ([OpenGL ES](#sos2glesh)), `mbedtls`, `mbedx509`, `mbedcrypto`, or any other in the SDK's `lib`. |
-| `icon.txt` | Square pixel art, scaled to 48 × 48. `color <character> <RRGGBB>` lines name the colours, `.` is transparent, `# ` starts a comment, and the other lines are the rows. Their count must divide 48. |
-| `*.c` | The program. Every C file in the app directory and its subdirectories is compiled, with `-Wall -Wextra -Werror`, and linked with the SDK drawing library. |
+The name and icon go together in `app.json`. This example draws a green cross.
+
+```json
+{
+  "name": "Example",
+  "icon": {
+    "colors": {"g": "61e0bd"},
+    "rows": [
+      ".g.",
+      "ggg",
+      ".g."
+    ]
+  }
+}
+```
+
+- `name` is the label under the icon, 1 to 12 printable ASCII characters.
+- `icon.colors` maps single characters to six-digit `RRGGBB` colours.
+  The dot (`.`) is reserved for transparent pixels.
+- `icon.rows` is a square of those characters, one string per row. Its side
+  must divide 48. The SDK scales it to 48 × 48 pixels.
+- Optionally add `"libraries": ["terminal"]` alongside `name` and `icon`.
+  The list can include `terminal` (the [terminal](#sos2terminalh)), `gles`
+  ([OpenGL ES](#sos2glesh)), `mbedtls`, `mbedx509`, `mbedcrypto`, or any
+  other library in the SDK's `lib`.
 
 ## Building and installing
 
@@ -541,8 +562,10 @@ make publish-apps ARCH=arm32 APP=calculator  # release this app to the device up
   app's sources. An app that uses an optional library, such as GLES or mbedTLS,
   needs that library in the target SDK. QEMU preview also needs an existing
   system bundle from `make engine`.
-- The output is `build/apps-<arch>/<id>.sos2app`. Its 512-byte header identifies
-  the ABI, icon and executable. `index.txt` records its size and SHA-256.
+- The output is `build/apps-<arch>/<id>.sos2app`. Under `/apps/<id>/`, both
+  installations and RAM previews split the package into two read-only files.
+  `launcher` holds the 512-byte header (including the name) and the icon.
+  `program` holds the ELF executable. `index.txt` records the package size and SHA-256.
   `APP=id` updates one entry. Omitting it builds the entire catalog from `apps/`.
 - In a RAM preview the launcher reads local packages from a temporary initrd.
   Persistent QEMU and installed devices use **Updater → Check for updates → Install**.

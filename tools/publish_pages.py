@@ -76,22 +76,18 @@ def load(directory, wired=False):
 def load_apps(directory, app_id=None):
     """index.txt and the packages it lists, checked against their sizes and SHA-256s."""
     index = (directory/'index.txt').read_bytes()
+    apps = parse_index(index)
     if app_id:
-        catalog = parse_index(index)
-        if app_id not in catalog:
+        if app_id not in apps:
             raise RuntimeError(f'{app_id} is absent from {directory}/index.txt')
-        index = index_bytes({app_id: catalog[app_id]})
-    return parse_apps(index, lambda name: (directory/name).read_bytes(), directory)
-
-
-def parse_apps(index, read, where):
-    """The apps an index.txt lists, read checked against their sizes and SHA-256s."""
-    apps, files = parse_index(index), {'index.txt': index}
+        apps = {app_id: apps[app_id]}
+        index = index_bytes(apps)
+    files = {'index.txt': index}
     for entry in apps.values():
         name = f'{entry.id}.sos2app'
-        content = read(name)
-        if content is None or len(content) != entry.size or hashlib.sha256(content).hexdigest() != entry.digest:
-            raise RuntimeError(f'{where}/{name} does not match index.txt; build it again')
+        content = (directory/name).read_bytes()
+        if len(content) != entry.size or hashlib.sha256(content).hexdigest() != entry.digest:
+            raise RuntimeError(f'{directory/name} does not match index.txt; build it again')
         files[name] = content
     return apps, files
 
@@ -103,13 +99,11 @@ def device_section(device, title, apps_folder, manifest, apps):
                    f'<td>{entry["bytes"]:,}</td><td><code>{entry["sha256"]}</code></td></tr>\n'
                    for name, entry in manifest['files'].items())
     commands = '\n'.join(html.escape(command) for command in manifest['flash'])
-    first = (manifest['first_install'] if 'first_install' in manifest else
-             'a first install flashes its boot image from fastboot, after checking its SHA-256:')
     update = (f'<a href="{device}/sos2-{device}.update">sos2-{device}.update</a>' if updates(device, manifest)
               else 'the apps below')
     return f'''<h1>SOS2 for the {title}</h1>
 <p>Release {html.escape(manifest['release'])}. Its updater installs
-{update}; {html.escape(first)}</p>
+{update}; {html.escape(manifest['first_install'])}</p>
 <pre>{commands}</pre>
 <table>
 <tr><th>File</th><th>Bytes</th><th>SHA-256</th></tr>
@@ -212,24 +206,10 @@ def publish(only=(), apps_arch=None, app_id=None):
         folder = 'apps-'+apps_arch
         path = f'{folder}/index.txt'
         existing = published(ref, path) if ref else None
-        if ref and existing is None and folder == 'apps-arm32':
-            existing = published(ref, 'apps/index.txt')
-            if existing:
-                _, legacy = parse_apps(existing, lambda name: published(ref, 'apps/'+name), 'apps')
-                for name, data in legacy.items():
-                    entries.setdefault(f'{folder}/{name}', data)
         merged = parse_index(existing) if existing else {}
         merged.update(new_apps[folder])
         entries[path] = index_bytes(merged)
         new_apps[folder] = merged
-    # A publish of another architecture can be the first after the ARM32 rename.
-    # Carry the existing catalog and its checked packages to their new location.
-    if not apps_arch and ref and published(ref, 'apps-arm32/index.txt') is None:
-        old_index = published(ref, 'apps/index.txt')
-        if old_index is not None:
-            apps, files = parse_apps(old_index, lambda name: published(ref, f'apps/{name}') or b'', 'apps')
-            new_apps['apps-arm32'] = apps
-            entries.update({f'apps-arm32/{name}': content for name, content in files.items()})
     sections = []
     used = set()
     saved_apps = dict(new_apps)
@@ -242,10 +222,6 @@ def publish(only=(), apps_arch=None, app_id=None):
             manifest = json.loads(saved)
         if folder not in saved_apps:
             index = published(ref, f'{folder}/index.txt') if ref else None
-            if index is None and apps_arch and folder == 'apps-arm32' and ref:
-                old = published(ref, 'apps/index.txt')
-                if old is not None:
-                    folder, index = 'apps', old
             saved_apps[folder] = parse_index(index) if index is not None else None
         if saved_apps[folder] is None and device in current:
             entries[f'{folder}/index.txt'] = index_bytes({})
@@ -270,10 +246,7 @@ def publish(only=(), apps_arch=None, app_id=None):
         if remote:
             git('read-tree', ref, env=env)
             if not app_id:
-                folders = [*current, *new_apps]
-                if not apps_arch:
-                    folders.append('apps')
-                git('rm', '--cached', '-r', '--quiet', '--ignore-unmatch', '--', *folders, env=env)
+                git('rm', '--cached', '-r', '--quiet', '--ignore-unmatch', '--', *current, *new_apps, env=env)
         else:
             git('read-tree', '--empty', env=env)
         for path, content in entries.items():

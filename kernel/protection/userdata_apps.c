@@ -30,8 +30,9 @@ static struct {
     unsigned position;
     uint32_t received;
     bool writing;
-    uint32_t icon[APP_ICON_BYTES / 4];
 } stage __attribute__((section(".cpu_private")));
+/* Shared by the boot scan and the single download in progress. */
+static struct app_launcher launcher __attribute__((section(".cpu_private")));
 static struct file writer __attribute__((section(".cpu_private")));
 static struct file reader __attribute__((section(".cpu_private")));
 static unsigned char chunk[CACHE_BYTES] __attribute__((section(".cpu_private")));
@@ -57,22 +58,23 @@ static bool read_at(const void *source, size_t offset, void *out, size_t size) {
            lfs_file_read(fs, f, out, size) == (lfs_ssize_t)size;
 }
 
-static bool read_small(const char *dir, const char *leaf, void *out, size_t size) {
-    if (open_file(&reader, dir, leaf, LFS_O_RDONLY)) return false;
+static bool read_launcher(const char *dir, const struct app_package *package) {
+    if (open_file(&reader, dir, "launcher", LFS_O_RDONLY)) return false;
     lfs_t *fs = fs_userdata();
-    bool ok = lfs_file_size(fs, &reader.handle) == (lfs_soff_t)size &&
-              read_at(&reader.handle, 0, out, size);
+    bool ok = lfs_file_size(fs, &reader.handle) == sizeof(launcher) &&
+              read_at(&reader.handle, 0, &launcher, sizeof(launcher)) &&
+              !memcmp(&launcher.package, package, sizeof(*package));
     return !lfs_file_close(fs, &reader.handle) && ok;
 }
 
-static int write_small(const char *dir, const char *leaf, const void *bytes, size_t size) {
-    int err = open_file(&writer, dir, leaf, LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC);
+static int write_launcher(const char *dir) {
+    int err = open_file(&writer, dir, "launcher", LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC);
     if (err) return err;
     lfs_t *fs = fs_userdata();
-    int n = lfs_file_write(fs, &writer.handle, bytes, size);
+    int n = lfs_file_write(fs, &writer.handle, &launcher, sizeof(launcher));
     err = lfs_file_close(fs, &writer.handle);
     if (n < 0) return n;
-    return (size_t)n == size ? err : LFS_ERR_IO;
+    return (size_t)n == sizeof(launcher) ? err : LFS_ERR_IO;
 }
 
 static int read_version(const char *base, const char *id, struct version *v) {
@@ -83,11 +85,11 @@ static int read_version(const char *base, const char *id, struct version *v) {
     return 0;
 }
 
-static void publish(unsigned position, const struct version *v, const void *pixels) {
+static void publish(unsigned position, const struct version *v) {
     uint32_t *icon;
     struct app *app = apps_store_record(position, &icon);
     const struct app_package *p = &v->package;
-    if (icon != pixels) memcpy(icon, pixels, APP_ICON_BYTES);
+    memcpy(icon, launcher.icon, sizeof(launcher.icon));
     *app = (struct app){.icon = icon, .present = true, .stored = true,
                         .stale = p->abi != USER_ABI_VERSION, .position = position,
                         .generation = v->generation, .size = p->size, .abi = p->abi};
@@ -117,18 +119,13 @@ void app_store_load(void) {
         version_path(dir, base, 1 - v.generation);
         fs_userdata_remove_tree(dir);
         version_path(dir, base, v.generation);
-        uint32_t *icon;
-        if (position == APP_LIMIT) continue;
-        apps_store_record(position, &icon);
-        char name[APP_NAME_MAX + 1] = {0};
-        if (!read_small(dir, "name", name, strlen(v.package.name)) || strcmp(name, v.package.name) ||
-            !read_small(dir, "icon", icon, APP_ICON_BYTES)) continue;
+        if (position == APP_LIMIT || !read_launcher(dir, &v.package)) continue;
         char program[PATH_BYTES];
         strcpy(stpcpy(program, dir), "/program");
         struct lfs_info file;
         if (lfs_stat(fs, program, &file) || file.type != LFS_TYPE_REG ||
             file.size != v.package.program_size) continue;
-        publish(position++, &v, icon);
+        publish(position++, &v);
     }
     lfs_dir_close(fs, &listing);
 }
@@ -222,7 +219,7 @@ int32_t userdata_app_begin(const unsigned char *head, const char **message) {
     sha256_begin(&stage.whole);
     /* BEGIN carries the package header and the first part of its icon. */
     sha256_add(&stage.whole, head, SYSTEM_UPDATE_HEADER);
-    memcpy(stage.icon, head + APP_PACKAGE_HEADER, SYSTEM_UPDATE_HEADER - APP_PACKAGE_HEADER);
+    memcpy(&launcher, head, SYSTEM_UPDATE_HEADER);
     stage.received = SYSTEM_UPDATE_HEADER;
     return 0;
 }
@@ -234,7 +231,7 @@ int32_t userdata_app_write(const void *bytes, uint32_t size) {
     if (stage.received < APP_PROGRAM_OFFSET) {
         uint32_t n = APP_PROGRAM_OFFSET - stage.received;
         if (n > size) n = size;
-        memcpy((uint8_t *)stage.icon + (stage.received - APP_PACKAGE_HEADER), p, n);
+        memcpy((uint8_t *)&launcher + stage.received, p, n);
         stage.received += n;
         p += n;
         size -= n;
@@ -275,18 +272,15 @@ int32_t userdata_app_finish(const char **message) {
     lfs_t *fs = fs_userdata();
     int err = lfs_file_close(fs, &writer.handle);
     stage.writing = false;
-    if (!err) err = write_small(stage.dir, "icon", stage.icon, APP_ICON_BYTES);
-    if (!err) err = write_small(stage.dir, "name", v->package.name, strlen(v->package.name));
+    if (!err) err = write_launcher(stage.dir);
     if (err) return storage_error(err, message);
-    char name[APP_NAME_MAX + 1] = {0};
-    if (!read_small(stage.dir, "name", name, strlen(v->package.name)) ||
-        strcmp(name, v->package.name) || !read_small(stage.dir, "icon", stage.icon, APP_ICON_BYTES) ||
+    if (!read_launcher(stage.dir, &v->package) ||
         open_file(&reader, stage.dir, "program", LFS_O_RDONLY))
         return storage_error(LFS_ERR_IO, message);
     struct sha256 payload;
     uint8_t digest[32];
     sha256_begin(&payload);
-    sha256_add(&payload, stage.icon, APP_ICON_BYTES);
+    sha256_add(&payload, launcher.icon, sizeof(launcher.icon));
     bool ok = check_program(v, &payload, v->program_digest);
     sha256_end(&payload, digest);
     bool executable = ok && elf_file_app(&reader.handle, read_at, v->package.program_size, 0, 0);
@@ -308,7 +302,7 @@ int32_t userdata_app_finish(const char **message) {
     err = lfs_setattr(fs, stage.base, ACTIVE_ATTR, v, sizeof(*v));
     if (err) return storage_error(err, message);
     stage.dir[0] = 0;
-    publish(stage.position, v, stage.icon);
+    publish(stage.position, v);
     char old[PATH_BYTES];
     version_path(old, stage.base, 1 - v->generation);
     fs_userdata_remove_tree(old);

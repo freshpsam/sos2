@@ -2,11 +2,11 @@
 #define SOS2_APPS_H
 #include "runtime_files.h"
 
-/* Native apps appear under /apps/<id>/ with three files:
+/* Native apps appear under /apps/<id>/ with two files:
  *   program  static ELF built with the SDK (tools/build_native_apps.py)
- *   icon     APP_ICON_SIZE x APP_ICON_SIZE little-endian ARGB8888 pixels;
- *            alpha below 128 is transparent
- *   name     its launcher name, 1..APP_NAME_MAX printable ASCII characters
+ *   launcher package header with the name (1..APP_NAME_MAX printable ASCII
+ *            characters), followed by APP_ICON_SIZE x APP_ICON_SIZE
+ *            little-endian ARGB8888 pixels. Alpha below 128 is transparent.
  * Updater installs packages on userdata. A development RAM session can
  * supply these same files in the resource bundle. Each app runs in a page
  * slot and owns the apps/<id> profile (include/fs.h).

@@ -591,21 +591,22 @@ struct user_gpu_adreno_wait {
 #define USER_UPDATE_APP_STORED  1u
 #define USER_UPDATE_APP_RUNNING 2u
 #define USER_UPDATE_APP_STALE   4u
-/* The ABI native apps are built for (include/app_store.h): the kernel starts
- * only apps built for its own. Raise it when a change breaks programs built
- * before it. arm64's carries EM_AARCH64 (183) above it, x64's EM_X86_64 (62)
- * and x86's EM_386 (3), so no two match. tools/app_package.py uses this
- * revision and the ELF machine of the target. */
+/* The kernel starts only apps built for its own ABI (include/app_store.h).
+ * tools/app_package.py puts the target's ELF machine above this revision.
+ * Raise the revision when a change breaks existing programs. */
 #define USER_ABI_REVISION 5
-#ifdef __aarch64__
-#define USER_ABI_VERSION ((183u << 16) | USER_ABI_REVISION)
+#if defined(__arm__)
+#define USER_ABI_MACHINE 40u
+#elif defined(__aarch64__)
+#define USER_ABI_MACHINE 183u
 #elif defined(__x86_64__)
-#define USER_ABI_VERSION ((62u << 16) | USER_ABI_REVISION)
+#define USER_ABI_MACHINE 62u
 #elif defined(__i386__)
-#define USER_ABI_VERSION ((3u << 16) | USER_ABI_REVISION)
+#define USER_ABI_MACHINE 3u
 #else
-#define USER_ABI_VERSION USER_ABI_REVISION
+#error Unsupported SOS2 architecture
 #endif
+#define USER_ABI_VERSION ((USER_ABI_MACHINE << 16) | USER_ABI_REVISION)
 
 struct user_update_info {
     uint32_t state, flags, done, total; /* done/total: bytes of the state's work */

@@ -23,6 +23,15 @@ struct app_package {
 
 _Static_assert(sizeof(struct app_package) == 104, "app package header layout");
 
+/* The launcher file is the package up to the first byte of the ELF. */
+struct app_launcher {
+    struct app_package package;
+    uint8_t reserved[APP_PACKAGE_HEADER - sizeof(struct app_package)];
+    uint32_t icon[APP_ICON_SIZE * APP_ICON_SIZE];
+};
+
+_Static_assert(sizeof(struct app_launcher) == APP_PROGRAM_OFFSET, "app launcher layout");
+
 /* A package's header and size checked: magic, version, id, name, the icon
  * and program where they belong, its CRC-32. The ABI and SHA-256 are the
  * caller's to check. */

@@ -1,6 +1,7 @@
 #include "apps.h"
 #include "app_store.h"
 #include "platform.h"
+#include "user_abi.h"
 
 /* Built-in apps first, then one record per app store position. Records
  * never move: processes and the launcher keep pointers to them. */
@@ -8,17 +9,6 @@ static struct app records[2 * APP_LIMIT];
 static uint32_t store_icons[APP_LIMIT][APP_ICON_SIZE * APP_ICON_SIZE];
 /* The system's updater and Filer, which no launcher lists. */
 static struct app updater, filer;
-
-static const struct runtime_file *app_file(const char *id, const char *leaf) {
-    char path[48] = "/apps/";
-    size_t used = strlen(path), id_length = strlen(id), leaf_length = strlen(leaf);
-    if (used + id_length + 1 + leaf_length >= sizeof(path)) return 0;
-    memcpy(path + used, id, id_length);
-    used += id_length;
-    path[used++] = '/';
-    memcpy(path + used, leaf, leaf_length + 1);
-    return runtime_file_find(path);
-}
 
 void apps_init(void) {
     memset(records, 0, sizeof(records));
@@ -29,34 +19,26 @@ void apps_init(void) {
     filer.program = runtime_file_find("/bin/sos2-filer");
     filer.present = filer.program != 0;
     unsigned count = 0;
-    static const char prefix[] = "/apps/", suffix[] = "/program";
-    const size_t prefix_length = sizeof(prefix) - 1, suffix_length = sizeof(suffix) - 1;
-    for (unsigned i = 0; i < runtime_files_count(); ++i) {
-        const struct runtime_file *program = runtime_file_at(i);
-        size_t n = strlen(program->name);
-        if (n <= prefix_length + suffix_length || memcmp(program->name, prefix, prefix_length) ||
-            strcmp(program->name + n - suffix_length, suffix))
-            continue;
-        struct app app = {0};
-        size_t length = n - prefix_length - suffix_length;
-        if (length > APP_ID_MAX) continue;
-        memcpy(app.id, program->name + prefix_length, length);
-        if (!app_id_valid(app.id)) continue;
-        if (count == APP_LIMIT) continue;
-        const struct runtime_file *icon = app_file(app.id, "icon"),
-                                  *name = app_file(app.id, "name");
-        if (!icon || icon->size != APP_ICON_SIZE * APP_ICON_SIZE * 4) continue;
-        if (!name || !name->size || name->size > APP_NAME_MAX) continue;
-        const char *text = runtime_file_data(name);
-        bool printable = true;
-        for (uint32_t k = 0; k < name->size; ++k)
-            if (text[k] < ' ' || text[k] > '~') printable = false;
-        if (!printable) continue;
-        memcpy(app.name, text, name->size);
-        app.program = program;
-        app.icon = runtime_file_data(icon);
-        app.present = true;
-        records[count++] = app;
+    for (unsigned i = 0; i < runtime_files_count() && count < APP_LIMIT; ++i) {
+        const struct runtime_file *file = runtime_file_at(i);
+        if (file->size != sizeof(struct app_launcher) ||
+            file->offset % _Alignof(struct app_launcher)) continue;
+        const struct app_launcher *launcher = runtime_file_data(file);
+        const struct app_package *p = &launcher->package;
+        if (!app_package_valid(p, p->size) || p->abi != USER_ABI_VERSION) continue;
+        char path[sizeof("/apps//launcher") + APP_ID_MAX];
+        char *leaf = stpcpy(stpcpy(path, "/apps/"), p->id);
+        strcpy(leaf, "/launcher");
+        if (strcmp(file->name, path)) continue;
+        strcpy(leaf, "/program");
+        const struct runtime_file *program = runtime_file_find(path);
+        if (!program || program->size != p->program_size) continue;
+        struct app *app = &records[count++];
+        strcpy(app->id, p->id);
+        strcpy(app->name, p->name);
+        app->program = program;
+        app->icon = launcher->icon;
+        app->present = true;
     }
 }
 
