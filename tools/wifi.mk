@@ -49,25 +49,3 @@ build/pc-x64/third_party/wifi-mbedtls/%.o: third_party/wifi-mbedtls/%.c Makefile
 build/pc-x64/kernel/wifi/%.o: kernel/wifi/%.c Makefile tools/build.mk tools/wifi.mk include/wifi/hostap_config.h include/wifi/mbedtls_config.h | $(X64_TOOLS)
 	@mkdir -p $(dir $@)
 	$(X64_CC) $(PC_FLAGS) $(WIFI_AUTH_FLAGS) -c $< -o $@
-
-# Linux x64 host, with USB test doubles in place of the xHCI controller.
-PC_WIFI_TEST := $(patsubst %.c,build/pc-x64/%.o,boards/pc/rtl8821au.c \
-    kernel/protection/wifi_profile.c kernel/wifi/wifi_ccmp.c \
-    $(WIFI_SOURCES) $(HOSTAP_SOURCES) $(WIFI_MBEDTLS_SOURCES))
-build/host/test-pc-wifi: tools/test_pc_wifi.c $(PC_WIFI_TEST)
-	@mkdir -p $(@D)
-	$(HOST_CC) $(HOST_CFLAGS) -Iinclude -Iboards/pc -Iarch/x64/include -no-pie -Wl,--gc-sections $^ -o $@
-.PHONY: test-pc-wifi
-test-pc-wifi: build/host/test-pc-wifi
-	$<
-
-# Exercise the actual details screen, worker and password encoding on synthetic profiles.
-PC_WIFI_DETAILS := $(addprefix build/pc-x64/kernel/,graphics.o protection/desktop_wifi.o \
-    protection/wifi_setup.o protection/sha256.o)
-build/host/test-wifi-details: tools/test_wifi_details.c $(PC_WIFI_DETAILS) $(PC_WIFI_TEST)
-	@mkdir -p $(@D)
-	$(HOST_CC) $(HOST_CFLAGS) -Iinclude -Iarch/x64/include -no-pie -Wl,--gc-sections $^ -o $@
-.PHONY: test-wifi-details
-test-wifi-details: build/host/test-wifi-details
-	$<
-test-pc-wifi: test-wifi-details

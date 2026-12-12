@@ -22,7 +22,7 @@ std::string utf8(const WTF::String &);
 std::u16string utf16(const WTF::String &);
 
 // The database that pages share for the profile (web_state.h).
-inline constexpr const char *profileDatabase = "/tmp/state.sqlite3";
+inline constexpr const char *profileDatabase = "/session/state.sqlite3";
 // Cookies, web storage, IndexedDB (configureDatabases, web_indexeddb.cpp),
 // the Cache API (web_cachestorage.cpp) and navigator.storage
 // (web_filesystem.cpp).

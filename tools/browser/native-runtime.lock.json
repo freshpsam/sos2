@@ -1,6 +1,13 @@
 {
   "sources": [
     {
+      "name": "tinycc",
+      "directory": "tinycc",
+      "flat": true,
+      "url": "https://deb.debian.org/debian/pool/main/t/tcc/tcc_0.9.27+git20200814.62c30a4a.orig.tar.bz2",
+      "sha256": "d63c113bcdd657f51c8ee197a0b0a24203603313e19a52b5f678d40ab7f5df35"
+    },
+    {
       "name": "newlib",
       "url": "https://sourceware.org/pub/newlib/newlib-4.6.0.20260123.tar.gz",
       "sha256": "6ff27e3bf022666f43f7802255be680eeff722ac181b1725d21e2e8318604ee3"

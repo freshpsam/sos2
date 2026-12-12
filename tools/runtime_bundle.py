@@ -82,7 +82,7 @@ def code_alignment(program):
 
 # The executables whose code every process of a kind shares: the engine's and
 # the GL library's (kernel/protection/elf_load.c).
-SHARED_CODE = (b'/bin/sos2-browser', b'/lib/sos2-gles')
+SHARED_CODE = (b'/bin/browser', b'/lib/gles')
 
 
 def sorb(files):

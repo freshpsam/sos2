@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Install the browser's local website on an existing native disk.
 
-Every page shares the browser profile (/data/profiles/browser); its local website,
+Every page shares the browser profile (/data/browser); its local website,
 https://www.sos2.local/, is /data/www. Existing files are preserved unless
 --replace is given. The image must be a provisioned littlefs data volume.
 """

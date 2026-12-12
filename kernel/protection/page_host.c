@@ -69,7 +69,7 @@ static unsigned page_count(void) {
     return n;
 }
 
-static unsigned page_offset;
+static unsigned page_offset, dock_offset;
 
 /* The desktop under its top bar, in groups DESKTOP_SPACE apart (the bar
  * keeps half of the first under its buttons): the address row, the open
@@ -83,7 +83,8 @@ enum {
     ACTION_APP = 500,
     ACTION_PAGE = 1000,
     APP_BUTTON = 72,
-    APP_PITCH = APP_BUTTON + DESKTOP_GAP,
+    DOCK_ARROW = APP_BUTTON / 2,
+    DOCK_SLOTS = 10,
     TAP_WINDOW_US = 250000,
     TAP_CREDITS = 4,
     VOLUME_SHOWN_US = 2000000,
@@ -305,8 +306,10 @@ enum {
     ACTION_OPEN,
     ACTION_CLOSE,
     ACTION_WIFI,
-    ACTION_UPDATER,
-    ACTION_FILER,
+    ACTION_UPDATE,
+    ACTION_SHELL,
+    ACTION_DOCK_BACK,
+    ACTION_DOCK_NEXT,
     ACTION_HOME,
     ACTION_NOTICE
 };
@@ -325,8 +328,8 @@ enum {
     HOME_X = CLOSE_X + BUTTON_PITCH,
     SOS2_X = CLOSE_X,
     WIFI_X = HOME_X,
-    FILER_X = DESKTOP_MARGIN,
-    UPDATER_X = FILER_X + BUTTON_PITCH
+    SHELL_X = DESKTOP_MARGIN,
+    UPDATE_X = SHELL_X + BUTTON_PITCH
 };
 
 static bool in_button(unsigned x, unsigned left) { return x >= left && x < left + BUTTON_WIDTH; }
@@ -345,31 +348,47 @@ static int header_hit(unsigned x, unsigned y) {
 /* The address field spans the width but for Open. It never moves. */
 static unsigned address_width(void) { return screen_width - 2 * DESKTOP_MARGIN - BUTTON_PITCH; }
 
-static unsigned address_chars(void) { return (address_width() - 16) / 12; }
+static unsigned address_chars(void) { return (address_width() - 2 * DESKTOP_INSET) / 12; }
 
 static unsigned open_x(void) { return DESKTOP_MARGIN + address_width() + DESKTOP_GAP; }
 
-/* The dock, on a band of its own along the bottom: the apps' square
- * buttons from the left margin, as many to a row as the width takes (ten at
- * 16:9). Above the band, from the same margin, the system programs'
- * buttons, FILER and UPDATER, named as the programs are; without apps there
- * is no band and they are the bottom row. */
-static unsigned dock_columns(void) {
-    return (screen_width - 2 * DESKTOP_MARGIN + DESKTOP_GAP) / APP_PITCH;
+/* Paging always advances ten projects. Fit the arrows by tightening the
+ * gaps first, then the tiles on narrow screens. Keep the last page aligned
+ * with the full pages so the same tap always hits the same slot. */
+struct dock_row {
+    unsigned first, left, width, pitch;
+    bool back, next;
+};
+
+static unsigned dock_first(void) {
+    unsigned count = apps_count();
+    if (dock_offset >= count) dock_offset = count ? (count - 1) / DOCK_SLOTS * DOCK_SLOTS : 0;
+    return dock_offset;
 }
 
-static unsigned launcher_rows(void) {
-    unsigned count = apps_count(), columns = dock_columns();
-    return count ? (count + columns - 1) / columns : 0;
+static struct dock_row dock_row(void) {
+    unsigned first = dock_first(), count = apps_count();
+    bool paged = count > DOCK_SLOTS;
+    unsigned slots = paged || !count ? DOCK_SLOTS : count;
+    unsigned span = screen_width - 2 * DESKTOP_MARGIN - (paged ? 2 * DOCK_ARROW : 0);
+    unsigned gaps = slots - 1 + (paged ? 2 : 0);
+    unsigned gap = span >= slots * APP_BUTTON + gaps * DESKTOP_GAP ? DESKTOP_GAP : 2;
+    unsigned width = (span - gaps * gap) / slots;
+    if (width > APP_BUTTON) width = APP_BUTTON;
+    unsigned pitch = width + gap;
+    unsigned left = paged ? (screen_width - slots * pitch + gap) / 2 : DESKTOP_MARGIN;
+    return (struct dock_row){.first = first, .left = left, .width = width, .pitch = pitch,
+                             .back = first > 0, .next = first + DOCK_SLOTS < count};
 }
+
+static unsigned next_arrow_x(void) { return screen_width - DESKTOP_MARGIN - DOCK_ARROW; }
 
 static unsigned launcher_top(void) {
-    unsigned rows = launcher_rows();
-    return rows ? SCREEN_HEIGHT + DESKTOP_GAP - DESKTOP_SPACE - rows * APP_PITCH : SCREEN_HEIGHT;
+    return apps_count() ? SCREEN_HEIGHT - DESKTOP_SPACE - APP_BUTTON : SCREEN_HEIGHT;
 }
 
 static unsigned band_top(void) {
-    return launcher_rows() ? launcher_top() - DESKTOP_SPACE : SCREEN_HEIGHT;
+    return apps_count() ? launcher_top() - DESKTOP_SPACE : SCREEN_HEIGHT;
 }
 
 static unsigned system_top(void) { return band_top() - DESKTOP_SPACE - CONTROL_HEIGHT; }
@@ -383,14 +402,19 @@ static unsigned list_rows(void) {
 }
 
 static int launcher_hit(unsigned x, unsigned y) {
-    unsigned top = launcher_top(), columns = dock_columns();
-    if (y < top || x < DESKTOP_MARGIN) return -1;
-    x -= DESKTOP_MARGIN;
-    y -= top;
-    if (x % APP_PITCH >= APP_BUTTON || y % APP_PITCH >= APP_BUTTON || x / APP_PITCH >= columns)
-        return -1;
-    unsigned index = y / APP_PITCH * columns + x / APP_PITCH;
-    return index < apps_count() ? (int)index : -1;
+    unsigned top = launcher_top();
+    if (y < top || y >= top + APP_BUTTON) return -1;
+    struct dock_row row = dock_row();
+    if (row.back && x >= DESKTOP_MARGIN && x < DESKTOP_MARGIN + DOCK_ARROW)
+        return ACTION_DOCK_BACK;
+    if (row.next && x >= next_arrow_x() && x < next_arrow_x() + DOCK_ARROW)
+        return ACTION_DOCK_NEXT;
+    if (x < row.left) return -1;
+    x -= row.left;
+    unsigned index = x / row.pitch;
+    if (index >= DOCK_SLOTS || x % row.pitch >= row.width) return -1;
+    const struct app *app = app_at(row.first + index);
+    return app && app->runnable ? ACTION_APP + (int)index : -1;
 }
 
 static void damage_key(int id) {
@@ -884,11 +908,11 @@ static bool desktop_pointer(const struct pointer_event *event) {
             update_keyboard();
             return true;
         }
-        int hit = launcher_hit(event->x, event->y);
-        if (hit >= 0) hit += ACTION_APP;
+        int hit = -1;
+        if (event->y >= launcher_top()) hit = launcher_hit(event->x, event->y);
         else if (event->y >= system_top() && event->y < system_top() + CONTROL_HEIGHT) {
-            if (in_button(event->x, FILER_X)) hit = ACTION_FILER;
-            else if (in_button(event->x, UPDATER_X)) hit = ACTION_UPDATER;
+            if (in_button(event->x, SHELL_X)) hit = ACTION_SHELL;
+            else if (in_button(event->x, UPDATE_X)) hit = ACTION_UPDATE;
         } else if (event->y >= ADDRESS_Y && event->y < ADDRESS_Y + CONTROL_HEIGHT) {
             if (event->x >= DESKTOP_MARGIN && event->x < DESKTOP_MARGIN + address_width())
                 hit = ACTION_ADDRESS;
@@ -900,7 +924,7 @@ static bool desktop_pointer(const struct pointer_event *event) {
         if (press) {
             panel_press = hit;
             pressed_app =
-                hit >= ACTION_APP && hit < ACTION_PAGE ? app_at((unsigned)(hit - ACTION_APP)) : 0;
+                hit >= ACTION_APP && hit < ACTION_PAGE ? app_at(dock_first() + (unsigned)(hit - ACTION_APP)) : 0;
             if (hit >= 0 && hit != ACTION_ADDRESS) haptics_tap(); /* a button, not the field */
             list_dragging = event->y >= LIST_TOP && event->y < list_bottom();
             list_drag_y = (int)event->y;
@@ -915,7 +939,7 @@ static bool desktop_pointer(const struct pointer_event *event) {
         }
         if (event->down && hit != panel_press) panel_press = -1;
         if (hit >= ACTION_APP && hit < ACTION_PAGE &&
-            app_at((unsigned)(hit - ACTION_APP)) != pressed_app)
+            app_at(dock_first() + (unsigned)(hit - ACTION_APP)) != pressed_app)
             panel_press = -1;
         if (release && hit >= 0 && hit == panel_press) browser_action((unsigned)hit);
         if (!event->down) {
@@ -1299,8 +1323,8 @@ void page_host_start_failed(unsigned slot) {
     }
     page_host_closed(slot);
     browser_message = !app                 ? "UNABLE TO START PAGE / CHECK MEMORY"
-                      : app == apps_filer() ? "UNABLE TO START FILER / CHECK MEMORY"
-                      : app->system         ? "UNABLE TO START UPDATER / CHECK MEMORY"
+                      : app == apps_shell() ? "UNABLE TO START SHELL / CHECK MEMORY"
+                      : app->system         ? "UNABLE TO START UPDATE / CHECK MEMORY"
                                             : "UNABLE TO START APP / CHECK MEMORY";
     dirty = true;
 }
@@ -1534,7 +1558,7 @@ static bool navigate_address(const char *text, char out[USER_BROWSER_URL_MAX + 1
     return true;
 }
 
-/* One instance each of an app, the updater and Filer: its button shows the
+/* One instance of each app or system program: its button shows the
  * running one, or starts it in a new slot. */
 static void open_app(const struct app *app) {
     for (struct page *p = pages; p; p = p->next)
@@ -1545,10 +1569,10 @@ static void open_app(const struct app *app) {
     int32_t slot = process_app_open(app);
     if (slot < 0) {
         bool memory = slot == USER_ENOMEM;
-        if (app == apps_filer())
-            browser_message = memory ? "NOT ENOUGH MEMORY TO OPEN FILER" : "FILER UNAVAILABLE";
+        if (app == apps_shell())
+            browser_message = memory ? "NOT ENOUGH MEMORY TO OPEN SHELL" : "SHELL UNAVAILABLE";
         else if (app->system)
-            browser_message = memory ? "NOT ENOUGH MEMORY TO OPEN UPDATER" : "UPDATER UNAVAILABLE";
+            browser_message = memory ? "NOT ENOUGH MEMORY TO OPEN UPDATE" : "UPDATE UNAVAILABLE";
         else browser_message = memory ? "NOT ENOUGH MEMORY TO OPEN APP" : "APP UNAVAILABLE";
         dirty = true;
         return;
@@ -1557,8 +1581,8 @@ static void open_app(const struct app *app) {
 }
 
 static void launch_app(unsigned index) {
-    const struct app *app = app_at(index);
-    if (app) open_app(app);
+    const struct app *app = app_at(dock_first() + index);
+    if (app && app->runnable) open_app(app);
 }
 
 static void browser_action(unsigned action) {
@@ -1575,11 +1599,18 @@ static void browser_action(unsigned action) {
         launch_app(action - ACTION_APP);
         return;
     }
-    if (action == ACTION_UPDATER || action == ACTION_FILER) {
-        const struct app *program = action == ACTION_FILER ? apps_filer() : apps_updater();
+    if (action == ACTION_DOCK_BACK || action == ACTION_DOCK_NEXT) {
+        struct dock_row row = dock_row();
+        if (action == ACTION_DOCK_NEXT && row.next) dock_offset += DOCK_SLOTS;
+        if (action == ACTION_DOCK_BACK && row.back) dock_offset -= DOCK_SLOTS;
+        dirty = true;
+        return;
+    }
+    if (action == ACTION_UPDATE || action == ACTION_SHELL) {
+        const struct app *program = action == ACTION_SHELL ? apps_shell() : apps_update();
         if (program) open_app(program);
         else {
-            browser_message = action == ACTION_FILER ? "FILER UNAVAILABLE" : "UPDATER UNAVAILABLE";
+            browser_message = action == ACTION_SHELL ? "SHELL UNAVAILABLE" : "UPDATE UNAVAILABLE";
             dirty = true;
         }
         return;
@@ -1710,13 +1741,13 @@ static void address_key(const struct user_event *event, char text) {
  * empty field, and the dark text stays dark on it. */
 void page_host_text_field(struct framebuffer *screen, unsigned x, unsigned y, unsigned width,
                           const char *text, bool selected, int cursor) {
-    int left = (int)x + 8, top = (int)y + (CONTROL_HEIGHT - 16) / 2,
+    int left = (int)x + DESKTOP_INSET, top = (int)y + (CONTROL_HEIGHT - 16) / 2,
         shown = gfx_text_width(text, 2);
-    gfx_rect(screen, (int)x, (int)y, (int)width, CONTROL_HEIGHT, 0xf1f5f6);
+    gfx_rect(screen, (int)x, (int)y, (int)width, CONTROL_HEIGHT, DESKTOP_TEXT);
     if (selected && shown) gfx_rect(screen, left - 2, top - 4, shown + 4, 24, 0xb7eddf);
-    gfx_text(screen, left, top, text, 2, 0x17232c);
+    gfx_text(screen, left, top, text, 2, DESKTOP_BACKGROUND);
     if ((!selected || !shown) && cursor >= 0)
-        gfx_rect(screen, left + cursor * 12, top - 4, 2, 24, 0x17232c);
+        gfx_rect(screen, left + cursor * 12, top - 4, 2, 24, DESKTOP_BACKGROUND);
 }
 
 /* The address, scrolled to keep the cursor in view; selected and with a
@@ -1739,19 +1770,18 @@ static void address_render(struct framebuffer *screen) {
 
 void page_host_button(struct framebuffer *screen, unsigned x, unsigned y, unsigned width,
                       const char *text, bool marked) {
-    gfx_rect(screen, (int)x, (int)y, (int)width, CONTROL_HEIGHT, 0x31515c);
-    gfx_text(screen, (int)(x + (width - (unsigned)gfx_text_width(text, 2)) / 2),
-             (int)y + (CONTROL_HEIGHT - 16) / 2, text, 2, 0xf1f5f6);
+    desktop_button(screen, x, y, width, text, DESKTOP_BUTTON, DESKTOP_TEXT);
     if (marked)
-        gfx_rect(screen, (int)(x + (width - 48) / 2), (int)y + CONTROL_HEIGHT - 4, 48, 3, 0x61e0bd);
+        gfx_rect(screen, x + (width - 48) / 2, y + CONTROL_HEIGHT - 4, 48, 3, DESKTOP_ACCENT);
 }
 
 void page_host_card(struct framebuffer *screen, unsigned x, unsigned y, unsigned width,
                     const char *title, const char *detail, bool dim) {
-    gfx_rect(screen, (int)x, (int)y, (int)width, CARD_HEIGHT, dim ? 0x22363f : 0x31515c);
-    gfx_text_within(screen, (int)x + 8, (int)y + 10, title, 2, dim ? 0xb9c9d0 : 0xf1f5f6,
-                    width - 16);
-    gfx_text_within(screen, (int)x + 8, (int)y + 35, detail, 1, 0xb9c9d0, width - 16);
+    gfx_rect(screen, x, y, width, CARD_HEIGHT, dim ? DESKTOP_DISABLED : DESKTOP_BUTTON);
+    unsigned room = width - 2 * DESKTOP_INSET;
+    gfx_text_within(screen, x + DESKTOP_INSET, y + 10, title, 2,
+                    dim ? DESKTOP_MUTED : DESKTOP_TEXT, room);
+    gfx_text_within(screen, x + DESKTOP_INSET, y + 35, detail, 1, DESKTOP_MUTED, room);
 }
 
 /* The open pages as cards, a row of columns at a time from page_offset's
@@ -1783,24 +1813,42 @@ static bool running(const struct app *app) {
     return false;
 }
 
-/* The system programs' buttons, then the dock: its band and each app's icon
- * and name; a green bar under a running one. */
+static void dock_arrow(struct framebuffer *screen, unsigned x, unsigned y, const char *label,
+                       bool enabled) {
+    gfx_rect(screen, x, y, DOCK_ARROW, APP_BUTTON, enabled ? 0x31515c : 0x283940);
+    gfx_text(screen, x + (DOCK_ARROW - gfx_text_width(label, 3)) / 2,
+             y + (APP_BUTTON - 7 * 3) / 2, label, 3, enabled ? 0xf1f5f6 : 0x90a1a8);
+}
+
 static void launcher_render(struct framebuffer *screen) {
-    unsigned apps = apps_count(), top = launcher_top(), columns = dock_columns(), band = band_top();
+    unsigned top = launcher_top(), band = band_top();
     gfx_rect(screen, 0, (int)band, (int)screen_width, (int)(SCREEN_HEIGHT - band), 0x1c2c35);
-    page_host_button(screen, FILER_X, system_top(), BUTTON_WIDTH, "FILER", running(apps_filer()));
-    page_host_button(screen, UPDATER_X, system_top(), BUTTON_WIDTH, "UPDATER",
-                     running(apps_updater()));
-    for (unsigned i = 0; i < apps; ++i) {
-        const struct app *app = app_at(i);
-        int x = (int)(DESKTOP_MARGIN + i % columns * APP_PITCH),
-            y = (int)(top + i / columns * APP_PITCH);
-        gfx_rect(screen, x, y, APP_BUTTON, APP_BUTTON, 0x31515c);
-        gfx_image(screen, x + (APP_BUTTON - APP_ICON_SIZE) / 2, y + 5, APP_ICON_SIZE, APP_ICON_SIZE,
-                  app->icon);
-        gfx_text(screen, x + (APP_BUTTON - gfx_text_width(app->name, 1)) / 2, y + 56, app->name, 1,
-                 0xf1f5f6);
-        if (running(app)) gfx_rect(screen, x + 24, y + 67, APP_BUTTON - 48, 3, 0x61e0bd);
+    page_host_button(screen, SHELL_X, system_top(), BUTTON_WIDTH, "SHELL", running(apps_shell()));
+    page_host_button(screen, UPDATE_X, system_top(), BUTTON_WIDTH, "UPDATE",
+                     running(apps_update()));
+    struct dock_row row = dock_row();
+    if (row.back || row.next) {
+        dock_arrow(screen, DESKTOP_MARGIN, top, "<", row.back);
+        dock_arrow(screen, next_arrow_x(), top, ">", row.next);
+    }
+    static const uint32_t colors[] = {0x285f78, 0x17695f, 0x73548c, 0x885238, 0x355996};
+    const struct app *app = app_at(row.first);
+    for (unsigned i = 0; app && i < DOCK_SLOTS; ++i, app = app->next) {
+        int x = (int)(row.left + i * row.pitch), y = (int)top;
+        unsigned hue = 0;
+        for (const char *p = app->id; *p; ++p) hue = hue * 31 + *p;
+        uint32_t color = app->runnable ? colors[hue % (sizeof(colors) / sizeof(*colors))] : 0x36464d;
+        uint32_t ink = app->runnable ? 0xf1f5f6 : 0x90a1a8;
+        char glyph[] = {app->icon, 0};
+        gfx_rect(screen, x, y, row.width, APP_BUTTON, app->runnable ? 0x31515c : 0x283940);
+        gfx_rect(screen, x + (row.width - APP_ICON_SIZE) / 2, y + 5, APP_ICON_SIZE, APP_ICON_SIZE, color);
+        gfx_text(screen, x + (row.width - gfx_text_width(glyph, 6)) / 2, y + 8, glyph, 6, ink);
+        unsigned label = gfx_text_width(app->name, 1);
+        if (label <= row.width)
+            gfx_text(screen, x + (row.width - label) / 2, y + 56, app->name, 1, ink);
+        else
+            gfx_text_within(screen, x + (row.width % 6) / 2, y + 56, app->name, 1, ink, row.width);
+        if (running(app)) gfx_rect(screen, x + (row.width - 24) / 2, y + 67, 24, 3, 0x61e0bd);
     }
 }
 

@@ -123,7 +123,7 @@ struct CookieContext {
 
 class Store {
 public:
-    // The database pages share at path, in /tmp, and its durable copy.
+    // The database pages share at path, in /session, and its durable copy.
     Store(const std::string &path, const std::string &durable);
     ~Store();
     Store(const Store &) = delete;

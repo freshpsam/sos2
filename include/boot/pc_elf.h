@@ -9,7 +9,7 @@ struct pc_elf_layout {
     uint64_t low, high;
 };
 
-/* The loader reads from contiguous memory. The updater reads the staged
+/* The loader reads from contiguous memory. Update reads the staged
  * image from cache. All offsets passed to read are checked below. */
 typedef bool (*pc_elf_read)(const void *source, uint64_t offset, void *out, size_t bytes);
 

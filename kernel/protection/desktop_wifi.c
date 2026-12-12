@@ -445,14 +445,14 @@ static void card(struct framebuffer *s, unsigned x, unsigned y, unsigned width,
     page_host_card(s, x, y, width, name, mode_label(network->modes), !network->modes);
     if (saved) {
         const char *badge = wifi_setup_view()->session ? "SESSION" : "SAVED";
-        gfx_text(s, (int)(x + width - 8 - (unsigned)gfx_text_width(badge, 1)), (int)y + 35, badge,
-                 1, 0x61e0bd);
+        gfx_text(s, x + width - DESKTOP_INSET - gfx_text_width(badge, 1), y + 35, badge,
+                 1, DESKTOP_ACCENT);
     }
 }
 
 static void render_password(struct framebuffer *s, unsigned x, unsigned y) {
     if (!visible || !detail) return;
-    unsigned width = password_width(), shown = (width - 16) / 12;
+    unsigned width = password_width(), shown = (width - 2 * DESKTOP_INSET) / 12;
     if (cursor < offset) offset = cursor;
     if (cursor > offset + shown - 1) offset = cursor - (shown - 1);
     char line[sizeof(password)] = {0};

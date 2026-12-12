@@ -3,15 +3,11 @@
 #include "fdt.h"
 #include "vm.h"
 
-/* SYS_UPDATE (include/user_abi.h) installs apps on mounted SOS2 userdata.
- * An installed system with boot and cache regions also stages, verifies
- * and installs system updates. Restart works everywhere. */
+/* SYS_UPDATE stages, verifies and installs system updates. Restart works everywhere. */
 /* An installed system opens its storage regions before mounting userdata. */
 void system_update_init(const struct platform_devices *);
-/* USER_UPDATE_INFO and USER_UPDATE_APPS, answered on the syscall path without
- * I/O. */
+/* USER_UPDATE_INFO needs no I/O. */
 int32_t system_update_info(struct vm_space *, user_ptr address);
-int32_t system_update_apps(struct vm_space *, user_ptr address, uint32_t size);
 /* The other operations, on the service worker while the calling thread waits. */
 int32_t system_update_call(uint32_t pid, struct vm_space *, uint32_t op, user_ptr address,
                            uint32_t size);

@@ -52,7 +52,7 @@
 #define USER_JIT_BASE     USER_HEAP_BASE
 #define USER_JIT_END      USER_HEAP_BASE
 #endif
-/* The system's GL library, /lib/sos2-gles (sdk/gles): OpenGL ES and EGL,
+/* The system's GL library, /lib/gles (sdk/gles): OpenGL ES and EGL,
  * which the kernel maps below the image window into every program, its code
  * shared, its data each process's own; the start block's library field says
  * where its header lies. Its thread-local variables are the USER_TLS_LIBRARY
@@ -541,19 +541,14 @@ struct user_gpu_adreno_wait {
     uint32_t fence, handle, timeout_us;
 };
 
-/* SYS_UPDATE(operation, address, size): system and app updates, for the
- * system's updater (/bin/sos2-updater, programs/updater) alone; other
- * processes get USER_ENOSYS. BEGIN takes the USER_UPDATE_HEADER bytes that
- * start a file, a device's system update (sos2-redmi2.update and the others)
- * or an app's .sos2app, WRITE the bytes after them in order, at most
- * USER_UPDATE_WRITE_MAX at a time, and FINISH, called until it stops
- * returning USER_EAGAIN, checks the file and installs it. A mounted SOS2 userdata volume enables app installs, reported by
- * USER_UPDATE_INSTALLS. System updates also require boot and cache regions. APPS
- * fills an array of struct user_update_app and returns how many it filled;
- * REMOVE removes the installed app whose id address holds (size 16). CANCEL
+/* SYS_UPDATE(operation, address, size) is reserved for Update. BEGIN takes
+ * the first USER_UPDATE_HEADER bytes of the device's system update. WRITE
+ * takes the rest in order, at most USER_UPDATE_WRITE_MAX at a time. FINISH,
+ * repeated while it returns USER_EAGAIN, verifies and installs the boot image.
+ * USER_UPDATE_INSTALLS indicates a writable installed system. CANCEL
  * drops the caller's unfinished file, as when its download failed, and
  * leaves USER_UPDATE_IDLE. Once a system update writes the boot image, it
- * finishes even if its updater ends, and BEGIN, CANCEL and RESTART return
+ * finishes even if Update closes, and BEGIN, CANCEL and RESTART return
  * USER_EBUSY until it has. RESTART restarts the device; DOWNLOAD restarts it
  * into its bootloader's download mode, where INFO's USER_UPDATE_DOWNLOAD_MODE
  * says it can (the Galaxy Tab A7 Lite's), and returns USER_ENODEV elsewhere.
@@ -565,15 +560,13 @@ struct user_gpu_adreno_wait {
 #define USER_UPDATE_WRITE     2
 #define USER_UPDATE_FINISH    3
 #define USER_UPDATE_RESTART   4
-#define USER_UPDATE_APPS      5
-#define USER_UPDATE_REMOVE    6
 #define USER_UPDATE_CANCEL    7
 #define USER_UPDATE_DOWNLOAD  8
 #define USER_UPDATE_HEADER    4096u
 #define USER_UPDATE_WRITE_MAX 65536u
 /* States: RECEIVING after BEGIN; WRITING while FINISH writes a system
- * update's boot image, then CHECKING while it reads it back; DONE once a file
- * is installed or an app removed. */
+ * update's boot image, then CHECKING while it reads it back; DONE once the
+ * system update is installed. */
 #define USER_UPDATE_IDLE      0
 #define USER_UPDATE_RECEIVING 1
 #define USER_UPDATE_CHECKING  2
@@ -585,15 +578,7 @@ struct user_gpu_adreno_wait {
 #define USER_UPDATE_INSTALLS      1u
 #define USER_UPDATE_RESTART_DUE   2u
 #define USER_UPDATE_DOWNLOAD_MODE 4u
-/* user_update_app.flags: installed from a package, else built in; running;
- * built for another USER_ABI_VERSION, so it does not start until it is
- * updated. */
-#define USER_UPDATE_APP_STORED  1u
-#define USER_UPDATE_APP_RUNNING 2u
-#define USER_UPDATE_APP_STALE   4u
-/* The kernel starts only apps built for its own ABI (include/app_store.h).
- * tools/app_package.py puts the target's ELF machine above this revision.
- * Raise the revision when a change breaks existing programs. */
+/* An app's ELF machine and the ABI revision it was built against. */
 #define USER_ABI_REVISION 5
 #if defined(__arm__)
 #define USER_ABI_MACHINE 40u
@@ -615,10 +600,5 @@ struct user_update_info {
     char board[16];                     /* the device's, as its system updates name it */
 };
 
-struct user_update_app {
-    char id[16], name[16];
-    uint8_t sha256[32]; /* an installed app's package; zero when built in */
-    uint32_t flags, abi;
-};
 #endif
 #endif

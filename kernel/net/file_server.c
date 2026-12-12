@@ -172,7 +172,7 @@ static bool resolve(const char *dir, const char *name, char out[PATH_BYTES]) {
  * itself. */
 static bool changes(const char *dir, const char *name) {
     char path[PATH_BYTES];
-    return fs_volume_path(dir) || (same(dir, "/") && resolve(dir, name, path) && fs_volume_path(path));
+    return resolve(dir, name, path) && fs_volume_path(path);
 }
 
 /* A path in a reply, its quotes doubled (RFC 959's 257). */
@@ -1100,5 +1100,5 @@ unsigned file_server_held_pages(void) {
 
 void file_server_init(void) {
     memset(&state, 0, sizeof(state));
-    state.ready = fs_space_init(&state.files, 0);
+    state.ready = fs_space_init(&state.files, 0, false);
 }

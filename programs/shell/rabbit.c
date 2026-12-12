@@ -1,5 +1,5 @@
 /* Rabbit 1.0 interpreter and prompt (docs/rabbit.md). The prompt lists
- * (:list) and runs (:run) scripts in the app's /data. The terminal and its
+ * (:list) and runs (:run) scripts in the working folder. The terminal and its
  * keys come from sdk/terminal; files, sockets and time from the C library
  * and <sos2.h>. */
 #include <dirent.h>
@@ -13,6 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "rabbit.h"
+#include "shell.h"
 #include <sos2.h>
 #include <sos2/terminal.h>
 
@@ -1278,6 +1279,7 @@ static void parse_func_decl(int is_import) {
         return;
     }
     fn_t *f = &fns[nfn++];
+    *f = (fn_t){0};
     f->name = name_si;
     f->body = body;
     f->nparam = np;
@@ -1290,10 +1292,31 @@ static void parse_func_decl(int is_import) {
  * through <sos2.h>, time through the clock. */
 enum { FILE_TYPE_FILE = 0, FILE_TYPE_DIR = 1, FILE_PATH_MAX = USER_PATH_MAX, NET_PENDING = -2 };
 
+/* Shell can browse all projects. Keep a script's reads, imports and writes
+ * inside the directory from which the user entered Rabbit. SOS2 paths have
+ * no symlinks. A new output file may not yet exist for realpath(). */
+static const char *file_root;
+static void normalize_import_path(char *path);
+
+static int allowed_file(const char *path) {
+    if (!file_root || !strcmp(file_root, "/")) return 1;
+    size_t n = strlen(file_root);
+    char full[FILE_PATH_MAX + 1];
+    if (strlen(path) + (path[0] == '/' ? 0 : n + 1) >= sizeof(full)) return 0;
+    if (path[0] == '/') strcpy(full, path);
+    else {
+        strcpy(full, file_root);
+        full[n] = '/';
+        strcpy(full + n + 1, path);
+    }
+    normalize_import_path(full);
+    return !strncmp(full, file_root, n) && full[n] == '/';
+}
+
 /* FILE_TYPE_*, or -1; the size is optional. */
 static int file_info(const char *path, int *size) {
     struct stat info;
-    if (stat(path, &info) || (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode))) {
+    if (!allowed_file(path) || stat(path, &info) || (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode))) {
         return -1;
     }
     if (size) {
@@ -1303,6 +1326,7 @@ static int file_info(const char *path, int *size) {
 }
 
 static int file_read(const char *path, char *buf, int len) {
+    if (!allowed_file(path)) return -1;
     FILE *file = fopen(path, "rb");
     if (!file) {
         return -1;
@@ -1313,28 +1337,6 @@ static int file_read(const char *path, char *buf, int len) {
         done = -1;
     }
     fclose(file);
-    return done;
-}
-
-/* Create or replace. The text is staged beside the file: even a short write
- * or a failed close leaves the previously saved file intact. */
-static int file_write(const char *path, const char *buf, int len) {
-    static const char suffix[] = ".saving";
-    char temporary[FILE_PATH_MAX + 1];
-    if (strlen(path) + sizeof(suffix) > sizeof(temporary)) {
-        return -1;
-    }
-    strcpy(temporary, path);
-    strcat(temporary, suffix);
-    FILE *file = fopen(temporary, "wb");
-    if (!file) {
-        return -1;
-    }
-    int done = (int)fwrite(buf, 1, (size_t)len, file);
-    if (fclose(file) || done != len || rename(temporary, path)) {
-        unlink(temporary);
-        return -1;
-    }
     return done;
 }
 
@@ -1965,7 +1967,8 @@ static __attribute__((noinline)) value_t call_builtin(int name_si, value_t *args
             return builtin_load(&args[0], line);
         case B_SAVE: {
             int len = strlen(S(b.s));
-            return VBOOL(len <= RABBIT_FILE_CAPACITY && file_write(S(a.s), S(b.s), len) == len);
+            return VBOOL(len <= RABBIT_FILE_CAPACITY && allowed_file(S(a.s)) &&
+                         save_text(S(a.s), S(b.s), len));
         }
         case B_CLEAR:
             term_clear(-1);
@@ -2931,32 +2934,39 @@ static int command_path(const char *name, char *path) {
  * for the run alone, over the prompt's own, and unloaded after it: the prompt
  * keeps its functions and variables, and a script changed since runs as it
  * now is. */
-static void run_file(const char *path) {
-    static char prompt_dir[IMPORT_CANON_PATH];
+static int read_script(const char *path) {
     int file_size;
     int type = file_info(path, &file_size);
     if (type != FILE_TYPE_FILE) {
         term_print(type < 0 ? "File not found: " : "Not a file: ");
         term_print(path);
         term_putchar('\n');
-        return;
+        return -1;
     }
     if (file_size > RABBIT_FILE_CAPACITY) {
         term_print("Source exceeds 32 KB Rabbit capacity\n");
-        return;
+        return -1;
     }
     int len = file_read(path, srcbuf, sizeof(srcbuf));
     if (len < 0) {
         term_print("Cannot read: ");
         term_print(path);
         term_putchar('\n');
-        return;
+        return -1;
     }
     if (len > RABBIT_FILE_CAPACITY) {
         term_print("Source exceeds 32 KB Rabbit capacity\n");
-        return;
+        return -1;
     }
     srcbuf[len] = '\0';
+
+    return len;
+}
+
+static void run_file(const char *path) {
+    static char prompt_dir[IMPORT_CANON_PATH];
+    int len = read_script(path);
+    if (len < 0) return;
 
     /* Checkpoint as repl_submit does. Nested imports are relative to the file. */
     gc_run();
@@ -3063,7 +3073,7 @@ static void command(char *line) {
 
 static int run_repl(void) {
     repl_mode = 1;
-    /* Relative imports and the commands' names resolve against the app's
+    /* Relative imports and the commands' names resolve against the working
      * directory. The canonical form is "/a/b"; add the trailing slash
      * extract_dir() keeps. */
     if (!getcwd(base_dir, sizeof(base_dir))) {
@@ -3122,8 +3132,92 @@ static void init_interpreter(void) {
     gc_set_triggers();
 }
 
-int rabbit_prompt(void) {
-    stack_floor = (const char *)__builtin_frame_address(0) - STACK_BUDGET;
+static void reset_interpreter(const char *directory) {
+    file_root = directory;
+    prompt_start = MAX_NODE;
+    tp = ntok = cur_line = parsing_prompt = repl_mode = 0;
+    pool_pos = narr = arr_pool_pos = ntroot = nnod = nfn = first_fn = 0;
+    nvar = scope = var_base = nimported = nimporting = ret_flag = 0;
+    err_msg = NULL;
     init_interpreter();
-    return run_repl();
+}
+
+int rabbit_prompt(const char *directory) {
+    reset_interpreter(directory);
+    stack_floor = (const char *)__builtin_frame_address(0) - STACK_BUDGET;
+    int result = run_repl();
+    for (int sd = 0; sd < SOCKETS; ++sd) net_close(sd);
+    file_root = NULL;
+    return result;
+}
+
+/* All AST references are indexes, including the strings in the pool.
+ * The runner is built from this same source for the same target. Copy
+ * only the used entries, including imported functions, into the ELF. */
+struct rabbit_image {
+    int functions, nodes, strings, entry;
+    unsigned char data[];
+};
+
+void *rabbit_build(const char *path, size_t *size) {
+    char absolute[FILE_PATH_MAX + 1], root[FILE_PATH_MAX + 1];
+    if (!realpath(path, absolute) || extract_dir(absolute)) {
+        term_print("Cannot open script\n");
+        return NULL;
+    }
+    strcpy(root, base_dir);
+    if (root[1]) root[strlen(root) - 1] = 0;
+    reset_interpreter(root);
+    stack_floor = (const char *)__builtin_frame_address(0) - STACK_BUDGET;
+    int length = read_script(absolute);
+    if (length >= 0) {
+        tokenize(srcbuf, length);
+        tp = 0;
+        if (!err_msg) parse_file(0);
+    }
+    file_root = NULL;
+    if (length < 0) return NULL;
+    if (err_msg) {
+        show_error();
+        return NULL;
+    }
+    int entry = find_fn(s_main);
+    if (entry < 0 || fns[entry].nparam) {
+        term_print("Expected func main() with no arguments\n");
+        return NULL;
+    }
+    size_t funcs = nfn * sizeof(fn_t), syntax = nnod * sizeof(node_t);
+    *size = sizeof(struct rabbit_image) + funcs + syntax + pool_pos;
+    struct rabbit_image *image = malloc(*size);
+    if (!image) {
+        term_print("Out of memory\n");
+        return NULL;
+    }
+    *image = (struct rabbit_image){nfn, nnod, pool_pos, entry};
+    memcpy(image->data, fns, funcs);
+    memcpy(image->data + funcs, nodes, syntax);
+    memcpy(image->data + funcs + syntax, pool, pool_pos);
+    return image;
+}
+
+int rabbit_run(const void *data) {
+    const struct rabbit_image *image = data;
+    term_start();
+    if (chdir("/data")) return 1;
+    reset_interpreter(NULL);
+    stack_floor = (const char *)__builtin_frame_address(0) - STACK_BUDGET;
+    nfn = image->functions;
+    nnod = image->nodes;
+    gc_pool_base = pool_pos = image->strings;
+    size_t funcs = nfn * sizeof(fn_t), syntax = nnod * sizeof(node_t);
+    memcpy(fns, image->data, funcs);
+    memcpy(nodes, image->data + funcs, syntax);
+    memcpy(pool, image->data + funcs + syntax, pool_pos);
+    gc_set_triggers();
+    term_run(1);
+    call_fn(image->entry, NULL, 0, 0);
+    term_run(0);
+    if (err_msg) show_error();
+    term_getchar();
+    return err_msg != NULL;
 }

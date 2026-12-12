@@ -27,9 +27,9 @@ make nexus5
   header), the device tree appended (`boards/nexus5/boot.dts`; the bootloader
   picks it by its `qcom,msm-id` of 126, 150, 0x20002), and the resources,
   engine included, as a SORZ ramdisk (22 MB, 67 MB expanded).
-- `build/nexus5/boot.img.json`: the image's addresses, sizes and hashes.
+- `build/nexus5/boot.img.json` records the image's addresses, sizes, hashes
+  and remaining boot partition space (`boot_free_bytes`).
 - `build/nexus5-install`: the [installed system](#installing) and its update.
-- `make apps ARCH=arm32` builds the separate ARM32 app catalog shared with the Redmi 2.
 
 | Option | Effect |
 | --- | --- |
@@ -63,7 +63,7 @@ the phone before provisioning it. `make nexus5` produces these files in
 | --- | --- |
 | `flash-boot.img` | Bootable system with `sos2.storage=installed` |
 | `userdata.img` | Empty 2 MiB SOS2 littlefs seed for a fresh installation |
-| `sos2-nexus5.update` | Boot image with the updater's board, size and SHA-256 header |
+| `sos2-nexus5.update` | Boot image with the board, size and SHA-256 header used by Update |
 | `install.json` | First-install commands, release, sizes and SHA-256 hashes |
 
 To keep a copy of the original boot partition, start the RAM image and run
@@ -88,7 +88,7 @@ the layout is as follows. The kernel reads the capacity from each handset.
 
 | Partition | Capacity | Contents |
 | --- | ---: | --- |
-| `boot` | 22 MiB | Kernel, device tree, browser, Filer, updater and read-only resources |
+| `boot` | 22 MiB | Kernel, device tree, browser, Shell, Update and read-only resources |
 | `userdata` | 12.78 GiB | One littlefs volume shared by installed apps and persistent data |
 | `cache` | 700 MiB | Disposable staging space for system updates. An incoming boot image starts at sector zero. |
 
@@ -97,12 +97,13 @@ the filesystem to the partition's full 4 KiB blocks. An unprovisioned volume
 leaves the phone in a RAM session. The RAM image from `fastboot boot` also
 runs a RAM session.
 
-| Path in Filer | Contents |
+| Path in Shell | Contents |
 | --- | --- |
-| `/apps/<id>/` | The active installation's read-only `program` and `launcher` (package header with the name, followed by the icon) |
+| `/apps/<id>/` | The app's source files in `src`, verified build in `bin` and saved files in `data` |
 | `/data/settings/` | System settings |
-| `/data/profiles/browser/`, `/data/profiles/updater/`, `/data/profiles/apps/<id>/` | Persistent files. Each ordinary process sees its own profile as `/data`. |
-| `/tmp/` | 24 MiB RAM filesystem, cleared at restart |
+| `/data/shell/` | Shell's initial working folder |
+| `/data/browser/`, `/data/update/` | Persistent files for the browser and Update |
+| `/tmp/` | Shell's own RAM directory, freed on exit. Every process gets a separate one. |
 
 To return to Android with its original system and firmware partitions, use
 the stock bootloader to flash the saved Android boot image. Run
@@ -111,24 +112,18 @@ filesystems. This erases SOS2 apps and data.
 
 ## Updates and apps
 
-Use the system updater for subsequent releases. It streams the incoming boot
+Use **UPDATE** for subsequent releases. It streams the incoming boot
 image to `cache`, flushes it and checks the stored SHA-256 before writing
 `boot`. It writes and reads back the image with the first sector committed
 last. If power is lost during the boot write, flash `flash-boot.img` from the
 stock bootloader. This recovery only needs the boot partition.
 
 The system update comes from `nexus5/sos2-nexus5.update` on the release site.
-The Nexus 5 takes ARM32 packages from the shared `apps-arm32/index.txt`. The updater
-writes each app into an inactive directory on `userdata`, verifies the stored
-payload and ELF, then switches the active directory in one littlefs commit.
-An interrupted download leaves the preceding version available. Updating
-requires free space for both versions until the switch completes. Removing
-an app also deletes its profile.
-
-A native package can contain up to 2,147,483,647 bytes including its header
-and icon. The loader reads the executable's segments directly into process
-pages. Loadable segments must fit the 112 MiB ARM32 image window and available
-memory. The launcher holds ten apps. The SDK writes each app package directly from its ELF executable.
+Build C and Rabbit apps in [Shell](manual.md#building-and-installing).
+The dock shows all projects and dims those without a runnable build.
+The loader reads each executable's
+segments directly into process memory. They must fit the 112 MiB ARM32
+image window and available memory.
 
 ## USB link
 

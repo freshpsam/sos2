@@ -1,4 +1,4 @@
-/* The system's GL library, /lib/sos2-gles: Mesa's EGL and OpenGL ES with
+/* The system's GL library, /lib/gles: Mesa's EGL and OpenGL ES with
  * their Gallium drivers (softpipe, and freedreno on ARM32), linked at
  * USER_LIBRARY_BASE (include/user_abi.h) by tools/build_native_gles.py. The
  * kernel maps it into every program: its code is shared, its data each

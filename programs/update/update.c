@@ -1,14 +1,5 @@
-/* The updater, /bin/sos2-updater: part of the system, like the browser
- * (programs/browser), and opened by the desktop's UPDATER button. It checks
- * its device's system update and the app index at APPS_URL over verified
- * HTTPS, following redirects, and shows the system release and each app next to what runs.
- * Installing hands a file to the kernel's update service (SYS_UPDATE,
- * kernel/protection/system_update.c), which checks it and, on a device
- * started from its installed system, installs it: the system into the boot
- * partition, an app into the app store. Apps can be
- * removed too. RESTART starts an installed system update; an app's update
- * starts with its next launch. One thread does it all: the network is
- * nonblocking, and each step is short. */
+/* Update checks the device's system release over HTTPS. The kernel
+ * verifies the downloaded boot image and installs it on supported devices. */
 #define MBEDTLS_CONFIG_FILE <sos2/mbedtls_config.h>
 #include <errno.h>
 #include <stdarg.h>
@@ -25,130 +16,65 @@
 #include <psa/crypto.h>
 #include <psa/crypto_extra.h>
 #include <sos2.h>
-#include <sos2/graphics.h>
+#include <desktop_ui.h>
 #include <sos2/system.h>
 
 struct device {
     char board[16];
-    const char *update_url, *name; /* update_url 0: apps alone update */
+    const char *update_url, *name;
     bool wifi;
 };
 /* Generated for this ABI from the same target table as the installed images. */
 #include "update_targets.h"
 
+enum { CHECK, INSTALL_SYSTEM, RESTART, ACTIONS };
+
+/* Two releases beside three wide buttons. Both columns start and end
+ * together, with the progress bar and message spanning the row below. */
 enum {
     HEIGHT = USER_SURFACE_HEIGHT,
-    /* Two panes, as on the desktop's Wi-Fi screen (the top bar names the
-     * app): on the left, two fifths of the width (measure), the system's
-     * panel, its buttons one above another, the progress bar and the status
-     * under it; on the right, the apps. Panels at 16, text 10 inside them,
-     * 44-pixel buttons and 56-pixel rows. */
-    MARGIN = 16,
-    TEXT_X = 20,
-    INSET = 10,
-    SYSTEM_Y = 16,
-    CHECK_Y = 124,
-    BUTTON_H = 44,
-    INSTALL_Y = 184,
-    RESTART_Y = 244,
-    BAR_Y = 304,
-    STATUS_Y = 322,
-    STATUS_H = 30,
-    APPS_Y = SYSTEM_Y,
-    ROWS_Y = APPS_Y + 24,
-    ROW_H = 56,
-    ROW_PITCH = 64,
-    ROWS = 5,
-    PAGE_Y = ROWS_Y + ROWS * ROW_PITCH,
-    ROW_BUTTON_W = 124,
-    ROW_BUTTON_H = 40,
+    ACTION_PITCH = CONTROL_HEIGHT + DESKTOP_GAP,
+    RELEASE_HEIGHT = (ACTIONS * ACTION_PITCH - 2 * DESKTOP_GAP) / 2,
+    BAR_Y = ACTIONS * ACTION_PITCH + DESKTOP_SPACE,
+    BAR_HEIGHT = 10,
+    STATUS_Y = BAR_Y + BAR_HEIGHT + DESKTOP_SPACE,
+    STATUS_LINE = 20,
+    PANEL = 0x0f181d,
+    PRESSED = 0x4a6c78,
     STALL_MS = 30000,
     REDIRECTS = 5,
     HEADERS_MAX = 16384,
     URL_MAX = 2048,
-    INDEX_MAX = 8192,
-    LISTED_MAX = INDEX_MAX / 64, /* each catalog entry contains at least its 64 digest characters */
-    APPS_MAX = 20
 };
 
-enum {
-    BACKGROUND = 0x17232c,
-    PANEL = 0x0f181d,
-    TEXT = 0xf1f5f6,
-    MUTED = 0x8fa4ad,
-    BUTTON = 0x31515c,
-    PRESSED = 0x4a6c78,
-    DISABLED = 0x222c32,
-    ACCENT = 0x61e0bd,
-    WARNING = 0xef7766
-};
-
-/* Targets: the system and paging buttons, then each app's button. */
-enum { CHECK, INSTALL_SYSTEM, RESTART, PREVIOUS_APPS, NEXT_APPS, ROW_BUTTON = 100 };
-
-enum job { NONE, CHECKING_SYSTEM, START_APP_CHECK, CHECKING_APPS, INSTALLING, FINISHING };
-
-/* Where a response's body goes: the update's header, the app index, or the
- * kernel through BEGIN and WRITE. */
-enum sink { HEADER, INDEX, STREAM };
+enum job { NONE, CHECKING_SYSTEM, INSTALLING, FINISHING };
+enum sink { HEADER, STREAM };
 
 enum stage { CONNECT, HANDSHAKE, SEND, HEADERS, BODY };
 
-enum action { ACTION_NONE, ACTION_INSTALL, ACTION_UPDATE, ACTION_REMOVE };
-
 static uint32_t pixels[USER_SURFACE_WIDTH_MAX * HEIGHT];
 static struct framebuffer screen;
-/* The surface's width (sos2_surface_width), the system's pane's, and where
- * the apps' pane starts and how wide it is. */
-static int screen_width, column_width, apps_left, apps_width;
+static int content_width, button_x;
 
 static void measure(void) {
-    screen_width = (int)sos2_surface_width();
-    column_width = (screen_width - 3 * MARGIN) * 2 / 5;
-    apps_left = 2 * MARGIN + column_width;
-    apps_width = screen_width - MARGIN - apps_left;
+    unsigned screen_width = sos2_surface_width();
+    content_width = (int)screen_width - 2 * DESKTOP_MARGIN;
+    button_x = DESKTOP_MARGIN + content_width - WIDE_BUTTON;
     screen = (struct framebuffer){.pixels = pixels,
-                                  .width = (uint32_t)screen_width,
+                                  .width = screen_width,
                                   .height = HEIGHT,
-                                  .stride = (uint32_t)screen_width * 4,
+                                  .stride = screen_width * 4,
                                   .format = PIXEL_ARGB8888};
 }
 
 static struct user_update_info info;
 static const struct device *device;
-static struct user_update_app installed[APPS_MAX];
-static unsigned installed_count;
 static char available[48], status[128];
 static uint32_t available_size;
-static bool system_checked, apps_checked, status_warning;
-static char system_check_error[96];
+static bool system_checked, status_warning;
 static enum job job;
 static int pressed = -1;
 static uint64_t drawn_at;
-static bool focused;
-static uint64_t info_checked_at;
-
-/* The published apps, from index.txt. */
-static struct listed {
-    char id[16], name[16];
-    unsigned abi;
-    uint32_t size;
-    uint8_t sha256[32];
-} listed[LISTED_MAX];
-
-static unsigned listed_count;
-
-/* What the list shows: published apps first, then installed ones that are
- * not published, each with the one thing it can do now. */
-static struct row {
-    char id[16], name[16];
-    const struct listed *listed;
-    const struct user_update_app *app;
-    enum action action;
-    char detail[64];
-} rows[LISTED_MAX + APPS_MAX];
-
-static unsigned row_count, row_offset;
 
 /* The download: one HTTPS/1.1 request at a time, Connection: close. */
 static struct {
@@ -173,12 +99,9 @@ static struct {
 /* A file's first 4 KiB, then the rest in kernel-sized pieces; or the index. */
 static unsigned char head[USER_UPDATE_HEADER], checked_system[USER_UPDATE_HEADER],
     piece[USER_UPDATE_WRITE_MAX];
-static char index_text[INDEX_MAX + 1];
-static size_t head_used, piece_used, index_used;
+static size_t head_used, piece_used;
 static bool begun;
 static uint32_t total;
-static const struct listed *installing; /* the selected catalog entry, NULL for the system */
-static psa_hash_operation_t package_hash = PSA_HASH_OPERATION_INIT;
 
 static uint64_t milliseconds(void) {
     struct timespec now;
@@ -285,129 +208,13 @@ static int receive_bytes(void *context, unsigned char *data, size_t size) {
 
 static bool installs(void) { return info.flags & USER_UPDATE_INSTALLS; }
 
-static bool refresh_info(void) {
-    bool changed = false;
-    struct user_update_info next = {0};
-    if (sos2_update(USER_UPDATE_INFO, &next, 0) == 0) {
-        changed = memcmp(&info, &next, sizeof(info)) != 0;
-        info = next;
-    }
-    struct user_update_app apps[APPS_MAX];
-    int count = sos2_update(USER_UPDATE_APPS, apps, sizeof(apps));
-    if (count >= 0 && count <= APPS_MAX) {
-        changed |= installed_count != (unsigned)count ||
-                   memcmp(installed, apps, (size_t)count * sizeof(apps[0])) != 0;
-        memcpy(installed, apps, (size_t)count * sizeof(apps[0]));
-        installed_count = (unsigned)count;
-    }
-    info_checked_at = milliseconds();
-    return changed;
-}
-
-static int hex(char c) {
-    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-}
-
-/* index.txt: "SOS2 apps 1", then "id abi size sha256 name" per app. */
-static bool read_index(void) {
-    index_text[index_used] = 0;
-    char *line = index_text, *end = strchr(line, '\n');
-    if (!end || strncmp(line, "SOS2 apps 1", 11) || end != line + 11 ||
-        memchr(line, 0, index_used)) return false;
-    struct listed parsed[LISTED_MAX] = {0};
-    unsigned count = 0;
-    for (line = end + 1; *line; line = end + 1) {
-        end = strchr(line, '\n');
-        if (!end || count == LISTED_MAX) return false;
-        *end = 0;
-        struct listed *l = &parsed[count];
-        char digest[65];
-        int name_at = 0;
-        unsigned size;
-        if (sscanf(line, "%15[a-z0-9-] %u %u %64[0-9a-f] %n", l->id, &l->abi, &size, digest,
-                   &name_at) != 4 ||
-            strlen(digest) != 64 || !name_at || !line[name_at] || strlen(line + name_at) > 12)
-            return false;
-        for (unsigned i = 0; i < 32; ++i)
-            l->sha256[i] = (uint8_t)(hex(digest[2 * i]) << 4 | hex(digest[2 * i + 1]));
-        l->size = size;
-        strcpy(l->name, line + name_at);
-        for (unsigned i = 0; i < count; ++i)
-            if (!strcmp(parsed[i].id, l->id)) return false;
-        ++count;
-    }
-    memcpy(listed, parsed, count * sizeof(*listed));
-    listed_count = count;
-    return true;
+static void refresh_info(void) {
+    (void)sos2_update(USER_UPDATE_INFO, &info, 0);
 }
 
 static void megabytes(char *out, size_t size, uint64_t bytes) {
     unsigned tenths = (unsigned)((bytes + 50000) / 100000);
     snprintf(out, size, "%u.%u MB", tenths / 10, tenths % 10);
-}
-
-/* One row per app, published or installed. */
-static void build_rows(void) {
-    row_count = 0;
-    for (unsigned i = 0; i < listed_count; ++i) {
-        struct row *r = &rows[row_count++];
-        *r = (struct row){.listed = &listed[i]};
-        memcpy(r->id, listed[i].id, sizeof(r->id));
-        memcpy(r->name, listed[i].name, sizeof(r->name));
-    }
-    for (unsigned i = 0; i < installed_count; ++i) {
-        const struct user_update_app *a = &installed[i];
-        struct row *r = 0;
-        for (unsigned k = 0; k < row_count; ++k)
-            if (!strcmp(rows[k].id, a->id)) r = &rows[k];
-        if (!r) {
-            r = &rows[row_count++];
-            *r = (struct row){0};
-            memcpy(r->id, a->id, sizeof(r->id));
-            memcpy(r->name, a->name, sizeof(r->name));
-        }
-        r->app = a;
-    }
-    for (unsigned k = 0; k < row_count; ++k) {
-        struct row *r = &rows[k];
-        const struct listed *l = r->listed;
-        const struct user_update_app *a = r->app;
-        /* fits: the published copy is for this system; an installed app
-         * stays removable whatever its published copy is for. */
-        bool stored = a && (a->flags & USER_UPDATE_APP_STORED),
-             fits = l && l->abi == USER_ABI_VERSION,
-             current = stored && fits && !memcmp(a->sha256, l->sha256, 32);
-        char size[16] = "";
-        if (l) megabytes(size, sizeof(size), l->size);
-        r->action = ACTION_NONE;
-        if (a && !stored) snprintf(r->detail, sizeof(r->detail), "Built into this system");
-        else if (l && !fits && !stored)
-            snprintf(r->detail, sizeof(r->detail), "Built for a different system");
-        else if (!installs())
-            snprintf(r->detail, sizeof(r->detail), "%s; this SOS2 installs no apps", size);
-        else if (stored && (a->flags & USER_UPDATE_APP_RUNNING))
-            snprintf(r->detail, sizeof(r->detail), "Running; close it to change it");
-        else if (current) {
-            snprintf(r->detail, sizeof(r->detail), "Installed, the published one");
-            r->action = ACTION_REMOVE;
-        } else if (stored && fits) {
-            snprintf(r->detail, sizeof(r->detail), "%s, %s", size,
-                     (a->flags & USER_UPDATE_APP_STALE) ? "the installed one needs it"
-                                                        : "an update");
-            r->action = ACTION_UPDATE;
-        } else if (stored) {
-            snprintf(r->detail, sizeof(r->detail), "Installed; %s",
-                     (a->flags & USER_UPDATE_APP_STALE) ? "built for another system"
-                     : l                                ? "its update needs another system"
-                                                        : "no longer published");
-            r->action = ACTION_REMOVE;
-        } else {
-            snprintf(r->detail, sizeof(r->detail), "%s, not installed", size);
-            r->action = ACTION_INSTALL;
-        }
-    }
-    /* Removing the last app on a page returns to the preceding page. */
-    if (row_offset >= row_count) row_offset = row_count ? (row_count - 1) / ROWS * ROWS : 0;
 }
 
 /* --- Drawing. */
@@ -418,65 +225,19 @@ static void present(int x, int y, int width, int height) {
     (void)sos2_surface_present(pixels, 0, &changed, 1);
 }
 
-/* Text cut to what fits in room pixels. */
-/* Text cut to room pixels, none when room is not positive. */
-static void text_in(int x, int y, const char *text, unsigned scale, uint32_t color, int room) {
-    gfx_text_within(&screen, x, y, text, scale, color, room > 0 ? (unsigned)room : 0);
-}
-
 static bool busy(void) { return job != NONE; }
 
-static const char *action_label(enum action action) {
-    switch (action) {
-        case ACTION_INSTALL: return "INSTALL";
-        case ACTION_UPDATE: return "UPDATE";
-        case ACTION_REMOVE: return "REMOVE";
-        default: return 0;
-    }
-}
-
-/* A device that installs nothing yet but restarts into its bootloader's
- * download mode (the Galaxy Tab A7 Lite) has that in INSTALL SYSTEM's place. */
 static bool download_mode(void) { return !installs() && (info.flags & USER_UPDATE_DOWNLOAD_MODE); }
 
 static bool enabled(int target) {
     if (busy()) return false;
     if (target == INSTALL_SYSTEM) return download_mode() || (system_checked && installs());
-    if (target == PREVIOUS_APPS) return row_offset > 0;
-    if (target == NEXT_APPS) return row_offset + ROWS < row_count;
-    if (target >= ROW_BUTTON)
-        return target - ROW_BUTTON >= (int)row_offset && target - ROW_BUTTON < (int)row_count &&
-               target - ROW_BUTTON < (int)row_offset + ROWS &&
-               rows[target - ROW_BUTTON].action != ACTION_NONE;
-    return target == CHECK || target == RESTART;
+    return target == RESTART || (target == CHECK && device->update_url);
 }
 
-static void target_rect(int target, int *x, int *y, int *width, int *height) {
-    if (target >= ROW_BUTTON) {
-        *x = apps_left + apps_width - ROW_BUTTON_W - (ROW_H - ROW_BUTTON_H) / 2;
-        *y = ROWS_Y + (target - ROW_BUTTON - (int)row_offset) * ROW_PITCH +
-             (ROW_H - ROW_BUTTON_H) / 2;
-        *width = ROW_BUTTON_W;
-        *height = ROW_BUTTON_H;
-        return;
-    }
-    if (target == PREVIOUS_APPS || target == NEXT_APPS) {
-        *x = target == PREVIOUS_APPS ? apps_left : apps_left + apps_width - ROW_BUTTON_W;
-        *y = PAGE_Y;
-        *width = ROW_BUTTON_W;
-        *height = BUTTON_H;
-        return;
-    }
-    *x = MARGIN;
-    *y = target == CHECK ? CHECK_Y : target == RESTART ? RESTART_Y : INSTALL_Y;
-    *width = column_width;
-    *height = BUTTON_H;
-}
+static int target_y(int target) { return DESKTOP_GAP + target * ACTION_PITCH; }
 
 static const char *target_label(int target) {
-    if (target >= ROW_BUTTON) return action_label(rows[target - ROW_BUTTON].action);
-    if (target == PREVIOUS_APPS) return "PREVIOUS";
-    if (target == NEXT_APPS) return "NEXT";
     if (target == CHECK) return "CHECK FOR UPDATES";
     if (target == RESTART) return "RESTART";
     if (download_mode()) return "DOWNLOAD MODE";
@@ -484,51 +245,47 @@ static const char *target_label(int target) {
 }
 
 static void render_target(int target) {
-    int x, y, width, height;
-    target_rect(target, &x, &y, &width, &height);
-    const char *label = target_label(target);
-    if (!label) return;
-    bool on = enabled(target),
-         highlight = target == RESTART && on && (info.flags & USER_UPDATE_RESTART_DUE);
-    uint32_t fill = !on ? DISABLED : pressed == target ? PRESSED : highlight ? ACCENT : BUTTON;
-    gfx_rect(&screen, x, y, width, height, fill);
-    /* A label too long for a narrow screen's button is drawn smaller. */
-    unsigned scale = gfx_text_width(label, 2) <= width - 8 ? 2 : 1;
-    gfx_text(&screen, x + (width - gfx_text_width(label, scale)) / 2,
-             y + (height - 7 * (int)scale) / 2, label, scale,
-             !on         ? MUTED
-             : highlight ? BACKGROUND
-                         : TEXT);
+    uint32_t fill = DESKTOP_BUTTON, ink = DESKTOP_TEXT;
+    if (!enabled(target)) {
+        fill = DESKTOP_DISABLED;
+        ink = DESKTOP_MUTED;
+    } else if (pressed == target) fill = PRESSED;
+    else if (target == RESTART && (info.flags & USER_UPDATE_RESTART_DUE)) {
+        fill = DESKTOP_ACCENT;
+        ink = DESKTOP_BACKGROUND;
+    }
+    desktop_button(&screen, button_x, target_y(target), WIDE_BUTTON, target_label(target), fill, ink);
 }
 
-/* Under the progress bar: one line, or two, broken at a space, when it is
- * longer. */
-static void render_status(void) {
-    gfx_rect(&screen, MARGIN, STATUS_Y, column_width, STATUS_H, BACKGROUND);
-    char lines[2][sizeof(status)];
-    size_t chars = (size_t)(column_width - 4) / 6;
-    unsigned count = 0;
-    for (const char *text = status; count < 2 && *text; ++count) {
+/* Wrap at a space where possible. Clear and present all the old lines
+ * when a shorter message replaces a longer one. */
+static int render_status(void) {
+    static int previous_height;
+    gfx_rect(&screen, DESKTOP_MARGIN, STATUS_Y, content_width, previous_height, DESKTOP_BACKGROUND);
+    size_t chars = (size_t)content_width / 12;
+    int height = 0;
+    for (const char *text = status; *text;) {
         size_t n = strlen(text);
         if (n > chars) {
             n = chars;
             while (n > chars / 2 && text[n] != ' ') --n;
             if (text[n] != ' ') n = chars;
         }
-        memcpy(lines[count], text, n);
-        lines[count][n] = 0;
+        gfx_text_within(&screen, DESKTOP_MARGIN, STATUS_Y + height, text, 2,
+                        status_warning ? DESKTOP_WARNING : DESKTOP_TEXT, (unsigned)n * 12);
+        height += STATUS_LINE;
         text += n;
         while (*text == ' ') ++text;
     }
-    for (unsigned i = 0; i < count; ++i)
-        gfx_text(&screen, TEXT_X, STATUS_Y + 4 + (int)i * 14, lines[i], 1,
-                 status_warning ? WARNING : TEXT);
+    int changed = height > previous_height ? height : previous_height;
+    previous_height = height;
+    return changed;
 }
 
 /* A download, then a system's boot-image write and read-back, as a fraction
  * of the bar. */
 static void render_bar(void) {
-    gfx_rect(&screen, MARGIN, BAR_Y, column_width, 10, PANEL);
+    gfx_rect(&screen, DESKTOP_MARGIN, BAR_Y, content_width, BAR_HEIGHT, PANEL);
     uint64_t done = 0, all = 0;
     if (job == INSTALLING) {
         done = net.body;
@@ -540,69 +297,44 @@ static void render_bar(void) {
     } else if (job == FINISHING || info.state == USER_UPDATE_DONE) {
         done = all = 1;
     }
-    if (all)
-        gfx_rect(&screen, MARGIN, BAR_Y, (int)(column_width * (done > all ? all : done) / all), 10,
-                 ACCENT);
+    if (all) {
+        int width = (int)(content_width * (done > all ? all : done) / all);
+        gfx_rect(&screen, DESKTOP_MARGIN, BAR_Y, width, BAR_HEIGHT, DESKTOP_ACCENT);
+    }
+}
+
+static void render_release(int y, const char *title, const char *value, const char *detail) {
+    int width = content_width - WIDE_BUTTON - DESKTOP_SPACE;
+    int x = DESKTOP_MARGIN + DESKTOP_INSET, room = width - 2 * DESKTOP_INSET;
+    gfx_rect(&screen, DESKTOP_MARGIN, y, width, RELEASE_HEIGHT, PANEL);
+    gfx_text(&screen, x, y + 10, title, 1, DESKTOP_MUTED);
+    if (detail)
+        gfx_text(&screen, x + room - gfx_text_width(detail, 1), y + 10, detail, 1, DESKTOP_MUTED);
+    /* Even the longest release fits in small type on a 640-pixel screen. */
+    unsigned scale = gfx_text_width(value, 2) <= room ? 2 : 1;
+    gfx_text(&screen, x, y + (scale == 2 ? 28 : 32), value, scale, DESKTOP_TEXT);
 }
 
 static void render_system(void) {
-    int room = column_width - 2 * INSET;
-    gfx_rect(&screen, MARGIN, SYSTEM_Y, column_width, 92, PANEL);
-    gfx_text(&screen, MARGIN + INSET, SYSTEM_Y + 10, "SYSTEM", 1, MUTED);
-    /* The release at the title's size where it fits, otherwise smaller. */
-    const char *release = info.release[0] ? info.release : "Unknown release";
-    unsigned scale = gfx_text_width(release, 2) <= room ? 2 : 1;
-    text_in(MARGIN + INSET, SYSTEM_Y + 26 + (scale == 1 ? 4 : 0), release, scale, TEXT, room);
-    char line[80], size[16];
-    if (system_checked) {
+    const char *running = info.release[0] ? info.release : "Unknown release";
+    render_release(DESKTOP_GAP, "RUNNING RELEASE", running, NULL);
+    char size[16];
+    const char *value, *detail = NULL;
+    if (job == CHECKING_SYSTEM) value = "Checking...";
+    else if (system_checked) {
+        value = available;
         megabytes(size, sizeof(size), available_size);
-        snprintf(line, sizeof(line), "Available: %s", available);
-        text_in(MARGIN + INSET, SYSTEM_Y + 54, line, 1, TEXT, room);
-        snprintf(line, sizeof(line), "%s%s", size,
-                 !strcmp(available, info.release) ? ", the running release" : "");
-        text_in(MARGIN + INSET, SYSTEM_Y + 70, line, 1, MUTED, room);
-    } else
-        text_in(MARGIN + INSET, SYSTEM_Y + 54,
-                device->update_url ? "Available: not checked yet" : "Updates with new files", 1,
-                MUTED, room);
-}
-
-static void render_rows(void) {
-    gfx_rect(&screen, apps_left - MARGIN / 2, APPS_Y, screen_width - apps_left + MARGIN / 2,
-             HEIGHT - APPS_Y, BACKGROUND);
-    gfx_text(&screen, apps_left + 4, APPS_Y, "APPS", 2, TEXT);
-    if (!row_count)
-        text_in(apps_left + 4, ROWS_Y + 8,
-                apps_checked ? "No apps are published." : "Check for updates to see apps.", 1,
-                MUTED, apps_width - 4);
-    /* Names and details stop short of the row's button. */
-    int room = apps_width - 2 * INSET - ROW_BUTTON_W - 8;
-    for (unsigned k = row_offset; k < row_count && k < row_offset + ROWS; ++k) {
-        int y = ROWS_Y + (int)(k - row_offset) * ROW_PITCH;
-        gfx_rect(&screen, apps_left, y, apps_width, ROW_H, PANEL);
-        text_in(apps_left + INSET, y + 7, rows[k].name, 2, TEXT, room);
-        text_in(apps_left + INSET, y + 35, rows[k].detail, 1, MUTED, room);
-        render_target(ROW_BUTTON + (int)k);
-    }
-    if (row_count > ROWS) {
-        render_target(PREVIOUS_APPS);
-        render_target(NEXT_APPS);
-        char page[24];
-        snprintf(page, sizeof(page), "%u / %u", row_offset / ROWS + 1,
-                 (row_count + ROWS - 1) / ROWS);
-        gfx_text(&screen, apps_left + (apps_width - gfx_text_width(page, 2)) / 2,
-                 PAGE_Y + (BUTTON_H - 14) / 2, page, 2, MUTED);
-    }
+        detail = size;
+    } else value = device->update_url ? "Not checked yet" : "No online system updates";
+    render_release(RELEASE_HEIGHT + 2 * DESKTOP_GAP, "AVAILABLE RELEASE", value, detail);
 }
 
 static void render(void) {
-    build_rows();
-    gfx_rect(&screen, 0, 0, screen_width, HEIGHT, BACKGROUND);
+    gfx_rect(&screen, 0, 0, screen.width, HEIGHT, DESKTOP_BACKGROUND);
     render_system();
-    for (int i = CHECK; i <= RESTART; ++i) render_target(i);
+    for (int i = 0; i < ACTIONS; ++i) render_target(i);
     render_status();
     render_bar();
-    render_rows();
     (void)sos2_surface_present(pixels, 0, 0, 0);
     drawn_at = milliseconds();
 }
@@ -610,12 +342,9 @@ static void render(void) {
 /* Status and bar, at most five times a second unless forced. */
 static void render_progress(bool force) {
     if (!force && milliseconds() - drawn_at < 200) return;
-    render_status();
+    int height = render_status();
     render_bar();
-    const struct user_surface_rect changed[2] = {
-        {MARGIN, STATUS_Y, (uint32_t)column_width, STATUS_H},
-        {MARGIN, BAR_Y, (uint32_t)column_width, 10}};
-    (void)sos2_surface_present(pixels, 0, changed, 2);
+    present(DESKTOP_MARGIN, BAR_Y, content_width, STATUS_Y + height - BAR_Y);
     drawn_at = milliseconds();
 }
 
@@ -638,20 +367,15 @@ static void close_connection(void) {
     net.handle = -1;
 }
 
-/* Close this request and cancel any partial install. A failed system check
- * still advances to the architecture's app catalog. */
+/* Close this request and cancel any partial install. */
 static void stop(bool warning, const char *text) {
     close_connection();
-    psa_hash_abort(&package_hash);
     if (begun && job == INSTALLING) (void)sos2_update(USER_UPDATE_CANCEL, 0, 0);
     begun = false;
     refresh_info();
     say(warning, "%s", text);
-    if (job == CHECKING_SYSTEM && warning) {
-        system_checked = false;
-        snprintf(system_check_error, sizeof(system_check_error), "%s", text);
-        job = START_APP_CHECK;
-    } else job = NONE;
+    if (job == CHECKING_SYSTEM && warning) system_checked = false;
+    job = NONE;
     render();
 }
 
@@ -719,7 +443,7 @@ static bool open_request(void) {
 
 /* Fetch url into sink for the job. */
 static bool request(const char *url, enum sink sink) {
-    head_used = piece_used = index_used = 0;
+    head_used = piece_used = 0;
     begun = false;
     net.sink = sink;
     net.redirects = 0;
@@ -757,11 +481,6 @@ static void start(enum job next, const char *url, enum sink sink, uint32_t size)
     if (!network_ready()) return;
     job = next;
     total = size;
-    if (next == INSTALLING && installing &&
-        psa_hash_setup(&package_hash, PSA_ALG_SHA_256) != PSA_SUCCESS) {
-        stop(true, "Cannot verify the app package");
-        return;
-    }
     if (!request(url, sink)) return;
     say(false, "Connecting to %s...", net.host);
     render();
@@ -801,7 +520,7 @@ static bool write_piece(void) {
     return result == 0;
 }
 
-/* The checks: the system's header, then the app index. */
+/* Finish checking the available system release. */
 static void header_done(void) {
     if (!read_system_header()) {
         stop(true, "Not an SOS2 update for this device");
@@ -809,52 +528,19 @@ static void header_done(void) {
     }
     system_checked = true;
     memcpy(checked_system, head, sizeof(head));
-    close_connection();
-    job = START_APP_CHECK;
+    stop(false, !strcmp(available, info.release) ? "System is up to date" :
+                installs() ? "System update available" : "Start the installed system to update");
 }
 
-static void index_done(void) {
-    close_connection();
-    if (!read_index()) {
-        stop(true, "App list damaged");
-        return;
-    }
-    apps_checked = true;
-    refresh_info();
-    if (device->update_url && !system_checked) {
-        char message[128];
-        snprintf(message, sizeof(message), "Apps checked. System: %s", system_check_error);
-        stop(true, message);
-        return;
-    }
-    stop(false, !device->update_url                ? "Apps checked"
-                : !strcmp(available, info.release) ? "System up to date"
-                                                   : "System update available");
-}
-
-/* The body's bytes in order; false ends the request (done or failed). */
 static bool deliver(const unsigned char *p, size_t n) {
     if (net.sink == STREAM) {
         if (n > total - net.body) {
             stop(true, "Download exceeds the checked size");
             return false;
         }
-        if (installing && psa_hash_update(&package_hash, p, n) != PSA_SUCCESS) {
-            stop(true, "Cannot verify the app package");
-            return false;
-        }
     }
     net.body += n;
     net.activity = milliseconds();
-    if (net.sink == INDEX) {
-        if (index_used + n > INDEX_MAX) {
-            stop(true, "App list too long");
-            return false;
-        }
-        memcpy(index_text + index_used, p, n);
-        index_used += n;
-        return true;
-    }
     if (head_used < sizeof(head)) {
         size_t take = sizeof(head) - head_used < n ? sizeof(head) - head_used : n;
         memcpy(head + head_used, p, take);
@@ -866,11 +552,8 @@ static bool deliver(const unsigned char *p, size_t n) {
             header_done();
             return false;
         }
-        /* The kernel accepts either package type. Bind its BEGIN to the app
-         * chosen in the catalog, or to the system header shown at CHECK. */
-        if (installing ? memcmp(head, "SOS2APP1", 8) ||
-                             strncmp((const char *)head + 16, installing->id, sizeof(installing->id))
-                       : memcmp(head, checked_system, sizeof(head))) {
+        /* Install only the release the user just checked. */
+        if (memcmp(head, checked_system, sizeof(head))) {
             stop(true, "The published file changed; check again");
             return false;
         }
@@ -902,17 +585,8 @@ static bool deliver(const unsigned char *p, size_t n) {
 /* The whole body arrived. */
 static void body_done(void) {
     close_connection();
-    if (net.sink == INDEX) {
-        index_done();
-        return;
-    }
     if (net.sink != STREAM || !begun || net.body != total) {
         stop(true, "Download ended early; try again");
-        return;
-    }
-    if (installing && psa_hash_verify(&package_hash, installing->sha256, sizeof(installing->sha256))
-                          != PSA_SUCCESS) {
-        stop(true, "The app differs from the catalog; check again");
         return;
     }
     if (!write_piece()) {
@@ -1078,7 +752,7 @@ static bool begin_body(const unsigned char *rest, size_t n) {
         errno = 0;
         net.length = strtoll(length, &end, 10);
         if (*length < '0' || *length > '9' || *end || errno == ERANGE ||
-            (net.sink != INDEX && net.length < (long long)sizeof(head))) {
+            net.length < (long long)sizeof(head)) {
             stop(true, "Server file too short");
             return false;
         }
@@ -1196,21 +870,12 @@ static bool step_finish(void) {
         refused("Update failed");
         return false;
     }
-    if (installing) {
-        char text[96];
-        snprintf(text, sizeof(text), "%s: %s", installing->name, info.message);
-        stop(false, text);
-    } else stop(false, "Installed; restart to use it");
+    stop(false, "Installed. Restart to use it");
     return false;
 }
 
 static bool step(void) {
-    if (job == START_APP_CHECK) {
-        job = CHECKING_APPS;
-        if (request(APPS_URL "index.txt", INDEX)) render_progress(true);
-        return true;
-    }
-    if (job == CHECKING_SYSTEM || job == CHECKING_APPS || job == INSTALLING) return step_request();
+    if (job == CHECKING_SYSTEM || job == INSTALLING) return step_request();
     if (job == FINISHING) return step_finish();
     return false;
 }
@@ -1218,16 +883,9 @@ static bool step(void) {
 /* --- Input. */
 
 static int target_at(int x, int y) {
-    for (int t = CHECK; t <= (row_count > ROWS ? NEXT_APPS : RESTART); ++t) {
-        int tx, ty, w, h;
-        target_rect(t, &tx, &ty, &w, &h);
-        if (x >= tx && x < tx + w && y >= ty && y < ty + h) return t;
-    }
-    for (int k = (int)row_offset; k < (int)row_count && k < (int)row_offset + ROWS; ++k) {
-        int tx, ty, w, h;
-        target_rect(ROW_BUTTON + k, &tx, &ty, &w, &h);
-        if (x >= tx && x < tx + w && y >= ty && y < ty + h) return ROW_BUTTON + k;
-    }
+    if (x < button_x || x >= button_x + WIDE_BUTTON) return -1;
+    for (int t = 0; t < ACTIONS; ++t)
+        if (y >= target_y(t) && y < target_y(t) + CONTROL_HEIGHT) return t;
     return -1;
 }
 
@@ -1238,36 +896,15 @@ static void show_pressed(int target) {
     int both[2] = {previous, target};
     for (int i = 0; i < 2; ++i) {
         if (both[i] < 0) continue;
-        int x, y, w, h;
         render_target(both[i]);
-        target_rect(both[i], &x, &y, &w, &h);
-        present(x, y, w, h);
+        present(button_x, target_y(both[i]), WIDE_BUTTON, CONTROL_HEIGHT);
     }
-}
-
-static void act_row(const struct row *r) {
-    if (r->action == ACTION_REMOVE) {
-        char id[16] = {0};
-        memcpy(id, r->id, sizeof(id) - 1);
-        int result = sos2_update(USER_UPDATE_REMOVE, id, sizeof(id));
-        refresh_info();
-        say(result != 0, "%s: %s", r->name, info.message[0] ? info.message : "not removed");
-        render();
-        return;
-    }
-    if (!r->listed) return;
-    installing = r->listed;
-    char url[sizeof(APPS_URL) + 32];
-    snprintf(url, sizeof(url), APPS_URL "%s.sos2app", r->id);
-    start(INSTALLING, url, STREAM, r->listed->size);
 }
 
 static void act(int target) {
     if (!enabled(target)) return;
     if (target == CHECK) {
-        installing = NULL;
-        if (device->update_url) start(CHECKING_SYSTEM, device->update_url, HEADER, 0);
-        else start(CHECKING_APPS, APPS_URL "index.txt", INDEX, 0);
+        start(CHECKING_SYSTEM, device->update_url, HEADER, 0);
     } else if (target == INSTALL_SYSTEM && download_mode()) {
         say(false, "Restarting into download mode...");
         render();
@@ -1277,14 +914,8 @@ static void act(int target) {
             render();
         }
     } else if (target == INSTALL_SYSTEM) {
-        installing = NULL;
         start(INSTALLING, device->update_url, STREAM, available_size);
-    } else if (target == PREVIOUS_APPS || target == NEXT_APPS) {
-        if (target == PREVIOUS_APPS) row_offset -= ROWS;
-        else row_offset += ROWS;
-        render();
-    } else if (target >= ROW_BUTTON) act_row(&rows[target - ROW_BUTTON]);
-    else {
+    } else {
         say(false, "Restarting...");
         render();
         if (sos2_update(USER_UPDATE_RESTART, 0, 0)) {
@@ -1302,12 +933,10 @@ static void handle(const struct user_event *event) {
         (event->type == USER_EVENT_POINTER && (event->flags & USER_EVENT_CANCEL))) {
         armed = -1;
         show_pressed(-1);
-        if (event->type == USER_EVENT_RESET || event->type == USER_EVENT_FOCUS) {
-            focused = (event->flags & USER_EVENT_FOCUSED) != 0;
-            if (focused) {
-                refresh_info();
-                render();
-            }
+        if ((event->type == USER_EVENT_RESET || event->type == USER_EVENT_FOCUS) &&
+            (event->flags & USER_EVENT_FOCUSED)) {
+            refresh_info();
+            render();
         }
         return;
     }
@@ -1336,26 +965,17 @@ int main(void) {
     if (info.state == USER_UPDATE_FAILED && info.message[0]) say(true, "%s", info.message);
     else if (info.flags & USER_UPDATE_RESTART_DUE) say(false, "Installed; restart to use it");
     else if (download_mode()) say(false, "Updates cannot install here yet");
-    else if (!installs()) say(false, "Running from RAM: updates cannot install");
+    else if (!device->update_url) say(false, "Replace the system image to update this device");
+    else if (!installs()) say(false, "Running from RAM. System updates cannot install");
     else say(false, "Ready");
     render();
-    /* The wait for events is the loop's sleep: short while a transfer has
-     * work, half a second between looks at what is installed, and until
-     * something happens while another program is in front. */
     uint32_t wait = 0;
     for (;;) {
         struct user_event events[16];
         int count = sos2_event_read(events, 16, wait);
         for (int i = 0; i < count; ++i) handle(&events[i]);
-        /* Closing an app can still be releasing its resources when focus
-         * returns. Keep its actions current without another network check. */
-        if (focused && !busy() && milliseconds() - info_checked_at >= 500 && refresh_info()) {
-            armed = -1;
-            show_pressed(-1);
-            render();
-        }
         bool more = false;
         for (unsigned budget = 0; budget < 8 && step(); ++budget) more = true;
-        wait = more ? 1000 : busy() ? 4000 : focused ? 500000 : USER_THREAD_WAIT_FOREVER;
+        wait = more ? 1000 : busy() ? 4000 : USER_THREAD_WAIT_FOREVER;
     }
 }

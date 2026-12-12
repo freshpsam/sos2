@@ -1,8 +1,6 @@
 #include "system_update.h"
 #include "system_store.h"
 #include "board_drivers.h"
-#include "app_store.h"
-#include "userdata_apps.h"
 #include "page_host.h"
 #include "process.h"
 #include "boot_bundle.h"
@@ -29,10 +27,10 @@
  * then the boot partition's first sector, which the loader needs to start an
  * image, is cleared, the rest is written and read back, and the first sector
  * is written last. Until it is cleared the old image is untouched; from then
- * until the last write, which a closed updater does not stop, an
+ * until the last write, which continues even if Update closes, an
  * interruption leaves no image to start: the phone falls back to lk2nd's
  * fastboot, the tablet to download mode, the Nexus 5 to its bootloader's
- * fastboot. An app streams into its inactive directory on userdata. Nothing is signed: the SHA-256s guard against damage, not
+ * fastboot. The SHA-256s guard against damage, not
  * against whoever publishes the files. */
 enum {
     ANDROID_PAGE = 2048,
@@ -44,7 +42,7 @@ enum {
     TAGS_ADDRESS = 0x81e00000,
 #endif
     WORK_US = 2000,  /* of eMMC or hashing work before the desktop runs */
-    STEP_US = 250000 /* of writing or reading back per FINISH, between app updates */
+    STEP_US = 250000 /* of writing or reading back per FINISH, between progress reports */
 };
 
 #ifndef SOS2_DEVICE
@@ -59,7 +57,6 @@ static struct {
     uint32_t state, owner; /* owner: the receiving process */
     struct system_update_header header;
     struct sha256 hash;
-    bool app;                           /* receiving an app's package */
     uint32_t received, total, done;     /* bytes of the file; of the image written or read back */
     char message[64];
 } update;
@@ -73,7 +70,8 @@ static uint32_t scratch[1024], sector[128];
 static uint32_t cache_piece[1024];
 
 static bool can_install(void) {
-    return fs_userdata() != NULL;
+    return fs_persistent_ready() && system_store_sectors(SYSTEM_BOOT) &&
+           system_store_sectors(SYSTEM_CACHE);
 }
 
 static bool printable(const char *text, size_t length) {
@@ -135,7 +133,6 @@ static void say(const char *text) {
 
 /* Release what receiving held; the state and message stay. */
 static void drop(void) {
-    userdata_app_cancel();
     update.owner = 0;
 }
 
@@ -204,26 +201,7 @@ static bool header_valid(const struct system_update_header *h) {
            !(h->boot_size % ANDROID_PAGE) && h->total_size == h->boot_offset + h->boot_size;
 }
 
-/* Begin the install only after checking the package layout and ABI. */
-static int32_t app_begin(uint32_t pid, const unsigned char *bytes) {
-    struct app_package package;
-    memcpy(&package, bytes, sizeof(package));
-    if (!app_package_valid(&package, package.size)) return failure("Not an SOS2 app", USER_EINVAL);
-    if (package.abi != USER_ABI_VERSION)
-        return failure("Needs another system release", USER_EINVAL);
-    const char *message;
-    int32_t result = userdata_app_begin(bytes, &message);
-    if (result) return failure(message, result);
-    update.app = true;
-    update.total = package.size;
-    update.received = SYSTEM_UPDATE_HEADER;
-    update.owner = pid;
-    update.state = USER_UPDATE_RECEIVING;
-    return 0;
-}
-
 static int32_t begin(uint32_t pid, struct vm_space *space, user_ptr address, uint32_t size) {
-    /* Only the installed system takes files, to install them. */
     if (!can_install()) return USER_ENODEV;
     if (boot_open() || (update.state == USER_UPDATE_RECEIVING && update.owner != pid))
         return USER_EBUSY;
@@ -234,7 +212,6 @@ static int32_t begin(uint32_t pid, struct vm_space *space, user_ptr address, uin
     if (!vm_copy_from_user(space, scratch, address, size)) return USER_EFAULT;
     /* An eMMC error stops the card for the rest of the boot. */
     const unsigned char *bytes = (const unsigned char *)scratch;
-    if (!memcmp(bytes, "SOS2APP1", 8)) return app_begin(pid, bytes);
     memcpy(&update.header, bytes, sizeof(update.header));
     for (size_t i = sizeof(update.header); i < size; ++i)
         if (bytes[i]) return failure("Not an SOS2 update", USER_EINVAL);
@@ -245,7 +222,6 @@ static int32_t begin(uint32_t pid, struct vm_space *space, user_ptr address, uin
     if (update.header.boot_size > system_store_sectors(SYSTEM_CACHE) * 512)
         return failure("Boot image does not fit in cache", USER_EFBIG);
     sha256_begin(&update.hash);
-    update.app = false;
     update.total = update.header.total_size;
     update.received = SYSTEM_UPDATE_HEADER;
     update.done = 0;
@@ -281,14 +257,8 @@ static int32_t receive(uint32_t pid, struct vm_space *space, user_ptr address, u
     for (uint32_t done = 0; done < size;) {
         uint32_t n = size - done < sizeof(scratch) ? size - done : sizeof(scratch);
         if (!vm_copy_from_user(space, scratch, address + done, n))
-            return failure("Updater passed a bad buffer", USER_EFAULT);
-        if (update.app) {
-            int32_t err = userdata_app_write(scratch, n);
-            if (err) return failure(err == USER_ENOSPC ? "Storage is full" : storage_failed, err);
-            update.received += n;
-        } else {
-            if (!consume((const unsigned char *)scratch, n)) return failure(storage_failed, USER_EIO);
-        }
+            return failure("Update passed a bad buffer", USER_EFAULT);
+        if (!consume((const unsigned char *)scratch, n)) return failure(storage_failed, USER_EIO);
         done += n;
         work();
     }
@@ -399,21 +369,6 @@ static bool boot_image_valid(void) {
 }
 #endif
 
-/* The package against its SHA-256, a program the kernel can load, then the
- * app store. */
-static int32_t app_finish(void) {
-    if (update.state != USER_UPDATE_RECEIVING) return USER_EINVAL;
-    if (update.received != update.total) return failure("The download ended early", USER_EIO);
-    const char *message;
-    int32_t result = userdata_app_finish(&message);
-    if (result) return failure(message, result);
-    drop();
-    update.state = USER_UPDATE_DONE;
-    say(message);
-    page_host_redraw();
-    return 0;
-}
-
 /* A checked boot image: its first sector cleared, so that from now
  * until the last write no release starts, then WRITING. */
 static int32_t install_begin(void) {
@@ -496,7 +451,6 @@ static bool cache_valid(const uint8_t expected[32]) {
 static int32_t finish(uint32_t pid) {
     const struct system_update_header *h = &update.header;
     if (update.owner != pid) return USER_EINVAL;
-    if (update.app) return app_finish();
     if (update.state == USER_UPDATE_RECEIVING) {
         uint8_t digest[32];
         if (update.received != h->total_size) return failure("The download ended early", USER_EIO);
@@ -633,7 +587,6 @@ const char *system_update_boot_begin(uint32_t size) {
     update.state = USER_UPDATE_IDLE;
     update.message[0] = 0;
     update.header = (struct system_update_header){.boot_size = padded};
-    update.app = false;
     update.total = size;
     update.received = update.done = 0;
     update.owner = FASTBOOT_OWNER;
@@ -693,48 +646,6 @@ int32_t system_update_restart(bool download_mode) {
 
 const char *system_update_running_release(void) { return release; }
 
-int32_t system_update_apps(struct vm_space *space, user_ptr address, uint32_t size) {
-    const struct app *records[2 * APP_LIMIT];
-    unsigned count = apps_records(records, 2 * APP_LIMIT), n = 0;
-    if (size % sizeof(struct user_update_app)) return USER_EINVAL;
-    for (; n < count && n < size / sizeof(struct user_update_app); ++n) {
-        const struct app *a = records[n];
-        struct user_update_app out = {.flags =
-                                          (a->stored ? USER_UPDATE_APP_STORED : 0) |
-                                          (process_app_running(a) ? USER_UPDATE_APP_RUNNING : 0) |
-                                          (a->stale ? USER_UPDATE_APP_STALE : 0),
-                                      .abi = a->stored ? a->abi : USER_ABI_VERSION};
-        memcpy(out.id, a->id, sizeof(a->id));
-        memcpy(out.name, a->name, sizeof(a->name));
-        memcpy(out.sha256, a->sha256, sizeof(out.sha256));
-        if (!vm_copy_to_user(space, address + n * sizeof(out), &out, sizeof(out)))
-            return USER_EFAULT;
-    }
-    return (int32_t)n;
-}
-
-static int32_t remove_app(struct vm_space *space, user_ptr address, uint32_t size) {
-    char id[16];
-    if (!can_install()) return USER_ENODEV;
-    if (update.owner) return USER_EBUSY;
-    if (size != sizeof(id)) return USER_EINVAL;
-    if (!vm_copy_from_user(space, id, address, size)) return USER_EFAULT;
-    if (!memchr(id, 0, sizeof(id))) return USER_EINVAL;
-    const char *message;
-    int32_t result = app_store_remove(id, &message);
-    if (!result) {
-        /* Its files go with it, so a later install starts empty. */
-        char profile[FS_PROFILE_MAX] = "apps/";
-        strcpy(profile + 5, id);
-        if (!fs_profile_remove(profile)) message = "Removed; files not deleted";
-    }
-    update.state = result ? USER_UPDATE_FAILED : USER_UPDATE_DONE;
-    say(message);
-    if (!result) page_host_redraw();
-    return result;
-}
-
-/* The receiving app's download failed: nothing is left to finish. */
 static int32_t cancel(uint32_t pid) {
     if (!pid || update.owner != pid) return USER_EINVAL;
     if (boot_open()) return USER_EBUSY;
@@ -752,7 +663,6 @@ int32_t system_update_call(uint32_t pid, struct vm_space *space, uint32_t op, us
         case USER_UPDATE_WRITE: return receive(pid, space, address, size);
         case USER_UPDATE_FINISH: return address || size ? USER_EINVAL : finish(pid);
         case USER_UPDATE_RESTART: return address || size ? USER_EINVAL : restart();
-        case USER_UPDATE_REMOVE: return remove_app(space, address, size);
         case USER_UPDATE_CANCEL: return address || size ? USER_EINVAL : cancel(pid);
         case USER_UPDATE_DOWNLOAD: return address || size ? USER_EINVAL : restart_download();
         default: return USER_EINVAL;
@@ -762,10 +672,10 @@ int32_t system_update_call(uint32_t pid, struct vm_space *space, uint32_t op, us
 void system_update_release(uint32_t pid) {
     if (!pid || update.owner != pid) return;
     /* Past the first sector, only the whole write leaves a phone that starts:
-     * it goes on, on the service worker, without the updater. */
+     * the service worker completes it even after Update closes. */
     if (boot_open()) {
         while (finish(pid) == USER_EAGAIN) continue;
         return;
     }
-    (void)failure("Updater closed; update stopped", 0);
+    (void)failure("Update closed before completion", 0);
 }

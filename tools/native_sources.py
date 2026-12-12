@@ -74,15 +74,15 @@ def install_source(tree, folder, sha256):
             raise RuntimeError('Unrecognized source directory: '+str(folder)) from error
 
 
-def extract_source(archive, folder, sha256):
+def extract_source(archive, folder, sha256, *, flat=False):
     # Extract beside the destination and rename the stamped tree into place, so
     # an interrupted extraction never leaves a partial tree that later runs reject.
     folder.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix='.'+folder.name+'-', dir=folder.parent))
     try:
-        with tarfile.open(archive) as source:
-            source.extractall(staging, filter='data')
         tree = staging/folder.name
+        with tarfile.open(archive) as source:
+            source.extractall(tree if flat else staging, filter='data')
         if not tree.is_dir():
             raise RuntimeError('Unexpected source archive layout: '+str(archive))
         install_source(tree, folder, sha256)
@@ -90,7 +90,7 @@ def extract_source(archive, folder, sha256):
         shutil.rmtree(staging, ignore_errors=True)
 
 
-def source_tree(archive, folder, sha256):
+def source_tree(archive, folder, sha256, *, flat=False):
     """The source tree extracted from the pinned archive, extracting it once."""
     if folder.exists():
         stamp = folder/'.sos2-source'
@@ -99,7 +99,7 @@ def source_tree(archive, folder, sha256):
     elif not archive.is_file() or digest(archive) != sha256:
         raise RuntimeError('Missing/mismatched source: '+str(archive)+'; run make fetch')
     else:
-        extract_source(archive, folder, sha256)
+        extract_source(archive, folder, sha256, flat=flat)
     return folder
 
 

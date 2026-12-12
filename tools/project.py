@@ -19,8 +19,7 @@ HELP = """SOS2 (README.md)
   make fetch      download the engine's pinned sources and the Adreno firmware
   make sdk-fetch  download the C SDK's pinned sources
   make sdk        prepare the native C SDK for ARCH
-  make apps       build SDK packages and build/apps-<arch>/index.txt (APP=id for just one)
-  make engine     build the system bundle with WebKit, Updater and Filer
+  make engine     build the system bundle with WebKit, Update and Shell
   make run        start SOS2 in QEMU
   make redmi2     the Redmi 2's boot image and installed system (STORAGE=ram)
   make nexus5     the Nexus 5's RAM boot image, installed system
@@ -30,10 +29,8 @@ HELP = """SOS2 (README.md)
   make x86        the 32-bit system for v86 (copy.sh/v86): bzImage, initrd,
                   data disk
   make x64-run    boot make x64's files on a disposable QEMU SATA disk
-  make test-pc-wifi   test the radio and Wi-Fi details screen with synthetic data
   make x86-run    start make x86's bzImage and initrd on QEMU's BIOS PC
   make publish    push the built devices' releases to GitHub Pages
-  make publish-apps  build and publish the ARCH catalog (APP=id updates one published app)
   make wpt-fetch  download the pinned web-platform-tests (about 130 MB)
   make wpt        run them in QEMU against the baseline (docs/wpt.md)
   make clean      delete build/, downloads and disks included
@@ -87,15 +84,6 @@ def launch(engine, storage, extra):
         create_if_missing(disk, lambda pending: run(ROOT / 'build/host/mkfs', '--userdata', pending, mib))
         args += ['--disk', disk]
     if engine:
-        catalog = ROOT/'build'/('apps-'+arch.ARCH)
-        selected = os.environ.get('APP')
-        default_engine = ROOT/f'build/native-webkit-{arch.ARCH}/native-web.bundle'
-        if storage == 'ram' and (selected or (engine == default_engine and (catalog/'index.txt').is_file())):
-            from app_package import ram_preview
-            with tempfile.TemporaryDirectory(prefix='sos2-preview-') as directory:
-                preview = ram_preview(engine, catalog, selected, Path(directory)/'preview.bundle', arch.ARCH)
-                run(*args, '--bundle', preview, *extra)
-            return
         args += ['--bundle', engine]
     run(*args, *extra)
 
@@ -112,7 +100,7 @@ def check_engine(engine):
 
 
 def release_name():
-    """The build's name for the updater: UTC time and commit, with + when
+    """The release name shown in Update: UTC time and commit, with + when
     the checkout has uncommitted changes."""
     stamp = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')
     try:

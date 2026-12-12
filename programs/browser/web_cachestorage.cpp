@@ -65,7 +65,7 @@ using DOMCacheEngine::Error;
 namespace {
 constexpr const char *recordRoot = "/data/caches";
 // Made by the first change to the caches after boot, once it swept them.
-constexpr const char *sweptMark = "/tmp/caches-swept";
+constexpr const char *sweptMark = "/session/caches-swept";
 using Headers = Vector<std::pair<String, String>>;
 template <typename T> using Result = Expected<T, Error>;
 

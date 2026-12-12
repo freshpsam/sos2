@@ -148,6 +148,31 @@ static void drop(unsigned id) {
     if (!nodes[id].refs) node_free(id);
 }
 
+unsigned ramfs_private_root(void) {
+    unsigned root = node_take(RAMFS_DIR, "", 0);
+    if (root == NONE) return 0;
+    nodes[root].linked = 1; /* retain the root between opens */
+    return root;
+}
+
+/* Walk down the first child and back by parent. This handles arbitrary
+ * nesting without using kernel stack space proportional to path depth. */
+void ramfs_destroy_root(unsigned root) {
+    if (!root) return;
+    unsigned id = root;
+    for (;;) {
+        if (nodes[id].child != NONE) {
+            id = nodes[id].child;
+            continue;
+        }
+        if (id == root) break;
+        unsigned parent = nodes[id].parent;
+        drop(id);
+        id = parent;
+    }
+    node_free(root);
+}
+
 /* Where a path leads: its node (NONE when only its last name is missing),
  * and that name in its parent directory (NONE for the root). */
 struct place {
@@ -156,9 +181,9 @@ struct place {
     size_t length;
 };
 
-static int locate(const char *path, struct place *p) {
+static int locate(unsigned root, const char *path, struct place *p) {
     if (path[0] != '/') return USER_EINVAL;
-    *p = (struct place){.parent = NONE, .node = 0, .name = path, .length = 0};
+    *p = (struct place){.parent = NONE, .node = root, .name = path, .length = 0};
     for (const char *at = path + 1; *at;) {
         const char *end = at;
         while (*end && *end != '/') ++end;
@@ -181,9 +206,9 @@ static int locate(const char *path, struct place *p) {
     return 0;
 }
 
-int ramfs_open(const char *path, unsigned flags, unsigned *node) {
+int ramfs_open(unsigned root, const char *path, unsigned flags, unsigned *node) {
     struct place p;
-    int err = locate(path, &p);
+    int err = locate(root, path, &p);
     if (err) return err;
     if (p.node == NONE) {
         if (!(flags & RAMFS_CREATE)) return USER_ENOENT;
@@ -204,9 +229,9 @@ int ramfs_open(const char *path, unsigned flags, unsigned *node) {
     return 0;
 }
 
-int ramfs_open_dir(const char *path, unsigned *node) {
+int ramfs_open_dir(unsigned root, const char *path, unsigned *node) {
     struct place p;
-    int err = locate(path, &p);
+    int err = locate(root, path, &p);
     if (err) return err;
     if (p.node == NONE) return USER_ENOENT;
     if (nodes[p.node].type != RAMFS_DIR) return USER_ENOTDIR;
@@ -294,18 +319,18 @@ int ramfs_read_dir(unsigned node, uint64_t *position, struct ramfs_entry *e) {
     return 1;
 }
 
-int ramfs_stat(const char *path, struct ramfs_entry *e) {
+int ramfs_stat(unsigned root, const char *path, struct ramfs_entry *e) {
     struct place p;
-    int err = locate(path, &p);
+    int err = locate(root, path, &p);
     if (err) return err;
     if (p.node == NONE) return USER_ENOENT;
-    describe(p.node, p.node ? nodes[p.node].name : "/", e);
+    describe(p.node, p.node != root ? nodes[p.node].name : "/", e);
     return 0;
 }
 
-int ramfs_mkdir(const char *path) {
+int ramfs_mkdir(unsigned root, const char *path) {
     struct place p;
-    int err = locate(path, &p);
+    int err = locate(root, path, &p);
     if (err) return err;
     if (p.node != NONE) return USER_EEXIST;
     unsigned id = node_take(RAMFS_DIR, p.name, p.length);
@@ -314,49 +339,30 @@ int ramfs_mkdir(const char *path) {
     return 0;
 }
 
-int ramfs_remove(const char *path) {
+int ramfs_remove(unsigned root, const char *path) {
     struct place p;
-    int err = locate(path, &p);
+    int err = locate(root, path, &p);
     if (err) return err;
     if (p.node == NONE) return USER_ENOENT;
-    if (!p.node) return USER_EINVAL;
+    if (p.node == root) return USER_EINVAL;
     if (nodes[p.node].type == RAMFS_DIR && nodes[p.node].child != NONE) return USER_ENOTEMPTY;
     drop(p.node);
     return 0;
 }
 
-static void remove_below(unsigned dir) {
-    while (nodes[dir].child != NONE) {
-        unsigned id = nodes[dir].child;
-        if (nodes[id].type == RAMFS_DIR) remove_below(id);
-        drop(id);
-    }
-}
-
-int ramfs_remove_tree(const char *path) {
-    struct place p;
-    int err = locate(path, &p);
-    if (err) return err;
-    if (p.node == NONE) return USER_ENOENT;
-    if (!p.node) return USER_EINVAL;
-    if (nodes[p.node].type == RAMFS_DIR) remove_below(p.node);
-    drop(p.node);
-    return 0;
-}
-
-int ramfs_rename(const char *from, const char *to) {
+int ramfs_rename(unsigned root, const char *from, const char *to) {
     struct place a, b;
-    int err = locate(from, &a);
+    int err = locate(root, from, &a);
     if (err) return err;
     if (a.node == NONE) return USER_ENOENT;
-    if (!a.node) return USER_EINVAL;
-    err = locate(to, &b);
+    if (a.node == root) return USER_EINVAL;
+    err = locate(root, to, &b);
     if (err) return err;
     if (b.parent == NONE) return USER_EINVAL;
     /* Never below itself. */
     for (unsigned dir = b.parent;; dir = nodes[dir].parent) {
         if (dir == a.node) return USER_EINVAL;
-        if (!dir) break;
+        if (dir == root) break;
     }
     if (b.node == a.node) return 0;
     if (b.node != NONE) {

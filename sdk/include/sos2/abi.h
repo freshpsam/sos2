@@ -20,9 +20,11 @@
 /* 64-bit GCC already uses int/unsigned int for the 32-bit integer types. */
 #elif defined(__i386__)
 #if __SIZEOF_INT__ != 4 || __SIZEOF_LONG__ != 4 || __SIZEOF_POINTER__ != 4 || \
-    !defined(__SSE2_MATH__)
+    (!defined(__SSE2_MATH__) && !defined(__TINYC__))
 #error "This SDK implements the SOS2 x86 ILP32 ABI, with SSE2 floating point"
 #endif
+/* On-device TinyCC uses x87 arithmetic with the same i386 calling
+ * convention. The kernel saves both x87 and SSE state with FXSAVE. */
 /* i386 GCC already uses int/unsigned int for the 32-bit integer types. */
 #else
 /* SOS2 ARM32 uses int/unsigned int for exact, least and fast 32-bit integer

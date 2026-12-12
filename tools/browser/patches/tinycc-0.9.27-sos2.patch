@@ -1,0 +1,155 @@
+Match the SDK's ARM32 enum layout and its object attribute. Use EABI call
+relocations so the linker can call Thumb code from ARM code. Check output
+errors before the caller replaces an existing object, and use the SDK
+and Newlib definitions of the feature and integer guards. Align i386 calls
+to 16 bytes for SDK code using SSE2.
+
+--- a/tcc.h
++++ b/tcc.h
+@@ -22,5 +22,7 @@
+ #define _TCC_H
+
++#ifndef _GNU_SOURCE
+ #define _GNU_SOURCE
++#endif
+ #define _DARWIN_C_SOURCE
+ #include "config.h"
+--- a/include/stddef.h
++++ b/include/stddef.h
+@@ -14,5 +14,5 @@
+
+ #ifndef __int8_t_defined
+-#define __int8_t_defined
++#define __int8_t_defined 1
+ typedef signed char int8_t;
+ typedef signed short int int16_t;
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -4634,4 +4634,17 @@
+             } else if (pl != (int)pl || nl != (int)nl)
+                 t.t = (LONG_SIZE==8 ? VT_LLONG|VT_LONG : VT_LLONG);
++#ifdef TCC_TARGET_ARM
++            /* The SOS2 ARM EABI SDK uses the smallest fitting enum type. */
++            if (nl >= 0) {
++                if (pl <= 255)
++                    t.t = VT_BYTE | VT_UNSIGNED;
++                else if (pl <= 65535)
++                    t.t = VT_SHORT | VT_UNSIGNED;
++            } else if (nl >= -128 && pl <= 127) {
++                t.t = VT_BYTE;
++            } else if (nl >= -32768 && pl <= 32767) {
++                t.t = VT_SHORT;
++            }
++#endif
+             s->type.t = type->t = t.t | VT_ENUM;
+             s->c = 0;
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -1225,3 +1225,8 @@
+             if (gotplt_entry == AUTO_GOTPLT_ENTRY) {
++                /* SOS2 links the SDK at fixed addresses within branch
++                   range. An ARM static executable has no dynamic loader
++                   to populate a PLT for tcc_add_symbol's absolute calls. */
++                if (s1->static_link && sym->st_shndx == SHN_ABS)
++                    continue;
+                 if (sym->st_shndx == SHN_UNDEF) {
+                     ElfW(Sym) *esym;
+@@ -2293,4 +2298,8 @@
+     }
+     f = fdopen(fd, "wb");
++    if (!f) {
++        close(fd);
++        return -1;
++    }
+     if (s1->verbose)
+         printf("<- %s\n", filename);
+@@ -2305,7 +2314,9 @@
+     else
+         tcc_output_binary(s1, f, sec_order);
+-    fclose(f);
+-
+-    return 0;
++    if (ferror(f)) {
++        fclose(f);
++        return -1;
++    }
++    return fclose(f) ? -1 : 0;
+ }
+
+@@ -2378,5 +2389,5 @@
+         0x18, 0x01,                      // 'ABI_align_needed', '8-byte'
+         0x19, 0x01,                      // 'ABI_align_preserved', '8-byte, except leaf SP'
+-        0x1a, 0x02,                      // 'ABI_enum_size', 'int'
++        0x1a, 0x01,                      // 'ABI_enum_size', 'small'
+         0x1c, 0x01,                      // 'ABI_VFP_args', 'VFP registers'
+         0x22, 0x01                       // 'CPU_unaligned_access', 'v6'
+--- a/arm-gen.c
++++ b/arm-gen.c
+@@ -757 +757 @@
+-		  greloc(cur_text_section, vtop->sym, ind, R_ARM_PC24);
++		  greloc(cur_text_section, vtop->sym, ind, is_jmp ? R_ARM_JUMP24 : R_ARM_CALL);
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -404,3 +404,4 @@ ST_FUNC void gfunc_call(int nb_args)
+ {
+-    int size, align, r, args_size, i, func_call;
++    int size, align, r, args_size, i, func_call, padding, bytes;
++    static int outer_args;
+     Sym *func_sym;
+@@ -411,4 +412,27 @@
+ #endif
+
++    /* The i386 SDK needs a 16-byte-aligned stack at every call. Reserve
++       padding before the first push, including any hidden result pointer
++       in the byte count. LEA preserves flags used by pending comparisons. */
++    func_call = vtop[-nb_args].type.ref->f.func_call;
++    bytes = 0;
++    for (i = 0; i < nb_args; ++i) {
++        CType *t = &vtop[-i].type;
++        switch (t->t & VT_BTYPE) {
++        case VT_STRUCT: bytes += (type_size(t, &align) + 3) & ~3; break;
++        case VT_LDOUBLE: bytes += 12; break;
++        case VT_DOUBLE: case VT_LLONG: bytes += 8; break;
++        default: bytes += 4; break;
++        }
++    }
++    if (func_call >= FUNC_FASTCALL1 && func_call <= FUNC_FASTCALL3)
++        bytes -= 4 * (func_call - FUNC_FASTCALL1 + 1);
++    else if (func_call == FUNC_FASTCALLW)
++        bytes -= 8;
++    padding = -(outer_args + (bytes > 0 ? bytes : 0)) & 15;
++    if (padding) {
++        o(0x24648d);
++        g(-padding);
++    }
+     args_size = 0;
+     for(i = 0;i < nb_args; i++) {
+@@ -441,5 +465,8 @@
+             vset(&vtop->type, r | VT_LVAL, 0);
+             vswap();
++            /* vstore may make a nested call to memcpy. */
++            outer_args += padding + args_size + size;
+             vstore();
++            outer_args -= padding + args_size + size;
+             args_size += size;
+         } else if (is_float(vtop->type.t)) {
+@@ -504,6 +531,8 @@
+     gcall_or_jmp(0);
+
+-    if (args_size && func_call != FUNC_STDCALL && func_call != FUNC_FASTCALLW)
+-        gadd_sp(args_size);
++    if (func_call == FUNC_STDCALL || func_call == FUNC_FASTCALLW)
++        args_size = 0;
++    if (args_size + padding)
++        gadd_sp(args_size + padding);
+     vtop--;
+ }
+@@ -609,6 +638,6 @@
+ #endif
+
+-    /* align local size to word & save local variables */
+-    v = (-loc + 3) & -4;
++    /* The return address and saved EBP already occupy eight bytes. */
++    v = ((-loc + 7) & -16) + 8;
+
+ #if USE_EBX

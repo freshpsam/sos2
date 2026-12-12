@@ -5,7 +5,8 @@
 /* The file system from another computer on the same network: an FTP server
  * (RFC 959, with RFC 2428's and RFC 3659's additions) on TCP port 21. It is
  * on while the remote desktop is (include/remote_desktop.h), takes its
- * password with any user name and sees what Filer sees (include/fs.h).
+ * password with any user name and sees the persistent tree and boot files.
+ * Private /tmp directories and the browser session are never exported.
  * Passive transfers connect to FILE_SERVER_DATA_PORT plus the session's
  * number, below the ports lwIP gives the connections the device opens. As
  * with VNC, nothing is encrypted. */

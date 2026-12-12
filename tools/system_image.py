@@ -213,21 +213,32 @@ def unpack_resources(packed):
 
 
 def validate_release(release):
-    """The build's name, shown by the updater: 1-47 printable ASCII characters."""
+    """The build's name, shown in Update: 1-47 printable ASCII characters."""
     if (not isinstance(release, str) or not 1 <= len(release) <= RELEASE_MAX
             or not all(" " <= c <= "~" for c in release)):
         raise PackagingError(f"release must be 1-{RELEASE_MAX} printable ASCII characters")
     return release.encode("ascii")
 
 
-def app_ids(files):
-    """The ids of the bundle's apps."""
-    ids = []
-    for name in files:
-        match = re.fullmatch(rb"/apps/([a-z0-9-]{1,15})/program", name)
-        if match:
-            ids.append(match.group(1).decode("ascii"))
-    return sorted(ids)
+# Verify both prelinked SDK runtimes and the headers used by Shell.
+APP_RUNTIMES = (b'/lib/tcc/c.runtime', b'/lib/tcc/rabbit.runtime')
+SHELL_RESOURCES = (
+    'COPYING', 'include/sos2/features.h', 'include/sos2/abi.h',
+    'include/sos2.h', 'include/sos2/terminal.h', 'include/sos2/graphics.h',
+    'include/user_abi.h', 'include/stddef.h', 'newlib/stdio.h',
+)
+
+
+def device_files(bundle, arch):
+    """Check system executables and keep the local app namespace out of boot."""
+    files = {name: data for name, data in bundle_files(bundle).items() if not name.startswith(b'/apps/')}
+    hint = f'run make ARCH={arch} engine'
+    for name in (b'/bin/update', b'/bin/shell', *APP_RUNTIMES, *SHARED_CODE):
+        static_executable(files.get(name, b''), ELF[arch], name.decode(), hint)
+    for resource in SHELL_RESOURCES:
+        if not files.get(f'/lib/tcc/{resource}'.encode()):
+            raise PackagingError(f'missing /lib/tcc/{resource}; {hint}')
+    return files
 
 
 def sorb(files):
@@ -277,7 +288,7 @@ def fresh_userdata():
 
 def install_outputs(release, board, names, boot, profile, cmdline=None, update_image=None, *, wifi_firmware, flash=None, vbmeta=None):
     """What tools/publish_pages.py publishes of a device's installed system:
-    names' boot image, the updater's file (update_header, then update_image,
+    names' boot image, the update package (update_header, then update_image,
     the boot image unless given) and install.json, which lists both with
     their sizes and SHA-256s, the boot command line when given, whether the
     Wi-Fi firmware and a Wi-Fi profile are inside, and the commands of a
@@ -305,14 +316,11 @@ def install_outputs(release, board, names, boot, profile, cmdline=None, update_i
 
 def installed_files(bundle, release, arch):
     """System executables and metadata for an installed image with a RAM boot option."""
-    files = bundle_files(bundle)
+    files = device_files(bundle, arch)
     if b'/system/wifi-profile' in files:
         raise PackagingError('the input bundle already contains a Wi-Fi profile')
-    for name in (b'/bin/sos2-updater', b'/bin/sos2-filer', *SHARED_CODE):
-        static_executable(files.get(name, b''), ELF[arch], name.decode(), f'run make ARCH={arch} engine')
     if b'/system/release' in files or b'/system/storage-mode' in files:
         raise PackagingError('the input bundle already names a release or a storage policy')
-    files = {name: content for name, content in files.items() if not name.startswith(b'/apps/')}
     files[b'/system/release'] = validate_release(release)
     files[b'/system/storage-mode'] = b'RAM1'
     return files

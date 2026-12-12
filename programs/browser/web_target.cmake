@@ -27,7 +27,7 @@ foreach (library avformat avcodec swscale swresample avutil)
     target_link_libraries(sos2-browser PRIVATE "${SOS2_FFMPEG_${library}}")
 endforeach ()
 # WebGL (WebCore/platform/graphics/sos2/GraphicsContextGLSOS2.cpp): EGL and
-# OpenGL ES from the system's GL library, /lib/sos2-gles, through libgles
+# OpenGL ES from the system's GL library, /lib/gles, through libgles
 # (tools/build_native_gles.py).
 target_link_libraries(sos2-browser PRIVATE "${SOS2_GLES_LIBRARY}")
 target_include_directories(sos2-browser PRIVATE ${WebCore_PRIVATE_INCLUDE_DIRECTORIES} ${WebCore_INCLUDE_DIRECTORIES})

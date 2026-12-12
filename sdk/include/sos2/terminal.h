@@ -1,6 +1,6 @@
-/* The terminal library (libterminal.a; "libraries": ["terminal"] in an app's
- * app.json): character cells on a program's surface, with the keyboard and
- * the pointer. Rabbit (apps/rabbit) and Filer (programs/filer) use it. Files,
+/* The terminal library (libterminal.a) provides character cells on a
+ * program's surface, keyboard and pointer input. Shell, the Rabbit
+ * interpreter and locally built apps can all use it. Files,
  * sockets and time are the C library's and <sos2.h>'s, as for any program. */
 #ifndef SOS2_TERMINAL_H
 #define SOS2_TERMINAL_H

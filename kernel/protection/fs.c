@@ -21,7 +21,7 @@ enum {
      * the copies it seeds and saves. */
     TEMP_BYTES = 24 * 1024 * 1024,
     RESERVE_BYTES = 64 * 1024,
-    INTERNAL_PATH = USER_PATH_MAX + FS_PROFILE_MAX + 20,
+    INTERNAL_PATH = USER_PATH_MAX + FS_ROOT_MAX,
     RESOURCE = 1,
     RESOURCE_DIR = 2,
     DISK_FILE = 3,
@@ -78,14 +78,10 @@ struct fs_pool {
 static struct fs_pool *pools;
 #define POOL_PAGES ((unsigned)((sizeof(struct fs_pool) + PAGE_SIZE - 1) / PAGE_SIZE))
 
-/* One data volume and one temporary volume. The data volume holds kernel
- * settings, and both hold one directory per profile, which is that profile's
- * /data or /tmp. Persistent settings live in /data/settings and profiles in
- * /data/profiles. Temporary profiles live in /profiles on the RAM volume.
- * Paths are canonical and cannot climb out of a profile's directory, so
- * nothing inside a profile is hidden. The data volume is littlefs, on the
- * eMMC, QEMU's disk or RAM; the temporary volume is in RAM, with ramfs
- * (include/ramfs.h), which writes in place. */
+/* The data volume is littlefs on disk or, in a temporary session, RAM.
+ * The temporary volume is always RAM. Both use absolute internal paths.
+ * A program sees only its roots, mapped by volume_for. */
+static const char *const system_dirs[] = {SYSTEM_PROGRAM_DIRS};
 enum { DATA, TEMP, VOLUMES };
 /* Cached: littlefs reads its caches a byte at a time (CRCs, metadata), which
  * in the kernel's uncached data made every file operation milliseconds long.
@@ -246,20 +242,20 @@ static void ensure_reserve(struct volume *v) {
     lfs_file_close(&v->fs, &file);
 }
 
-static bool ensure_directory(lfs_t *fs, const char *path) {
-    int err = lfs_mkdir(fs, path);
-    if (!err) return true;
-    struct lfs_info info;
-    return err == LFS_ERR_EXIST && !lfs_stat(fs, path, &info) && info.type == LFS_TYPE_DIR;
-}
-
-static bool installed_layout(struct volume *v) {
-    if (!ensure_directory(&v->fs, "/data")) return false;
-    return ensure_directory(&v->fs, "/data/settings") &&
-           ensure_directory(&v->fs, "/data/profiles");
+/* Shell can move or replace a program's folder. Restore missing folders
+ * without letting a name conflict or full disk hide the rest of the volume. */
+static void prepare_data(struct volume *v) {
+    (void)lfs_mkdir(&v->fs, "/data/settings");
+    for (unsigned i = 0; i < sizeof(system_dirs) / sizeof(*system_dirs); ++i) {
+        char path[FS_ROOT_MAX];
+        strcpy(stpcpy(path, "/data/"), system_dirs[i]);
+        (void)lfs_mkdir(&v->fs, path);
+    }
+    ensure_reserve(v);
 }
 
 lfs_t *fs_userdata(void) { return fs_persistent_ready() ? &volumes[DATA].fs : 0; }
+lfs_t *fs_app_volume(void) { return volumes[DATA].mounted ? &volumes[DATA].fs : 0; }
 
 static bool userdata_layout(struct volume *v) {
     char marker[USERDATA_LAYOUT_BYTES];
@@ -270,10 +266,7 @@ static bool userdata_layout(struct volume *v) {
         return false;
     for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i)
         if (lfs_stat(&v->fs, paths[i], &dir) || dir.type != LFS_TYPE_DIR) return false;
-    if (v->fs.file_max != USERDATA_FILE_MAX || lfs_fs_grow(&v->fs, v->blocks)) return false;
-    /* Filer can rename an empty settings or profiles directory. Restore
-     * those roots after checking the provisioned volume. */
-    return installed_layout(v);
+    return v->fs.file_max == USERDATA_FILE_MAX && !lfs_fs_grow(&v->fs, v->blocks);
 }
 
 void fs_init(const struct platform_devices *devices) {
@@ -320,53 +313,39 @@ void fs_init(const struct platform_devices *devices) {
         v->memory = session_memory;
         configure(v, SESSION_BYTES / BLOCK);
         if (lfs_format(&v->fs, &v->config) || lfs_mount(&v->fs, &v->config) ||
-            !installed_layout(v))
+            lfs_mkdir(&v->fs, "/apps") || lfs_mkdir(&v->fs, "/data"))
             panic("session filesystem initialization");
         v->mounted = true;
     }
-    if (v->mounted) ensure_reserve(v);
+    if (v->mounted) prepare_data(v);
     v = &volumes[TEMP];
     v->memory = temporary;
-    if (!ramfs_init(temporary, TEMP_BYTES) || ramfs_mkdir("/profiles"))
-        panic("temporary filesystem initialization");
+    if (!ramfs_init(temporary, TEMP_BYTES)) panic("temporary filesystem initialization");
     v->mounted = true;
 }
 
-static unsigned profile_root(unsigned volume, const char *profile, char out[INTERNAL_PATH]) {
-    const char *base = volume == DATA ? "/data/profiles/" : "/profiles/";
-    char *end = stpcpy(out, base);
-    strcpy(end, profile);
-    return (unsigned)(end - out);
+static bool full_view(const struct fs_space *s) {
+    return s->view == FS_SHELL || s->view == FS_SERVER;
 }
 
-bool fs_space_init(struct fs_space *s, const char *profile) {
-    *s = (struct fs_space){.whole = !profile};
-    size_t length = profile ? strlen(profile) : 0;
-    if (profile && (!length || length >= FS_PROFILE_MAX)) return false;
+bool fs_space_init(struct fs_space *s, const char *name, bool app) {
+    *s = (struct fs_space){0};
+    if (!name) s->view = FS_SERVER;
+    else if (!app && !strcmp(name, "shell")) s->view = FS_SHELL;
+    else if (!app && !strcmp(name, "browser")) s->view = FS_BROWSER;
+    if (name && !app_id_valid(name)) return false;
     /* fs_space_close releases the tables, including after a failed start. */
     struct fs_pool *pool = vm_cpu_alloc(POOL_PAGES);
     if (!pool) return false;
     s->pool = pool;
     pool->next = pools;
     pools = pool;
-    if (s->whole) return true;
-    strcpy(s->profile, profile);
-    char root[INTERNAL_PATH];
-    /* Each component below /profiles: apps, then apps/<id>. If a full or
-     * failed volume cannot make them, only file operations there fail. */
-    for (unsigned index = 0; index < VOLUMES; ++index) {
-        struct volume *v = &volumes[index];
-        if (!v->mounted) continue;
-        for (char *end = root + profile_root(index, profile, root);; ++end) {
-            if (*end && *end != '/') continue;
-            char saved = *end;
-            *end = 0;
-            int result = in_ram(v) ? ramfs_mkdir(root) : lfs_mkdir(&v->fs, root);
-            *end = saved;
-            if (!saved || (result && result != LFS_ERR_EXIST)) break;
-        }
-    }
-    return true;
+    if (!name) return true;
+    if (app) strcpy(stpcpy(stpcpy(s->data, "/apps/"), name), "/data");
+    else if (!full_view(s)) strcpy(stpcpy(s->data, "/data/"), name);
+    if (s->data[0] && volumes[DATA].mounted) (void)lfs_mkdir(&volumes[DATA].fs, s->data);
+    s->tmp = ramfs_private_root();
+    return s->tmp != 0;
 }
 
 /* A removed or replaced file: littlefs gives its blocks back to the
@@ -390,63 +369,9 @@ static int remove_entry(struct volume *v, const char *path) {
     return err;
 }
 
-/* A directory and everything below it, deepest first: littlefs removes only
- * empty directories, so the directory is read again after each removal. */
-static bool remove_tree(struct volume *v, char path[INTERNAL_PATH]) {
-    size_t root = strlen(path);
-    for (;;) {
-        lfs_dir_t dir;
-        struct lfs_info info;
-        size_t length = strlen(path);
-        int err = lfs_dir_open(&v->fs, &dir, path);
-        if (err) return err == LFS_ERR_NOENT && length == root;
-        bool found = false;
-        while (!found && (err = lfs_dir_read(&v->fs, &dir, &info)) > 0)
-            found = strcmp(info.name, ".") && strcmp(info.name, "..");
-        if (lfs_dir_close(&v->fs, &dir) || err < 0) return false;
-        if (!found) {
-            if (lfs_remove(&v->fs, path)) return false;
-            if (length == root) return true;
-            while (path[length] != '/') --length;
-            path[length] = 0;
-            continue;
-        }
-        size_t name = strlen(info.name);
-        if (length + 1 + name >= INTERNAL_PATH) return false;
-        path[length] = '/';
-        memcpy(path + length + 1, info.name, name + 1);
-        if (info.type == LFS_TYPE_DIR) continue;
-        err = remove_entry(v, path);
-        path[length] = 0;
-        if (err) return false;
-    }
-}
-
-bool fs_profile_remove(const char *profile) {
-    size_t length = strlen(profile);
-    if (!length || length >= FS_PROFILE_MAX) return false;
-    bool removed = true;
-    for (unsigned index = 0; index < VOLUMES; ++index) {
-        char path[INTERNAL_PATH];
-        profile_root(index, profile, path);
-        struct volume *v = &volumes[index];
-        if (!v->mounted) continue;
-        int err = in_ram(v) ? ramfs_remove_tree(path) : remove_tree(v, path) ? 0 : LFS_ERR_IO;
-        if (err && err != LFS_ERR_NOENT) removed = false;
-    }
-    return removed;
-}
-
 bool fs_persistent_ready(void) { return !session_only && volumes[DATA].mounted; }
 
 bool fs_session_only(void) { return session_only; }
-
-bool fs_userdata_remove_tree(const char *path) {
-    char copy[INTERNAL_PATH];
-    if (!fs_userdata() || strlen(path) >= sizeof(copy)) return false;
-    strcpy(copy, path);
-    return remove_tree(&volumes[DATA], copy);
-}
 
 static const char *const setting_paths[FS_SETTING_COUNT] = {
     "/data/settings/wifi", "/data/settings/clock",
@@ -541,6 +466,7 @@ static int close_handle(struct fs_handle *h) {
         struct inode *n = h->object;
         /* A lost inode's littlefs file is already closed. */
         result = n->lost ? USER_EIO : sync_inode(n);
+        if (!n->lost && (h->flags & USER_FILE_WRITE)) userdata_app_changed(n->path);
         if (!--n->refs) {
             int closed = n->lost ? 0 : lfs_file_close(&n->volume->fs, &n->file);
             if (!result) result = closed;
@@ -557,14 +483,15 @@ static int close_handle(struct fs_handle *h) {
     return result;
 }
 
-/* SYS_PATH_LOCK, for SQLite across the pages sharing the browser profile: a
- * /data or /tmp path has at most one holding process, and a lock ends with
+/* SYS_PATH_LOCK, for SQLite across the pages sharing the browser session.
+ * Each path has at most one holding process, and a lock ends with
  * its process. Taking a lock held elsewhere fails with EBUSY. A process holds
  * at most a few, so one cannot take them all. */
 enum { FILE_LOCKS = 32, PROCESS_FILE_LOCKS = 4 };
 
 static struct file_lock {
     const struct fs_space *holder;
+    unsigned root;
     struct volume *volume;
     char path[INTERNAL_PATH];
 } file_locks[FILE_LOCKS];
@@ -574,6 +501,8 @@ void fs_space_close(struct fs_space *s) {
         if (file_locks[i].holder == s) file_locks[i].holder = 0;
     for (unsigned i = 0; i < USER_FILE_HANDLE_MAX; ++i)
         if (s->handles[i].kind) (void)close_handle(&s->handles[i]);
+    ramfs_destroy_root(s->tmp);
+    s->tmp = 0;
     if (s->pool) {
         struct fs_pool **at = &pools;
         while (*at && *at != s->pool) at = &(*at)->next;
@@ -632,26 +561,57 @@ static bool under(const char *path, const char *name, size_t length) {
     return strlen(path) >= length && !memcmp(path, name, length) && (!path[length] || path[length] == '/');
 }
 
-bool fs_volume_path(const char *path) { return under(path, "/data", 5) || under(path, "/tmp", 4); }
+/* Split /apps/<id>[/...] at the project boundary. The suffix includes
+ * its leading slash, or is empty for the project directory itself. */
+static const char *project(const char *path, char id[APP_ID_MAX + 1]) {
+    if (!under(path, "/apps", 5) || !path[5]) return 0;
+    const char *start = path + 6, *end = strchr(start, '/');
+    if (!end) end = start + strlen(start);
+    if ((size_t)(end - start) > APP_ID_MAX) return 0;
+    memcpy(id, start, end - start);
+    id[end - start] = 0;
+    return app_id_valid(id) ? end : 0;
+}
+
+bool fs_volume_path(const char *path) {
+    if (under(path, "/data", 5)) return true;
+    char id[APP_ID_MAX + 1];
+    const char *part = project(path, id);
+    return part && (under(part, "/src", 4) || under(part, "/data", 5));
+}
+
+/* Shell can work with any file on the data partition, including a
+ * project's program and launcher. Keep FTP writes out of executable paths. */
+static bool can_change(const struct fs_space *s, const char *path) {
+    if (s->view == FS_SHELL) return true;
+    if (s->view != FS_SERVER) return false;
+    char id[APP_ID_MAX + 1];
+    const char *part = project(path, id);
+    return part && *part && strchr(part + 1, '/') && fs_volume_path(path);
+}
+
+/* Zero is the browser's session root. Each /tmp is a separate tree, so
+ * no path from another process or the file server can ever reach it. */
+static unsigned ram_root(const struct fs_space *s, const char *path) {
+    return under(path, "/tmp", 4) ? s->tmp : 0;
+}
 
 static struct volume *volume_for(struct fs_space *s, const char *path,
                                  char relative[INTERNAL_PATH]) {
-    if (!s->profile[0] && !s->whole) return 0;
-    if (under(path, "/apps", 5) && fs_userdata())
-        return userdata_app_path(path, relative) ? &volumes[DATA] : 0;
-    unsigned index, skip;
     if (under(path, "/data", 5)) {
-        index = DATA;
-        skip = 5;
-    } else if (under(path, "/tmp", 4)) {
-        index = TEMP;
-        skip = 4;
-    } else return 0;
-    if (s->whole) strcpy(relative, index == DATA ? "/data" : "");
-    else profile_root(index, s->profile, relative);
-    strcpy(relative + strlen(relative), path + skip);
-    if (!relative[0]) strcpy(relative, "/"); /* a volume's root */
-    return &volumes[index];
+        if (full_view(s)) strcpy(relative, path);
+        else strcpy(stpcpy(relative, s->data), path + 5);
+        return &volumes[DATA];
+    }
+    if (full_view(s) && under(path, "/apps", 5)) {
+        strcpy(relative, path);
+        return &volumes[DATA];
+    }
+    unsigned skip = s->tmp && under(path, "/tmp", 4) ? 4 :
+                    s->view == FS_BROWSER && under(path, "/session", 8) ? 8 : 0;
+    if (!skip) return 0;
+    strcpy(relative, path[skip] ? path + skip : "/");
+    return &volumes[TEMP];
 }
 
 static struct inode *open_inode(struct fs_space *s, struct volume *v, const char *relative) {
@@ -677,7 +637,7 @@ static bool reopen(struct volume *v, struct inode *n, const char *relative) {
  * writes and reopens the other processes' files, which would otherwise each
  * keep a whole old copy, and taking reopens the taker's file if another
  * process committed to it since, for all its descriptors. On the temporary
- * volume every process shares one node, the browser's database included. */
+ * volume, a node is shared only within its own RAM directory tree. */
 static int32_t file_lock(struct fs_space *s, const char *path, uint32_t take) {
     if (take > 1) return USER_EINVAL;
     char relative[INTERNAL_PATH];
@@ -692,7 +652,7 @@ static int32_t file_lock(struct fs_space *s, const char *path, uint32_t take) {
             continue;
         }
         held += l->holder == s;
-        if (l->volume != v || strcmp(l->path, relative)) continue;
+        if (l->volume != v || l->root != ram_root(s, path) || strcmp(l->path, relative)) continue;
         if (l->holder != s) return take ? USER_EBUSY : USER_EINVAL;
         if (take) return 0;
         l->holder = 0;
@@ -713,6 +673,7 @@ static int32_t file_lock(struct fs_space *s, const char *path, uint32_t take) {
     struct inode *n = in_ram(v) ? 0 : open_inode(s, v, relative);
     if (n && (n->file.flags & LFS_F_DUSTY) && !reopen(v, n, relative)) return USER_EIO;
     unused->holder = s;
+    unused->root = ram_root(s, path);
     unused->volume = v;
     strcpy(unused->path, relative);
     return 0;
@@ -720,10 +681,10 @@ static int32_t file_lock(struct fs_space *s, const char *path, uint32_t take) {
 
 /* Firmware, network provisioning and board calibration are kernel-only.
  * These bundle pages are supervisor mappings; hide all corresponding paths
- * from file opens, stat and directory enumeration as well, but for Filer,
+ * from file opens, stat and directory enumeration as well, but for Shell,
  * whose reads the kernel copies like any other. */
 static bool private_resource(const struct fs_space *s, const char *path) {
-    if (s->whole) return false;
+    if (full_view(s)) return false;
     size_t n = strlen(path);
     return !strcmp(path, "/system") || (n >= 8 && !memcmp(path, "/system/", 8)) ||
            !strcmp(path, "/firmware") || (n >= 10 && !memcmp(path, "/firmware/", 10));
@@ -750,7 +711,7 @@ static int path_info(struct fs_space *s, const char *path, struct user_path_info
     struct volume *v = volume_for(s, path, relative);
     if (v && in_ram(v)) {
         struct ramfs_entry entry;
-        int err = ramfs_stat(relative, &entry);
+        int err = ramfs_stat(ram_root(s, path), relative, &entry);
         if (err) return err;
         *info = (struct user_path_info){
             entry.type == RAMFS_DIR ? USER_PATH_DIRECTORY : USER_PATH_FILE, entry.size};
@@ -820,7 +781,7 @@ static int open_file(struct fs_space *s, const char *path, unsigned flags) {
             while (i < USER_FILE_HANDLE_MAX && s->pool->directories[i].used) ++i;
             if (i == USER_FILE_HANDLE_MAX) return USER_EMFILE;
             struct directory *dir = &s->pool->directories[i];
-            int err = in_ram(v) ? ramfs_open_dir(relative, &dir->node)
+            int err = in_ram(v) ? ramfs_open_dir(ram_root(s, path), relative, &dir->node)
                                 : lfs_dir_open(&v->fs, &dir->dir, relative);
             if (err) return err;
             dir->position = 0;
@@ -831,7 +792,7 @@ static int open_file(struct fs_space *s, const char *path, unsigned flags) {
             strcpy(h->path, path);
         } else if (in_ram(v)) {
             unsigned node;
-            int err = ramfs_open(relative,
+            int err = ramfs_open(ram_root(s, path), relative,
                                  ((flags & USER_FILE_CREATE) ? RAMFS_CREATE : 0) |
                                      ((flags & USER_FILE_EXCLUSIVE) ? RAMFS_EXCLUSIVE : 0) |
                                      ((flags & USER_FILE_TRUNCATE) ? RAMFS_TRUNCATE : 0),
@@ -876,7 +837,7 @@ static int open_file(struct fs_space *s, const char *path, unsigned flags) {
                 if (!cache) return USER_ENOMEM;
                 *n = (struct inode){.volume = v, .cache = cache};
                 n->config.buffer = n->cache;
-                int options = (fs_volume_path(path) ? LFS_O_RDWR : LFS_O_RDONLY) |
+                int options = (fs_volume_path(path) || can_change(s, path) ? LFS_O_RDWR : LFS_O_RDONLY) |
                               ((flags & USER_FILE_CREATE) ? LFS_O_CREAT : 0) |
                               ((flags & USER_FILE_EXCLUSIVE) ? LFS_O_EXCL : 0) |
                               ((flags & USER_FILE_TRUNCATE) ? LFS_O_TRUNC : 0);
@@ -944,14 +905,6 @@ static int read_directory(const struct fs_space *s, struct fs_handle *h,
     }
     if (h->kind == DISK_DIR) {
         struct directory *dir = h->object;
-        if (!strcmp(h->path, "/apps")) {
-            const struct app *records[2 * APP_LIMIT];
-            unsigned count = apps_records(records, 2 * APP_LIMIT);
-            if (h->position >= count) return 0;
-            *entry = (struct user_file_entry){USER_PATH_DIRECTORY, 0, {0}};
-            strcpy(entry->name, records[h->position++]->id);
-            return 1;
-        }
         struct lfs_info info;
         int err;
         /* littlefs lists a directory itself and its parent, which no SOS2
@@ -968,10 +921,13 @@ static int read_directory(const struct fs_space *s, struct fs_handle *h,
     }
     if (h->kind != RESOURCE_DIR) return USER_ENOTDIR;
     bool root = !strcmp(h->path, "/");
-    unsigned mounts = fs_userdata() ? 3 : 2;
+    const char *names[3] = {"data"};
+    unsigned mounts = 1;
+    if (s->tmp) names[mounts++] = "tmp";
+    if (full_view(s)) names[mounts++] = "apps";
+    else if (s->view == FS_BROWSER) names[mounts++] = "session";
     if (root && h->position < mounts) {
         *entry = (struct user_file_entry){USER_PATH_DIRECTORY, 0, {0}};
-        static const char *const names[] = {"data", "tmp", "apps"};
         strcpy(entry->name, names[h->position++]);
         return 1;
     }
@@ -979,7 +935,7 @@ static int read_directory(const struct fs_space *s, struct fs_handle *h,
         unsigned index = h->position++ - (root ? mounts : 0);
         if (!child_name(s, h->path, index, entry)) continue;
         if (root && (!strcmp(entry->name, "data") || !strcmp(entry->name, "tmp") ||
-                     (mounts == 3 && !strcmp(entry->name, "apps")))) continue;
+                     !strcmp(entry->name, "apps") || !strcmp(entry->name, "session"))) continue;
         bool duplicate = false;
         for (unsigned i = 0; i < index; ++i) {
             struct user_file_entry before;
@@ -999,15 +955,20 @@ static int path_operation(struct fs_space *s, uint32_t number, const char *path,
     struct volume *v = volume_for(s, path, relative);
     if (!v) return USER_EROFS;
     if (!v->mounted) return USER_ENODEV;
-    if (!strcmp(path, "/data") || !strcmp(path, "/tmp")) return USER_EBUSY;
-    if (in_ram(v) && number != SYS_PATH_RENAME)
-        return number == SYS_PATH_MKDIR ? ramfs_mkdir(relative) : ramfs_remove(relative);
+    if (!strcmp(path, "/data") || !strcmp(path, "/apps") || (in_ram(v) && !strcmp(relative, "/"))) return USER_EBUSY;
+    if (in_ram(v) && number != SYS_PATH_RENAME) {
+        unsigned root = ram_root(s, path);
+        return number == SYS_PATH_MKDIR ? ramfs_mkdir(root, relative) : ramfs_remove(root, relative);
+    }
     if (number == SYS_PATH_MKDIR) return lfs_mkdir(&v->fs, relative);
     if (number == SYS_PATH_REMOVE) return remove_entry(v, relative);
     struct volume *new_volume = volume_for(s, other, new_relative);
     if (new_volume != v) return USER_EXDEV;
-    if (!strcmp(other, "/data") || !strcmp(other, "/tmp")) return USER_EBUSY;
-    if (in_ram(v)) return ramfs_rename(relative, new_relative);
+    if (in_ram(v)) {
+        if (ram_root(s, path) != ram_root(s, other)) return USER_EXDEV;
+        return ramfs_rename(ram_root(s, path), relative, new_relative);
+    }
+    if (!strcmp(other, "/data") || !strcmp(other, "/apps")) return USER_EBUSY;
     /* Update every open inode name only after a successful atomic rename. */
     size_t old_length = strlen(relative), new_length = strlen(new_relative);
     /* littlefs would detach a directory moved below itself, losing the whole
@@ -1080,7 +1041,8 @@ static int32_t call(struct fs_space *s, struct vm_space *vm, uint32_t number, us
         if (under(path, "/apps", 5) &&
             ((number == SYS_FILE_OPEN && (c & ~(USER_FILE_READ | USER_FILE_DIRECTORY))) ||
              number == SYS_PATH_MKDIR || number == SYS_PATH_REMOVE ||
-             number == SYS_PATH_RENAME || number == SYS_PATH_LOCK)) return USER_EROFS;
+             number == SYS_PATH_RENAME || number == SYS_PATH_LOCK) &&
+            !can_change(s, path)) return USER_EROFS;
         if (number == SYS_FILE_OPEN) return open_file(s, path, (uint32_t)c);
         if (number == SYS_PATH_LOCK) return file_lock(s, path, (uint32_t)c);
         if (number == SYS_PATH_INFO) {
@@ -1107,16 +1069,22 @@ static int32_t call(struct fs_space *s, struct vm_space *vm, uint32_t number, us
                 if ((uint32_t)used > volume->fs.block_count) return USER_EIO;
                 info.blocks = volume->fs.block_count;
                 info.free_blocks = info.blocks - used;
-                info.read_only = !fs_volume_path(path);
+                info.read_only = !fs_volume_path(path) && !can_change(s, path);
             }
             return copy_out(vm, c, &info, sizeof(info)) ? 0 : USER_EFAULT;
         }
         if (number == SYS_PATH_RENAME) {
             err = path_from_user(vm, other, c, (uint32_t)d);
             if (err) return err;
-            if (under(other, "/apps", 5)) return USER_EROFS;
+            if (under(other, "/apps", 5) && !can_change(s, other))
+                return USER_EROFS;
         }
-        return path_operation(s, number, path, other);
+        err = path_operation(s, number, path, other);
+        if (!err && full_view(s)) {
+            userdata_app_changed(path);
+            if (number == SYS_PATH_RENAME) userdata_app_changed(other);
+        }
+        return err;
     }
     if (!a || a > USER_FILE_HANDLE_MAX || !s->handles[a - 1].kind) return USER_EBADF;
     struct fs_handle *h = &s->handles[a - 1];
@@ -1188,7 +1156,11 @@ static int32_t call(struct fs_space *s, struct vm_space *vm, uint32_t number, us
             if (b > (ram ? RAMFS_FILE_MAX : n->volume->fs.file_max)) return USER_EFBIG;
             if (ram) return ramfs_truncate(n->node, (uint32_t)b);
             return lfs_file_truncate(&n->volume->fs, &n->file, (lfs_off_t)b);
-        case SYS_FILE_SYNC: return n && !ram ? sync_inode(n) : 0;
+        case SYS_FILE_SYNC:
+            if (!n || ram) return 0;
+            err = sync_inode(n);
+            if (!err && (h->flags & USER_FILE_WRITE)) userdata_app_changed(n->path);
+            return err;
         default: return USER_ENOSYS;
     }
 }

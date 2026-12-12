@@ -1,6 +1,6 @@
 #ifndef SOS2_RUNTIME_LIBRARY_H
 #define SOS2_RUNTIME_LIBRARY_H
-/* The header that starts the system's GL library, /lib/sos2-gles
+/* The header that starts the system's GL library, /lib/gles
  * (sdk/gles/library.c), which the kernel maps into every program and names
  * in the start block (include/user_abi.h): the library's entry point. The SDK's runtime copies its
  * thread-local template into each thread (threads.c), and libgles

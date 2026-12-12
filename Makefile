@@ -58,7 +58,7 @@ export GTA7LITE_STOCK GTA7LITE_TOUCH_FIRMWARE GTA7LITE_WIFI_FIRMWARE
 KERNEL = $(if $(filter x86,$(1)),build/pc-x86/kernel.elf,build/resources-$(1)/kernel.$(if $(filter x64,$(1)),elf,img))
 PROJECT = $(PYTHON) tools/project.py
 
-.PHONY: all help fetch sdk-fetch sdk apps engine run redmi2 nexus5 gta7lite x64 x86 x64-run x86-run publish publish-apps wpt-fetch wpt clean
+.PHONY: all help fetch sdk-fetch sdk engine run redmi2 nexus5 gta7lite x64 x86 x64-run x86-run publish wpt-fetch wpt clean
 
 all: $(call KERNEL,$(ARCH)) build/host/mkfs build/host/fs-image
 
@@ -79,9 +79,6 @@ fetch:
 sdk:
 	$(PYTHON) tools/build_native_runtime.py c-sdk -j $(JOBS)
 
-apps: sdk
-	$(PYTHON) tools/build_native_apps.py
-
 engine: sdk
 	$(PYTHON) tools/build_native_runtime.py libstdcxx -j $(JOBS)
 	$(PYTHON) tools/build_native_runtime.py icu -j $(JOBS)
@@ -90,18 +87,6 @@ engine: sdk
 
 run: all
 	$(PROJECT) run --engine "$(ENGINE)" --storage "$(STORAGE)" -- $(RUN_ARGS)
-
-# On the first development RAM boot, supply the sample catalog. Later boots
-# use the developer's built packages, including separately updated entries.
-ifeq ($(STORAGE),ram)
-ifeq ($(ENGINE),build/native-webkit-$(ARCH)/native-web.bundle)
-ifneq ($(ARCH),x86)
-run: build/apps-$(ARCH)/index.txt
-build/apps-$(ARCH)/index.txt:
-	$(MAKE) apps ARCH=$(ARCH)
-endif
-endif
-endif
 
 redmi2: build/redmi2-protected-arm32/kernel.img build/redmi2/boot.dtb build/host/mkfs
 	$(PROJECT) redmi2 --engine "$(ENGINE)" --storage "$(STORAGE)"
@@ -130,9 +115,6 @@ x86-run:
 
 publish:
 	$(PROJECT) publish
-
-publish-apps: apps
-	$(PYTHON) tools/publish_pages.py --apps $(ARCH)
 
 wpt-fetch:
 	$(PYTHON) tools/wpt.py fetch

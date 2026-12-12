@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the system's GL library, /lib/sos2-gles, and the SDK's libgles,
+"""Build the system's GL library, /lib/gles, and the SDK's libgles,
 which programs link to use it (sdk/gles). tools/build_native_webkit.py runs
 it after Mesa (tools/build_native_mesa.py), whose archives it links.
 

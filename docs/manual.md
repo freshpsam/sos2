@@ -14,7 +14,8 @@ normally uses. The header stays the reference for structure layouts;
     [Surface and events](#surface-and-events) · [Audio](#audio) · [GPU](#gpu) ·
     [System programs](#system-programs)
 - [Part 2: writing an app](#part-2-writing-an-app)
-  - [An app's files](#an-apps-files) · [Building and installing](#building-and-installing) ·
+  - [Shell](#shell) · [An app's files](#an-apps-files) ·
+    [Building and installing](#building-and-installing) ·
     [How an app runs](#how-an-app-runs) · [A first app](#a-first-app)
   - [`<sos2.h>`](#sos2h) · [`<sos2/graphics.h>`](#sos2graphicsh) ·
     [`<sos2/terminal.h>`](#sos2terminalh) · [`<sos2/gles.h>`](#sos2glesh) ·
@@ -39,7 +40,7 @@ x86, 64 on arm64 and x64). `sdk/runtime/syscall.h` has the inline `call4`.
 - A result from -4095 to -1 is an error (below); anything else is a value
   or an address. An address may read as negative on x86, so a result that
   may be one is tested as `(unsigned)result >= (unsigned)-4095`.
-- There are 58 calls, numbered 0 to 57 without gaps. Any other number
+- There are 59 calls, numbered 0 to 58 without gaps. Any other number
   returns `USER_ENOSYS`.
 - The kernel checks every pointer: a bad one returns `USER_EFAULT`, never a
   fault. A structure's size is never passed beside it: `USER_ABI_VERSION`
@@ -59,7 +60,7 @@ One scheme names everything that crosses to the kernel:
   reads or sets that noun. The objects are PROCESS, CLOCK, RANDOM, THREAD,
   MEMORY, FILE (a handle), PATH (a name), VOLUME, NET, SURFACE, EVENT,
   HAPTIC, CLIPBOARD, GAMEPAD, AUDIO, GPU, UPDATE and BROWSER. `SYS_GPU` and
-  `SYS_UPDATE`, which Mesa and the updater alone call, take their verb as a
+  `SYS_UPDATE`, which Mesa and Update alone call, take their verb as a
   first argument, an operation.
 - What streams is opened, closed, read and written: OPEN, CLOSE, READ and
   WRITE mean the same for files, connections, events and sound.
@@ -130,7 +131,7 @@ struct user_start {
   CPU, else one fewer than the CPUs running, since CPU 0 keeps to the
   kernel's services. `counter_frequency` is that of the TSC shifted right
   by `USER_COUNTER_SHIFT`.
-- Every process also maps the system's GL library, `/lib/sos2-gles`, at
+- Every process also maps the system's GL library, `/lib/gles`, at
   `USER_LIBRARY_BASE`, and `library` points to its header there; a program
   that links [`libgles`](#sos2glesh) starts it, others never run it. Its
   code is shared with every other process; its data is the process's own.
@@ -249,9 +250,11 @@ trailing `/`), 1 to 127 bytes (`USER_PATH_MAX`). Anything else is
 
 | Path | |
 | --- | --- |
-| `/data` | The process's own files, on the data volume. Filer sees app profiles at `/data/profiles/apps/<id>` and the shared browser profile at `/data/profiles/browser`. |
-| `/tmp` | The same profile on the RAM volume, emptied at boot. |
-| `/bin`, `/apps`, `/lib`, `/fonts`, `/certs` | Read-only system resources and, under `/apps`, the active installations on userdata. |
+| `/bin`, `/lib`, `/fonts`, `/certs` | Read-only system programs and resources. |
+| `/data` | Persistent files. Each program sees its own directory. Shell sees `/data/browser`, `/data/update`, `/data/shell` and the OS settings in `/data/settings`. |
+| `/apps/<id>` | Shell and the file server see the project's `bin`, `src` and `data`. A running app sees its own `data` as `/data`. |
+| `/tmp` | A private RAM directory for this process, including each individual browser tab. It disappears on exit. No global path leads to it. |
+| `/session` | The browser alone sees the live site-storage database and session state shared by pages in RAM. |
 
 A process has 64 handles (`USER_FILE_HANDLE_MAX`), numbered from 1, for
 files and directories together. A file on persistent SOS2 userdata holds
@@ -297,11 +300,11 @@ Each read or write supplies its own offset.
   or `/tmp` itself (`USER_EBUSY`).
 - In `/tmp` a removed or replaced file stays readable through its open
   handles; in `/data` they then fail with `USER_EIO`.
-- **`SYS_PATH_LOCK`** takes (1) or releases (0) a lock on a `/data` or
-  `/tmp` path against other processes: `USER_EBUSY` while another holds
+- **`SYS_PATH_LOCK`** takes (1) or releases (0) a lock on a writable path.
+  The kernel returns `USER_EBUSY` while another process holds
   it, `USER_EAGAIN` beyond four locks a process. Releasing commits the
-  holder's writes; taking shows it what others wrote. It matters only where
-  processes share a profile, as web pages do.
+  holder's writes. Taking the lock shows what others wrote. This lets web
+  pages coordinate changes to the same database under `/session`.
 - **`SYS_VOLUME_INFO`** fills `block_size`, `blocks`, `free_blocks`,
   `name_max` and `read_only` for the volume a path is on.
 
@@ -492,10 +495,8 @@ Mesa, in the system's GL library, which programs use through
 | 51 | `SYS_BROWSER_OPEN` | `struct user_browser_command *` | 0 |
 | 52 | `SYS_BROWSER_NOTICE` | text, length | 0 |
 
-- **`SYS_UPDATE`** installs system updates and app packages, lists and
-  removes apps, and restarts the device. Only the system's updater may call
-  it; any other process gets `USER_ENOSYS`. Its operations are in
-  `include/user_abi.h`.
+- **`SYS_UPDATE`** installs system updates and restarts the device.
+  Only Update can use it. See `include/user_abi.h` for its operations.
 - **`SYS_BROWSER_COMMAND`** hands a web page what the desktop asked of it:
   `USER_BROWSER_NAVIGATE` with an address. A command event says when one
   waits. **`SYS_BROWSER_STATE`** tells the desktop the page's address and
@@ -510,75 +511,118 @@ Mesa, in the system's GL library, which programs use through
 
 # Part 2: writing an app
 
-A native app is a C program built with the SOS2 SDK: Newlib's C library, a
-POSIX subset over the calls above (`libsos2.a`), and a few SOS2 headers. It
-owns the surface below the top bar, reads events, and keeps its files in
-its own `/data`.
+Write an app in C or [Rabbit](rabbit.md). Each app owns the surface below
+the top bar, reads events and keeps its files in its own `/data`.
+
+## Shell
+
+Open **SHELL** beside **UPDATE**. Shell works without an app installation
+or a data disk. It starts in `/data/shell` and can access all persistent files,
+including app projects and system settings. A RAM session loses changes at
+reboot. Use the on-screen or hardware keyboard to enter commands. Put
+quotes around a path with spaces, as in `mkdir "my project"`.
+
+| Command | What it does |
+| --- | --- |
+| `pwd`, `cd [DIR]` | Show or change the current folder. `cd` alone returns to `/data/shell`. |
+| `ls [DIR]` | List names and sizes in a folder. |
+| `mkdir DIR`, `rmdir DIR` | Create a folder or remove an empty folder. Removing the current folder returns you to its parent. |
+| `df [PATH]` | Show free and total space on the volume containing a file or folder. The default is the current folder. At the root, `df` measures the data volume. |
+| `edit FILE` | Open a text file up to 32 KiB. If the file is missing, Shell creates it immediately. |
+| `rm FILE` | Remove a file. |
+| `cp FROM TO`, `mv FROM TO` | Copy a file, or move a file or folder within a volume. Choose an unused destination name. Shell follows the current folder if you move it. |
+| `new hello` | Create `/apps/hello` with the project folders and `src/app.json`. Existing projects are left alone. |
+| `build hello` | Build the project and enable its dock icon, or replace the previous build. |
+| `delete hello` | Erase the whole project, including source files and saved data. |
+| `rabbit` | Start the [Rabbit interpreter](rabbit.md) in this folder. Type `:quit` to return to Shell. |
+| `help`, `quit` | List commands or close Shell. |
+
+In the editor, type text directly. Tap **SAVE** to write the file or
+**QUIT** to return to Shell. If you have unsaved changes, tap
+**QUIT** twice to discard them. Use the arrow keys to move the cursor.
+In a long directory listing, press Enter at the paging prompt for more
+or `q` to stop.
 
 ## An app's files
 
-An app is a directory `apps/<id>/` containing `app.json` and the program's
-C sources. The id, 1 to 15 lowercase letters, digits and hyphens, also names
-its profile. The SDK compiles every `*.c` in the directory and its
-subdirectories with `-Wall -Wextra -Werror` and links the drawing library.
+The directory name under `/apps` is the app ID. Use 1–15 lowercase letters,
+digits or hyphens. The ID stays the same when you change the display name.
 
-The name and icon go together in `app.json`. This example draws a green cross.
+| Folder | Contents |
+| --- | --- |
+| `/apps/hello/src` | `app.json` and the editable source files |
+| `/apps/hello/bin` | Empty until built. Contains two ordinary files, `program` and `launcher`. Shell can copy, move or remove either one and edit the launcher as text. |
+| `/apps/hello/data` | The app's persistent files, available to the running app as `/data`. If the folder is missing, the next launch creates an empty one. |
 
-```json
-{
-  "name": "Example",
-  "icon": {
-    "colors": {"g": "61e0bd"},
-    "rows": [
-      ".g.",
-      "ggg",
-      ".g."
-    ]
-  }
-}
-```
-
-- `name` is the label under the icon, 1 to 12 printable ASCII characters.
-- `icon.colors` maps single characters to six-digit `RRGGBB` colours.
-  The dot (`.`) is reserved for transparent pixels.
-- `icon.rows` is a square of those characters, one string per row. Its side
-  must divide 48. The SDK scales it to 48 × 48 pixels.
-- Optionally add `"libraries": ["terminal"]` alongside `name` and `icon`.
-  The list can include `terminal` (the [terminal](#sos2terminalh)), `gles`
-  ([OpenGL ES](#sos2glesh)), `mbedtls`, `mbedx509`, `mbedcrypto`, or any
-  other library in the SDK's `lib`.
+Each launch gets a fresh `/tmp`. Its contents are private to that process,
+even while the app is in the background.
 
 ## Building and installing
 
-```sh
-make sdk-fetch ARCH=arm32                    # once for the target SDK
-make apps ARCH=arm32 APP=calculator          # one package and its local catalog entry
-make apps ARCH=arm32                         # all directories under apps/
-make run ARCH=arm32 APP=calculator           # preview the package in QEMU's RAM desktop
-make publish-apps ARCH=arm32 APP=calculator  # release this app to the device updater
+Create an empty project in Shell. Choose `main.c` for C or `main.ra` for
+[Rabbit](rabbit.md). Each project needs exactly one of these files in `src`.
+Both languages start at `main()`.
+
+For a C app, enter these commands.
+
+```text
+new hello
+cd /apps/hello/src
+edit main.c
 ```
 
-- After `make sdk-fetch` or `make fetch`, `make apps` prepares the C SDK and compiles the
-  app's sources. An app that uses an optional library, such as GLES or mbedTLS,
-  needs that library in the target SDK. QEMU preview also needs an existing
-  system bundle from `make engine`.
-- The output is `build/apps-<arch>/<id>.sos2app`. Under `/apps/<id>/`, both
-  installations and RAM previews split the package into two read-only files.
-  `launcher` holds the 512-byte header (including the name) and the icon.
-  `program` holds the ELF executable. `index.txt` records the package size and SHA-256.
-  `APP=id` updates one entry. Omitting it builds the entire catalog from `apps/`.
-- In a RAM preview the launcher reads local packages from a temporary initrd.
-  Persistent QEMU and installed devices use **Updater → Check for updates → Install**.
-  Updater checks the app catalog even when the device has no published system update.
-  A matching package appears in the dock immediately. **Remove** deletes its profile.
-- Use `arm32` for the Nexus 5 and Redmi 2, `arm64` for the Galaxy Tab A7 Lite,
-  `x64` for a UEFI PC, and `x86` for v86. Publishing one app merges it into
-  its live architecture catalog and preserves the device images. Publishing
-  the full catalog also removes packages whose sources were deleted. System
-  releases use `make publish` and preserve the published apps.
-- The installed dock holds ten apps. The catalog can list more within its
-  8 KiB text limit. An installed app built for a different `USER_ABI_VERSION`
-  stays in Updater until a compatible version is installed.
+Type the following in the editor.
+
+```c
+#include <sos2/terminal.h>
+
+int main(void) {
+    term_start();
+    term_print("Hello, SOS2!\n");
+    term_getchar();
+    return 0;
+}
+```
+
+Tap **SAVE**, then **QUIT**. Run `build hello`, press **Home** and tap
+**hello** on the dock. Every project appears,
+including ones with only source files or a broken build. A muted icon
+does nothing when tapped. The dock shows ten apps per page.
+Tap `<` or `>` at either end of the row to turn pages.
+
+Changes to `src` leave the previous build usable. Shell can also change
+`bin` directly. For example, `mv /apps/hello/bin/program /data/shell/backup`
+disables **hello**. Moving it back restores the launch action. A running
+app keeps its current program until it closes.
+
+To remove only the build, run `rm /apps/hello/bin/program` and
+`rm /apps/hello/bin/launcher`. The project stays on the dock.
+**`delete hello` also erases all source files and saved data.**
+
+Shell creates this `src/app.json` for the project.
+
+```json
+{
+  "name": "hello",
+  "icon": "h"
+}
+```
+
+Use a display name of 1–12 printable ASCII characters and a single visible
+ASCII character for the icon. The manifest accepts only these two fields
+and fits in 1 KiB.
+
+For C, TinyCC compiles `main.c` and all other `.c` files directly in `src`.
+Include local headers with `#include "name.h"`. The build links the device's
+startup code, terminal, graphics, SOS2 interface and a subset of Newlib.
+The compiler reads system headers from `/lib/tcc`. See
+`tools/build_native_shell.py` for the on-device exports.
+
+For Rabbit, run `new greet`, then `edit /apps/greet/src/main.ra`.
+Enter `func main() { print("Hello"); }`, tap **SAVE** and **QUIT**, then
+run `build greet`. Shell checks the script and packages it and its imports
+with the interpreter. Rebuild after changing any module. To try the source
+directly, use `cd /apps/greet/src`, `rabbit` and `:run main`.
 
 ## How an app runs
 
@@ -630,9 +674,6 @@ int main(void) {
     }
 }
 ```
-
-`apps/calculator` is a complete example of this pattern. `apps/rabbit`
-shows how to use the terminal library.
 
 ## `<sos2.h>`
 
@@ -694,7 +735,7 @@ an app draws itself: the buffer is plain memory.
 
 The `terminal` library (`sdk/terminal`, `libterminal.a`) turns the surface
 into a text terminal of 12 × 18 pixel cells, 24 rows, in 16 colours, with
-the keyboard and the pointer. Rabbit and Filer are built on it. Files,
+the keyboard and the pointer. Rabbit and Shell use it. Files,
 connections and time stay the C library's and `<sos2.h>`'s.
 
 | Group | Functions |
@@ -708,9 +749,10 @@ connections and time stay the C library's and `<sos2.h>`'s.
 
 ## `<sos2/gles.h>`
 
-OpenGL ES and EGL 1.5 from the system's GL library, Mesa's
-([GPU](gpu.md#the-gl-library)), with `"libraries": ["gles"]`: the Adreno on
-the phones (OpenGL ES 3.0), elsewhere softpipe on the CPU (OpenGL ES 3.1).
+Programs built with the full host SDK can link `libgles` for OpenGL ES
+and EGL 1.5 from [Mesa](gpu.md#the-gl-library). Phones use Adreno
+(OpenGL ES 3.0). Other devices use softpipe on the CPU (OpenGL ES 3.1).
+Shell's compact C runtime uses `<sos2/graphics.h>` for drawing.
 The header brings in Khronos's `<EGL/egl.h>`, `<EGL/eglext.h>` and
 `<GLES3/gl32.h>`; every EGL 1.5 and OpenGL ES 3.2 function links, and
 `eglGetProcAddress` gives the extensions'. A function the context's version
@@ -740,7 +782,7 @@ current, as EGL has it. Softpipe interprets shaders: see
 
 ## `<sos2/system.h>`
 
-What the engine, the updater and libraries such as Mesa (through the GL
+What the engine, Update and libraries such as Mesa (through the GL
 library's imports) and SQLite use beneath the C library. An app has no use
 for it unless it brings such a library. Its functions follow `<sos2.h>`'s
 rules.
@@ -756,7 +798,7 @@ rules.
 | `int sos2_path_lock(const char *path, int locked)` | [`SYS_PATH_LOCK`](#files). |
 | `int sos2_path_absolute(const char *path, char out[USER_PATH_MAX + 1])` | A path made absolute and canonical, as the C library does before every file call. |
 | `int sos2_gpu(unsigned operation, uintptr_t argument)` | [`SYS_GPU`](#gpu). |
-| `int sos2_update(unsigned operation, void *data, uint32_t size)` | [`SYS_UPDATE`](#system-programs), the updater's. |
+| `int sos2_update(unsigned operation, void *data, uint32_t size)` | [`SYS_UPDATE`](#system-programs), available only to Update. |
 | `int sos2_browser_command(struct user_browser_command *)`, `int sos2_browser_state(const struct user_browser_state *)`, `int sos2_browser_open(const struct user_browser_command *)`, `int sos2_browser_notice(const char *, size_t)` | The engine's, [above](#system-programs); an app gets no commands and keeps its name for a title, but may open pages and show notices. |
 | `int sos2_clipboard_write(const char *text, size_t length)`, `int sos2_clipboard_read(char *buffer, size_t size)` | The system's clipboard, [`SYS_CLIPBOARD_WRITE` and `SYS_CLIPBOARD_READ`](#surface-and-events). |
 | `int sos2_gamepad_read(struct user_gamepad *pads, unsigned count)` | The USB gamepads, [`SYS_GAMEPAD_READ`](#surface-and-events). |
@@ -784,8 +826,8 @@ system's GL library is the one shared library, and `libgles` reaches it.
 | Other | `getentropy` (256 bytes a call), `sysconf` (page size, CPUs, open files, threads, memory), `getpid`, `poll`, `isatty`, `abort`, `exit` and `atexit` | `poll` reports every open descriptor ready and otherwise only sleeps. `syslog` discards. `getuid` and its kin return 0. |
 
 C++ (libstdc++ with exceptions, threads and thread-local storage) is part
-of the SDK, through `sdk/sos2-<arch>.cmake`, and the engine uses it; the
-app builder compiles C sources only.
+of the SDK, through `sdk/sos2-<arch>.cmake`, and the engine uses it.
+Shell's TinyCC compiler accepts C.
 
 ## Limits
 
@@ -794,7 +836,7 @@ app builder compiles C sources only.
 | App id / name | 15 / 12 characters |
 | Icon | 48 × 48 |
 | Package | Up to 2,147,483,647 bytes on provisioned userdata, within available space |
-| Apps in the dock | 10 |
+| Apps in the dock | Ten per page. Use `<` and `>` to see more projects. |
 | Surface | 640-1152 × 432 pixels; 218 rows above the touch keyboard |
 | Rectangles a frame | 12 |
 | Queued events | 128 |

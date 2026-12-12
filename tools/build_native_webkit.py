@@ -137,12 +137,12 @@ def pack_web():
     executable=BASE/'sos2-browser.elf'
     subprocess.run([arch.tool('strip'),'--strip-unneeded','-o',str(executable),str(linked)],check=True)
     # Web documents and assets live on the private writable disk, never here.
-    files={'/bin/sos2-browser':executable,'/lib/sos2-gles':gles.STRIPPED,'/fonts/LICENSE':fonts/'LICENSE'}
+    files={'/bin/browser':executable,'/lib/gles':gles.STRIPPED,'/fonts/LICENSE':fonts/'LICENSE'}
     roots=ROOT/'third_party/ca-certificates/mozilla.pem'
     if digest(roots)!='427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285':raise RuntimeError('Unexpected Mozilla trust bundle digest')
     # Web content and runtime configuration cannot change trust anchors. The
     # roots go as their DER certificates, back to back, each a SEQUENCE with
-    # a two-byte length: every page and the updater parse them at start, and
+    # a two-byte length: every page and Update parse them at start, and
     # PEM's base64 cost the phones tens of milliseconds a page.
     der=b''.join(base64.b64decode(block) for block in
                  re.findall(rb'-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----',roots.read_bytes(),re.S))

@@ -610,14 +610,14 @@ private:
     RowList m_list;
 };
 
-// What a folder holds, as Filer (programs/filer) lists it.
+// One entry in the file picker.
 struct FolderEntry {
     String name;
     bool folder = false;
     uint64_t size = 0;
 };
 
-// A file's size as Filer shows it.
+// Keep the size column narrow enough for phone displays.
 String sizeText(uint64_t size) {
     if (size < 10000) return String::number(size);
     if (size < 10 << 20) return makeString((size + 1023) >> 10, " KiB"_s);
@@ -660,7 +660,7 @@ public:
                                      pressed ? barFace : labelMark);
                             sizeWidth += textInset;
                         }
-                        // A folder's name ends in a slash, as in Filer; a file
+                        // A folder's name ends in a slash, as in Shell; a file
                         // marked to be chosen has a tick before it.
                         auto name = entry.folder ? makeString(entry.name, '/')
                                     : marked(entry) ? makeString(u'\u2713', ' ', entry.name)

@@ -16,10 +16,9 @@ same partition (boards/gta7lite/connsys.c, wifi_radio.c), and with
 at boot; it carries the network's key, so such an image stays private.
 The installed system (include/system_store.h) is the same image with
 sos2.storage=installed, which keeps apps and data on userdata and stages updates
-in cache (boards/gta7lite/emmc.c). Updater installs apps from the separate
-AArch64 catalog. --install-dir writes what
+in cache (boards/gta7lite/emmc.c). --install-dir writes what
 tools/publish_pages.py publishes: flash-boot.img, sos2-gta7lite.update (the
-updater's file), userdata.img, vbmeta-disabled.img and install.json.
+package for Update), userdata.img, vbmeta-disabled.img and install.json.
 Writes to --output-dir:
   Image.gz, resources.sorz   always
   boot.img, boot.tar         with --stock: the RAM image, and odin4's package
@@ -156,7 +155,7 @@ def tablet_resources(bundle, release, touch=None, wifi=None, profile=None):
 def install_files(release, image, profile, wifi, vbmeta):
     """The installed system for publishing (tools/system_image.py's
     install_outputs; wifi: whether the image carries the Wi-Fi firmware); the
-    updater's file carries the image padded with zeros to whole 2 KiB pages,
+    update package carries the image padded with zeros to whole 2 KiB pages,
     as the kernel's header check wants (kernel/protection/system_update.c)."""
     padded = image + bytes(-len(image) % PAGE_SIZE)
     # The most the kernel installs, by update or its own fastboot: its
@@ -329,7 +328,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--kernel', type=Path, required=True, help='build/gta7lite-arm64/kernel.img')
     parser.add_argument('--resources', type=Path, required=True, help='the arm64 native-web.bundle')
-    parser.add_argument('--release', required=True, help="the build's name, shown by the updater")
+    parser.add_argument('--release', required=True, help="the build's name, shown in Update")
     parser.add_argument('--stock', type=Path, help="folder with the stock firmware's boot.img and vbmeta.img")
     parser.add_argument('--touch-firmware', type=Path,
                         help="folder with the stock vendor partition's novatek_ts_*_fw.bin")

@@ -22,7 +22,6 @@ make gta7lite
 | `build/gta7lite/flash-boot.img` | The installed system |
 | `build/gta7lite/vbmeta-disabled.tar` | The stock `vbmeta.img` with AVB verification disabled |
 | `build/gta7lite-install/` | `flash-boot.img`, `userdata.img`, `vbmeta-disabled.img`, the update and `install.json`, for `make publish` |
-| `build/apps-arm64/` | The separate catalog produced by `make apps ARCH=arm64` |
 
 | Variable | Default | Use |
 | --- | --- | --- |
@@ -63,7 +62,7 @@ and, from that directory, flash the matching SM-T220 images in download mode.
 heimdall flash --vbmeta vbmeta-disabled.img --userdata userdata.img --boot flash-boot.img
 ```
 
-Download mode starts from **UPDATER → DOWNLOAD MODE** in a RAM session, from
+Download mode starts from **UPDATE → DOWNLOAD MODE** in a RAM session, from
 `fastboot reboot bootloader` ([USB link](#usb-link)), or by hand: unplug the
 cable, hold Volume Up and Volume Down, plug it in, then press Volume Up at the
 warning. `heimdall download-pit --output pit.bin` leaves it without writing
@@ -76,18 +75,18 @@ anything.
 | userdata | Stock GPT extent | One SOS2 littlefs holding `/apps` and `/data` |
 | recovery | 37 MiB | Stock recovery |
 
-The installed system grows the marked userdata seed on first boot. Filer
-shows the available capacity. A RAM boot keeps its files in memory.
+The installed system grows the marked userdata seed on first boot. Run
+`df` in Shell to see the available capacity. A RAM boot keeps its files in memory.
 To return to Android, restore the matching stock firmware and factory-reset
 userdata in stock recovery. Back up any SOS2 files you want to keep first.
 
 ## Updates and apps
 
-The installed system updates itself and installs apps as the Redmi 2 does
-([updates](redmi2.md#updates), [apps](redmi2.md#apps)), from
-`https://freshpsam.github.io/sos2/gta7lite/sos2-gta7lite.update` and
-`apps-arm64/index.txt`; a RAM session installs nothing. **INSTALL SYSTEM**
-writes the boot image as `fastboot flash boot` does. The update file pads the
+Use [Shell](manual.md#building-and-installing) to build apps locally.
+In a RAM session, sources and builds last until reboot. The installed
+system downloads [updates](redmi2.md#updates) from
+`https://freshpsam.github.io/sos2/gta7lite/sos2-gta7lite.update`.
+**INSTALL SYSTEM** writes the boot image as `fastboot flash boot` does. The update file pads the
 image with zeros to whole 2 KiB pages, since Samsung's trailer ends 16 bytes
 into one; the kernel finds the image's end from its own header. `make
 publish` publishes each device built and keeps the others' files; `make
@@ -110,8 +109,8 @@ fastboot reboot bootloader      # Samsung's download mode
 ```
 
 `fastboot flash boot` takes only the installed system's image, checked as
-`tools/package_gta7lite.py` builds it, and writes it as the
-[updater](redmi2.md#updates) does. A flash takes about 41 s; the tablet
+`tools/package_gta7lite.py` builds it, and writes it as
+[Update](redmi2.md#updates) does. A flash takes about 41 s; the tablet
 answers again 30 s after `fastboot reboot`, and download mode comes up 7 s
 after `fastboot reboot bootloader`. A panic keeps the link up, so the tablet
 can be restarted and, unless a storage job was cut short, a fixed image

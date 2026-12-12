@@ -3,7 +3,7 @@
 Open work; the other documents describe what exists.
 
 1. **Wi-Fi.** Radio interrupts in place of polling.
-2. **Storage.** The Redmi 2's and the tablet's data volumes and app stores,
+2. **Storage.** The Redmi 2's and the tablet's data volumes,
    and every device's update writes, still go a sector at a time: give them
    multi-block transfers, as the Nexus 5's data volume has (updates leave the
    drivers' `write_many` unused).
@@ -78,7 +78,7 @@ Open work; the other documents describe what exists.
     | 5 GHz, which their Wi-Fi chips have | Nexus 5, tablet |
     | A USB fastboot link: the Nexus 5's ChipIdea driver, kept off in standby | Redmi 2 |
     | Fastboot's `oem stage-boot` | tablet |
-    | Fastboot's `flash:boot`; restart into the bootloader from the updater, as on the tablet | Nexus 5 |
+    | Fastboot's `flash:boot`; restart into the bootloader from Update, as on the tablet | Nexus 5 |
     | The command-mode panel in the display-delay estimate (its frames show at a later poll) | Nexus 5 |
     | The video scaler in SSE2, as in NEON on ARM | x64, x86 |
     | USB hubs behind the device's ports; an on-screen keyboard that stays shut beside a physical one | every device |

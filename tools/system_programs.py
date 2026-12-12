@@ -3,17 +3,18 @@ import hashlib
 from pathlib import Path
 import subprocess
 import arch
+import build_native_shell as shell
 import build_native_runtime as runtime
-from targets import updater_header
+from targets import update_targets_header
 
 ROOT = runtime.ROOT
 SOURCES_SUFFIX = '.sources'
-PROGRAMS = {'updater': ['mbedtls', 'mbedx509', 'mbedcrypto'], 'filer': ['terminal']}
+UPDATE = ROOT / 'programs/update'
 
 
-def updater_includes():
-    directory = runtime.BASE/'updater'
-    updater_header(directory, arch.ARCH)
+def update_includes():
+    directory = runtime.BASE/'update'
+    update_targets_header(directory, arch.ARCH)
     return [directory]
 
 
@@ -21,10 +22,9 @@ def sources():
     """System C sources, their headers, the SDK and the resource bundle packer."""
     found = {ROOT/'tools/runtime_bundle.py', ROOT/'tools/build_native_runtime.py',
              ROOT/'tools/targets.py', Path(__file__).resolve()}
-    inputs = [ROOT/'kernel/graphics.c']
-    for name in PROGRAMS:
-        inputs.extend(runtime.program_sources(ROOT/'programs'/name))
-    flags = [*runtime.sdk_flags(), *[f'-I{path}' for path in updater_includes()]]
+    found.update(shell.sources())
+    inputs = [ROOT/'kernel/graphics.c', *runtime.program_sources(UPDATE)]
+    flags = [*runtime.sdk_flags(), *[f'-I{path}' for path in update_includes()]]
     listed = subprocess.run([arch.tool('gcc'), *flags, '-MM', *inputs], cwd=ROOT,
                             check=True, capture_output=True, text=True).stdout
     found.update((ROOT/word).resolve() for word in listed.replace('\\\n', ' ').split() if not word.endswith(':'))
@@ -42,9 +42,6 @@ def signature():
 
 
 def files():
-    files = {}
-    for name, libraries in PROGRAMS.items():
-        includes = updater_includes() if name == 'updater' else ()
-        files[f'/bin/sos2-{name}'] = runtime.build_program(
-            ROOT/'programs'/name, runtime.BASE/name, libraries, includes=includes)
-    return files
+    update = runtime.build_program(UPDATE, runtime.BASE/'update',
+                                   ['mbedtls', 'mbedx509', 'mbedcrypto'], includes=update_includes())
+    return {'/bin/update': update, **shell.files()}

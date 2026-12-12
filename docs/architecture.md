@@ -4,10 +4,9 @@ SOS2 is a native kernel with the desktop and drivers built in, built for one
 architecture at a time: ARM32 (QEMU, the [Redmi 2](redmi2.md), the
 [Nexus 5](nexus5.md)), AArch64 (QEMU, the [Galaxy Tab A7 Lite](gta7lite.md)),
 [x64](x64.md) (QEMU's microvm and PCs) or 32-bit [x86](x86.md) (the v86
-emulator). Apps are web pages, plus [native apps](#native-apps). The system's
-own programs are the engine, `/bin/sos2-browser`, one process per open page;
-the [updater](#updates), `/bin/sos2-updater`; and Filer, the file explorer and
-text editor, `/bin/sos2-filer`.
+emulator). Apps are web pages, plus [native apps](#native-apps). The system
+runs the engine, `/bin/browser`, once per open page. It also ships
+[Update](#updates) (`/bin/update`) and [Shell](#shell) (`/bin/shell`).
 
 The build links one board implementation into each kernel. Audio and networking
 initialize through the board's driver entry points. Display refresh, battery
@@ -17,9 +16,9 @@ shared storage code bounds I/O to those partitions. ARM boards supply their
 interrupt routes, MMIO ranges, clock source and reset method through
 `include/arm_machine.h`.
 
-`tools/targets.py` defines each release's board ID, architecture, app catalog
+`tools/targets.py` defines each release's board ID, architecture
 and maximum system image size. The kernel build, image packagers, publisher and
-Updater use these definitions. The SDK's Python and CMake builds read compiler
+Update use these definitions. The SDK's Python and CMake builds read compiler
 and linker settings from `sdk/architectures.ini`.
 
 ## Processes and CPUs
@@ -72,7 +71,7 @@ and linker settings from `sdk/architectures.ini`.
   page allocator's, the network stack's and the audio mixer's. On x64 and
   x86 all RAM is write-back.
 - The engine's code and constants are shared by every page, and those of the
-  GL library, `/lib/sos2-gles` ([GPU](gpu.md#the-gl-library)), by every
+  GL library, `/lib/gles` ([GPU](gpu.md#the-gl-library)), by every
   process: mapped in place where the packager aligned them in the resources
   (`tools/runtime_bundle.py`), else copied once into a shared block
   (`kernel/protection/elf_load.c`, `vm_shared.c`) of 2 MiB blocks on 64-bit
@@ -112,47 +111,52 @@ and linker settings from `sdk/architectures.ini`.
 | Path | Contents |
 | --- | --- |
 | `/bin`, `/lib`, `/fonts`, `/certs` | Read-only system resources |
-| `/apps` | Read-only view of bundled apps and active installations on userdata |
-| `/system`, `/firmware` | The kernel's resources, hidden from programs but Filer |
-| `/data/settings` in Filer | The desktop's Wi-Fi and clock settings, VNC password and battery count |
-| `/data`, `/tmp` | The process's profile: its files and temporary files |
+| `/apps/<id>` in Shell | The project’s editable `src`, `bin` and `data` |
+| `/system`, `/firmware` | The kernel's resources, hidden from programs but Shell |
+| `/data/settings` in Shell | The desktop's Wi-Fi and clock settings, VNC password and battery count |
+| `/data` | The program's persistent files |
+| `/tmp` | An anonymous RAM directory private to each process |
 | `/data/www` | The browser's local website, `https://www.sos2.local/` |
 | `/data/saved/` | The browser's last saved cookies and web storage (packs and a manifest) |
-| `/tmp/state.sqlite3` | The browser's live database: cookies, web storage, and the Cache API's and private file systems' indexes |
+| `/session/state.sqlite3` | The browser's live database: cookies, web storage, and the Cache API's and private file systems' indexes |
 | `/data/caches/` | The Cache API's records, a file each |
 | `/data/opfs/` | Each site's private file system |
-| `/data/temporary/` | Each page process's scratch files, removed when its process is gone |
+| `/data/temporary/` | Browser writes staged on the data volume for atomic renames into persistent storage |
 | `/data/serviceworkers/` | Service worker registrations and their scripts, a file each |
 
-On userdata, web pages share `/data/profiles/browser`. The updater uses
-`/data/profiles/updater`, and each app uses `/data/profiles/apps/<id>`, deleted with the app.
-The kernel separates profiles and WebKit separates origins. Nothing is
-encrypted at rest. Filer and the [file server](#file-transfer) alone see the
-whole file system: both volumes from their roots as `/data` and `/tmp`, with
-every profile and the kernel's settings, and all the boot files.
+Shell sees `/data/browser`, `/data/shell`, `/data/update` and
+`/data/settings`. Browser pages share `/data/browser` as their `/data`.
+Update sees its own folder there, and local apps see `/apps/<id>/data`.
+The kernel separates programs and WebKit separates origins. Shell and the
+[file server](#file-transfer) can browse all persistent files and the boot
+resources. Nothing is encrypted at rest.
 
 | Mode | Data volume |
 | --- | --- |
 | RAM (`sos2.storage=ram`, the default for `make run` and `make redmi2`) | 32 MiB in RAM, until reboot |
-| Persistent (`sos2.storage=disk`) | One littlefs volume over the whole disk, which the kernel never formats: `build/native-<arch>/userdata.img` in QEMU, a [dedicated partition](redmi2.md#persistent-storage) on the Redmi 2. While QEMU is stopped, `build/host/fs-image` reads and writes a profile's files and `tools/web_content.py` installs the local website. |
+| Persistent (`sos2.storage=disk`) | The kernel never formats the littlefs volume. It occupies `build/native-<arch>/userdata.img` in QEMU or a [dedicated partition](redmi2.md#persistent-storage) on the Redmi 2. While QEMU is stopped, `build/host/fs-image` reads and writes a program's data files and `tools/web_content.py` installs the local website. |
 | Installed phones and tablet | The stock `userdata` GPT partition holds `/apps` and `/data`. The stock `cache` partition stages system updates. |
 | Installed x64 PC on SATA | The existing ESP holds `EFI/SOS2/SOS2X64.EFI`. One [SOS2 partition](x64.md#install-beside-linux-and-windows) contains the system and update staging (64 MiB each), then littlefs. |
 | x86 BIOS and v86 | The kernel and initrd are host files. The optional IDE disk holds one `sos2-data` partition. |
 
-Fresh images contain a marked littlefs with `/apps`, `/data/settings` and
-`/data/profiles`. The kernel checks the marker and grows the filesystem to
-the partition or raw disk size. An installed system with unavailable userdata
-runs a RAM session. Fresh phone and tablet installs replace Android userdata.
+Fresh images use the `SOS2UD02` littlefs layout with `/apps`, `/data/settings` and
+one directory per system program in `/data`. The kernel checks the marker
+and grows the filesystem to the partition or raw disk size. An installed
+system with unavailable userdata runs a RAM session. Fresh phone and
+tablet installs replace Android userdata.
 
-- `/tmp` is a 24 MiB RAM volume emptied at boot (`kernel/protection/ramfs.c`).
-  There a removed or replaced file stays readable through open descriptors,
-  as in POSIX; in `/data` they fail with EIO.
+- Each process, including Shell and each browser tab, gets its own `/tmp`.
+  Its root has no parent directory entry. The kernel frees the tree when
+  the process exits. The file server has no access to these directories.
+- The private directories and the browser-only `/session` share a 24 MiB
+  RAM pool (`kernel/protection/ramfs.c`). Removing or replacing a RAM file
+  leaves open handles usable until closed. On littlefs they fail with EIO.
 - littlefs rewrites a file from its first changed byte to its end. SOS2's copy
   (`third_party/littlefs/upstream.json`) copies that tail 512 bytes at a time
   and programs whole 4 KiB blocks. The kernel caches the volume's last-read
   blocks (`kernel/protection/fs.c`).
 - Cookies, web storage and the Cache API's list of caches and records live in
-  one SQLite database in `/tmp`, since SQLite changes its first page at every
+  one SQLite database in `/session`, since SQLite changes its first page at every
   commit. Pages share it through kernel file
   locks (`sdk/runtime/sqlite_vfs.c`), seeing each other's changes within
   250 ms. The first page after boot restores it from `/data/saved`.
@@ -202,17 +206,11 @@ runs a RAM session. Fresh phone and tablet installs replace Android userdata.
 
 ## Updates
 
-The desktop's **UPDATER** opens the updater, the only program that may call
-`SYS_UPDATE`. It downloads the device's system update (such as
-`sos2-redmi2.update`, by the board the kernel names) and app packages from
-GitHub Pages and hands each to the kernel (`kernel/protection/system_update.c`).
-
-A mounted SOS2 userdata volume enables app installs. The kernel streams an
-app into an inactive directory, verifies its files, then atomically selects
-that version. QEMU and v86 update apps on their persistent disks. Phones,
-the tablet and installed x64 PCs can also update their bootable system. The
-kernel verifies the downloaded image in cache before writing boot, commits
-its first sector last, and reads the installation back.
+Only **UPDATE** can call `SYS_UPDATE`. It checks the system release for
+the board the kernel reports, downloads the selected image from GitHub
+Pages and passes it to `kernel/protection/system_update.c`. On installed
+phones, tablets and x64 PCs, the kernel verifies the image in cache before
+writing boot, commits its first sector last and reads the installation back.
 
 ## Networking
 
@@ -383,7 +381,7 @@ Each opens with what it changes.
   the page's view; the script waits for the answer, and nothing else of the
   page runs meanwhile, as in WebKit. A file control's chooser lists the file
   system as the page sees it, from `/data`, the browser's own folder
-  (`/data/profiles/browser` in Filer); `webkitdirectory` takes a folder's
+  (`/data/browser` in Shell); `webkitdirectory` takes a folder's
   files. What a page saves rather than shows (a link's download attribute,
   an attachment, a type the browser cannot show) is written to
   `/data/downloads` as it arrives, up to 32 MiB; the top bar says when it
@@ -434,15 +432,16 @@ Each opens with what it changes.
   flags (`tools/browser_fonts.py`). Other scripts draw only in a page's own
   fonts. Chinese, Japanese and Korean legacy encodings still decode, and
   ISO-8859-16, which ICU's data lacks, decodes from WebKit's own table.
-- **Size:** these cuts let the system, engine included, fit each device's
-  boot partition; the Nexus 5's 22 MiB is the smallest. The engine is built at
-  -O2 and position-dependent, and branch filters make its and the GL
-  library's call targets absolute before compression
-  (`include/boot_bundle.h`). ARM32 builds the code pages run least at -Os:
-  the JavaScript bindings, SVG, MathML, editing, accessibility, the
-  inspector's backend, workers and the Modules (Web Audio, WebCodecs,
-  IndexedDB and the other APIs' glue), among others
+- **Size** matters most on the Nexus 5 with its 22 MiB boot partition.
+  The engine uses position-dependent code and defaults to `-O2`. On ARM32
+  WebCore keeps the HTML, DOM, CSS, style, layout, rendering and page
+  source groups at `-O2` to limit the cost of parsing and laying out pages.
+  Other WebCore code uses `-Os`. WebCore also omits asynchronous unwind
+  tables, which can make native stack traces less complete
   (`tools/browser/native-port/Source/WebCore/PlatformSOS2.cmake`).
+  JavaScriptCore uses `-Os` only for its debugging and profiling tools.
+  Branch filters make the engine's and GL library's call targets absolute
+  before compression (`include/boot_bundle.h`).
 
 ### Rendering
 
@@ -479,17 +478,19 @@ Each opens with what it changes.
 | Page or app | **Close**, **Home**, the title, the time and the battery |
 
 - Under its top bar the desktop has the address field with **OPEN**, the
-  open pages as cards, the system programs' buttons, **FILER** and
-  **UPDATER**, and along the bottom the dock, a band with the apps. A green
+  open pages as cards, the system programs' buttons **SHELL** and **UPDATE**,
+  and along the bottom the dock, a band with the apps. A green
   bar under a button or a dock icon marks a program that is running.
 - The status lines, in small type beside **WI-FI**, tell the storage
   (persistent or a RAM session) and the remote desktop's viewer while one is
   connected, then in green what does not work and the answer to the last
   action. Of more than three, the last three show.
-- The desktop and its Wi-Fi screen share their measures
-  (`include/page_host.h`): 16-pixel margins, buttons 104 by 36 pixels, text
-  fields as tall, 6 pixels between the buttons or cards of a group and 12
-  between groups.
+- The desktop, Wi-Fi and Update share the layout and button drawing in
+  `include/desktop_ui.h`. Side margins are 16 pixels. Controls are 36 pixels
+  high, with 6 pixels between controls and 12 between groups. Buttons are
+  104 pixels wide or 214 for a wide button. Update shows the running and
+  available releases to the left of its actions. The progress bar and
+  status message span both columns.
 - A web page has a side bar on the left, 48 pixels wide, with four square
   buttons: Back, dim when there is nowhere to go back to, Refresh, Copy, dim
   while nothing is selected, and Paste, dim outside a field. The browser
@@ -544,7 +545,7 @@ connected viewer.
   characters, which become the US layout's keys.
 - On first use, SOS2 generates eight random capital letters and digits. With
   persistent storage it saves them before accepting a viewer and reuses them
-  on later boots (`/data/settings/vnc` in Filer, which shows each volume from
+  on later boots (`/data/settings/vnc` in Shell, which shows each volume from
   its root); a RAM session keeps them
   until shutdown.
 - One viewer at a time: a new one that knows the password takes the place
@@ -578,9 +579,9 @@ is on while the remote desktop is and takes its password, with any user
 name: `ftp://ADDRESS/` in a client such as FileZilla, or
 `curl -u sos2:PASSWORD ftp://ADDRESS/data/`.
 
-- It sees what Filer sees: `/data` and `/tmp` from their roots, writable,
-  and the system's resources and boot files, read-only (`drwxr-xr-x`
-  against `dr-xr-xr-x` in listings).
+- The file server exposes the persistent `/data` and `/apps` trees. The
+  system resources, boot files and app binaries are read-only. Neither
+  `/tmp` nor the browser session has a global path.
 - Up to four clients at a time, each with one transfer. Transfers are
   binary (TYPE A sends the bytes unchanged). Passive mode listens on port
   40000 plus the session's number (40000-40003); active mode connects only
@@ -665,18 +666,40 @@ keyboard's volume keys step (`audio_volume_step`). `make run` plays through
 PulseAudio or PipeWire when one runs; `RUN_ARGS='--audio none'` leaves the
 device out, and `'--audio wav:FILE'` records it.
 
+## Shell
+
+`make fetch` retrieves the pinned TinyCC source. `make engine` builds
+`/bin/shell` and the target's read-only headers and runtimes under `/lib/tcc`
+(`tools/build_native_shell.py`). Shell has the same filesystem view as
+the file server. It starts in `/data/shell` and handles file commands,
+editing, C compilation and the Rabbit prompt in one process. The system
+update carries the executable and headers. See [Shell commands](manual.md#shell).
+
 ## Native apps
 
-Native apps are static SDK programs with a 48×48 icon and a name of up to 12
-characters (`include/apps.h`), each in `apps/<id>/` and built by
-`tools/build_native_apps.py`. Each architecture has a separately built package
-catalog. Installed systems and persistent QEMU load apps from userdata.
-QEMU's RAM launcher can preview local packages in a temporary initrd. The
-dock shows up to ten, one instance each. An app runs like a page, with its
-own profile, and starts only on the ABI it was built for. The
-[Programmer's manual](manual.md#part-2-writing-an-app) tells how to write
-one. **Calculator** is one; [**Rabbit**](rabbit.md) runs scripts kept in its
-profile, which Filer edits.
+Each project has a directory in `/apps` named by its ID. `new ID` creates
+empty `bin` and `data` folders and a `src` folder containing only `app.json`
+with the display name and icon. `build ID` looks for exactly one of
+`src/main.c` and `src/main.ra` and produces a static ELF for the current CPU.
+TinyCC compiles the project's C sources and links them against a prelinked
+SDK runtime. For [Rabbit](rabbit.md), Shell packages the parsed script and
+its imports alongside the interpreter. Both launch independently of Shell.
+
+Shell writes two ordinary files in `bin`. The `program` file holds the
+ELF followed by its ABI and SHA-256 digest, which travel with the file
+when it is copied. The three lines of `launcher` contain the filename
+(`program`), display name and icon character. Shell's file commands apply
+to both. The file server has read-only access to the build.
+
+The [dock](manual.md#building-and-installing) lists every project directory
+with a valid ID, sorted by ID, ten per page. Narrow `<` and `>` buttons
+flank the app tiles when there is more than one page. The gaps and tile
+widths adjust to the screen. The unavailable direction is dimmed.
+File changes refresh the affected entries. The kernel checks the launcher,
+ABI, hash and ELF before enabling an icon and checks the program again on
+launch. A missing or invalid build leaves a muted icon that ignores taps.
+While an app runs, its icon returns to the running instance. The dock picks
+up replacements and removals when the process closes.
 
 ## Power and standby
 

@@ -1,82 +1,81 @@
 #include "apps.h"
-#include "app_store.h"
 #include "platform.h"
-#include "user_abi.h"
+#include "vm.h"
+#include "page_alloc.h"
 
-/* Built-in apps first, then one record per app store position. Records
- * never move: processes and the launcher keep pointers to them. */
-static struct app records[2 * APP_LIMIT];
-static uint32_t store_icons[APP_LIMIT][APP_ICON_SIZE * APP_ICON_SIZE];
-/* The system's updater and Filer, which no launcher lists. */
-static struct app updater, filer;
+/* Sorted, stable records. Recycle slots on project removal and keep just
+ * the glyph and label for each icon. Only visible tiles get painted. */
+static struct app *projects, *unused;
+static unsigned count, pages;
+static struct app update = {.id = "update", .name = "Update", .system = true};
+static struct app shell = {.id = "shell", .name = "Shell", .system = true};
 
 void apps_init(void) {
-    memset(records, 0, sizeof(records));
-    updater = (struct app){.id = "updater", .name = "Updater", .system = true};
-    updater.program = runtime_file_find("/bin/sos2-updater");
-    updater.present = updater.program != 0;
-    filer = (struct app){.id = "filer", .name = "Filer", .system = true};
-    filer.program = runtime_file_find("/bin/sos2-filer");
-    filer.present = filer.program != 0;
-    unsigned count = 0;
-    for (unsigned i = 0; i < runtime_files_count() && count < APP_LIMIT; ++i) {
-        const struct runtime_file *file = runtime_file_at(i);
-        if (file->size != sizeof(struct app_launcher) ||
-            file->offset % _Alignof(struct app_launcher)) continue;
-        const struct app_launcher *launcher = runtime_file_data(file);
-        const struct app_package *p = &launcher->package;
-        if (!app_package_valid(p, p->size) || p->abi != USER_ABI_VERSION) continue;
-        char path[sizeof("/apps//launcher") + APP_ID_MAX];
-        char *leaf = stpcpy(stpcpy(path, "/apps/"), p->id);
-        strcpy(leaf, "/launcher");
-        if (strcmp(file->name, path)) continue;
-        strcpy(leaf, "/program");
-        const struct runtime_file *program = runtime_file_find(path);
-        if (!program || program->size != p->program_size) continue;
-        struct app *app = &records[count++];
-        strcpy(app->id, p->id);
-        strcpy(app->name, p->name);
-        app->program = program;
-        app->icon = launcher->icon;
-        app->present = true;
-    }
+    update.program = runtime_file_find("/bin/update");
+    shell.program = runtime_file_find("/bin/shell");
 }
 
-static bool shown(const struct app *app) { return app->present && !app->stale; }
-
-unsigned apps_count(void) {
-    unsigned n = 0;
-    for (unsigned i = 0; i < 2 * APP_LIMIT && n < APP_LIMIT; ++i)
-        if (shown(&records[i])) ++n;
-    return n;
-}
+const struct app *apps_update(void) { return update.program ? &update : 0; }
+const struct app *apps_shell(void) { return shell.program ? &shell : 0; }
+unsigned apps_count(void) { return count; }
+unsigned apps_held_pages(void) { return pages; }
 
 const struct app *app_at(unsigned index) {
-    if (index >= APP_LIMIT) return 0;
-    for (unsigned i = 0, n = 0; i < 2 * APP_LIMIT; ++i)
-        if (shown(&records[i]) && n++ == index) return &records[i];
-    return 0;
+    struct app *p = projects;
+    while (index && p) {
+        --index;
+        p = p->next;
+    }
+    return p;
 }
 
-unsigned apps_records(const struct app **out, unsigned capacity) {
-    unsigned n = 0;
-    for (unsigned i = 0; i < 2 * APP_LIMIT && n < capacity; ++i)
-        if (records[i].present) out[n++] = &records[i];
-    return n;
+static struct app **position(const char *id) {
+    struct app **p = &projects;
+    while (*p && strcmp((*p)->id, id) < 0) p = &(*p)->next;
+    return p;
 }
 
-const struct app *apps_find(const char *id) {
-    for (unsigned i = 0; i < 2 * APP_LIMIT; ++i)
-        if (records[i].present && !strcmp(records[i].id, id)) return &records[i];
-    return 0;
+struct app *apps_find(const char *id) {
+    struct app *p = *position(id);
+    return p && !strcmp(p->id, id) ? p : 0;
 }
 
-const struct app *apps_updater(void) { return updater.present ? &updater : 0; }
-
-const struct app *apps_filer(void) { return filer.present ? &filer : 0; }
-
-struct app *apps_store_record(unsigned position, uint32_t **icon) {
-    if (position >= APP_LIMIT) return 0;
-    *icon = store_icons[position];
-    return &records[APP_LIMIT + position];
+void apps_publish(const char *id, bool directory, const struct app_launcher *launcher, bool runnable) {
+    struct app **link = position(id);
+    struct app *p = *link;
+    bool exists = p && !strcmp(p->id, id);
+    if (!directory) {
+        if (exists) {
+            *link = p->next;
+            p->next = unused;
+            unused = p;
+            --count;
+        }
+        return;
+    }
+    if (!exists) {
+        if (!unused) {
+            struct app *block = vm_cpu_alloc(1);
+            if (!block) return;
+            ++pages;
+            for (unsigned i = 0; i < PAGE_SIZE / sizeof(*block); ++i) {
+                block[i].next = unused;
+                unused = &block[i];
+            }
+        }
+        p = unused;
+        unused = p->next;
+        *p = (struct app){.next = *link};
+        strcpy(p->id, id);
+        *link = p;
+        ++count;
+    }
+    const char *name = launcher ? launcher->name : id;
+    size_t n = strlen(name);
+    if (n > APP_NAME_MAX) n = APP_NAME_MAX;
+    memcpy(p->name, name, n);
+    p->name[n] = 0;
+    p->icon = launcher ? launcher->icon : id[0];
+    p->runnable = runnable;
+    p->changed = false;
 }

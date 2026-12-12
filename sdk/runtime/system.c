@@ -916,8 +916,12 @@ int access(const char *path, int mode) {
         int data = !strncmp(name, "/data", 5) && (!name[5] || name[5] == '/');
         int temp = !strncmp(name, "/tmp", 4) && (!name[4] || name[4] == '/');
         if (!data && !temp) {
-            errno = EROFS;
-            return -1;
+            struct statvfs volume;
+            if (statvfs(name, &volume)) return -1;
+            if (volume.f_flag & ST_RDONLY) {
+                errno = EROFS;
+                return -1;
+            }
         }
     }
     return 0;

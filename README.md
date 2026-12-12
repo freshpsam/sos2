@@ -1,7 +1,7 @@
 # SOS2 (𝚂mall Oper𝚊ting Syste𝚖 v2)
 
-SOS2 is a web-first operating system. Its apps are web pages, plus native
-apps such as a calculator and the [Rabbit](docs/rabbit.md) interpreter.
+SOS2 is a web-first operating system. You can open web pages or use Shell
+to write and build your own C and [Rabbit](docs/rabbit.md) apps.
 WebKit (WPE WebKit 2.54.4, built as the `SOS2` port) runs one process per
 page on SOS2's own kernel, with no Linux.
 
@@ -16,11 +16,19 @@ page on SOS2's own kernel, with no Linux.
 
 - The desktop is the browser shell: **WI-FI** on its top bar with the
   status beside it, an address field, the open pages as cards,
-  the system programs **FILER** and **UPDATER** above a dock with the apps,
+  the system programs **SHELL** and **UPDATE** above the app dock,
   and a touch keyboard.
-- **FILER** opens the file explorer and text editor. Its header shows free
-  space and total capacity for the current volume. At the root, both
-  figures come from the data volume.
+- **SHELL** opens a [command prompt](docs/manual.md#shell). Run `new hello`,
+  then `edit /apps/hello/src/main.ra`. Type `func main() { print("Hello"); }`,
+  tap **SAVE** and **QUIT**, then run `build hello`. Press **Home** and open
+  **hello** from the dock. For C, use [main.c](docs/manual.md#building-and-installing).
+  Every project has an icon. A muted icon means
+  the project has no runnable build. Use `<` and `>` to page through apps ten at a time.
+  Type `rabbit` for the interactive interpreter. The compiler, headers
+  and runtimes ship in the system image.
+- Shell sees system files in `/bin`, program data in `/data/<program>`
+  and projects in `/apps/<id>`. Every process has a private `/tmp`
+  that disappears when it exits.
 - VNC starts automatically. To connect from the same network, use the
   address and the password on the **WI-FI** screen. An installed device
   keeps its password across restarts. Tap the password to turn VNC off. [Remote desktop](docs/architecture.md#remote-desktop).
@@ -38,7 +46,7 @@ page on SOS2's own kernel, with no Linux.
   WebGL 1 and 2 draw on the CPU or the phones' GPUs
   ([WebGL](docs/gpu.md#webgl)).
 - The Redmi 2 lasts about two weeks in standby. [Installed](docs/redmi2.md#installing),
-  it updates itself and installs [apps](docs/redmi2.md#apps) from
+  it downloads system updates from
   [GitHub Pages](https://freshpsam.github.io/sos2/).
 
 ## Building
@@ -54,15 +62,14 @@ page on SOS2's own kernel, with no Linux.
 | `make build/host/install-pc` | libblkid development headers |
 | `make engine` | CMake, Ninja, Meson, Ruby, Perl with JSON::PP, gperf, Bison, flex, Python's Mako, pkg-config, patch |
 
-All compilers are the distro's. AArch64, x64 and x86 use its GCC and binutils
+The host compilers come from the distro. AArch64, x64 and x86 use its GCC and binutils
 through small bare-metal shims (`tools/system_tools.py` names any missing
 package).
 
 ```sh
 make           # the QEMU kernel and filesystem tools
 make fetch     # download the engine's pinned sources and the Adreno firmware
-make engine    # build the runtime, WebKit, Updater, Filer and system bundle
-make apps      # build native app packages and the catalog for ARCH
+make engine    # build the runtime, WebKit, Update, Shell and system bundle
 make run       # start the desktop in QEMU, its data in RAM
 make redmi2    # the Redmi 2's boot.img, installed system
 make nexus5    # the Nexus 5's boot.img, installed system
@@ -72,14 +79,13 @@ make x86       # the 32-bit system for the v86 emulator: bzImage, initrd, data d
 make x64-run   # boot the PC build on a temporary q35 SATA disk
 make x86-run   # boot the v86 build on QEMU's BIOS PC
 make publish   # publish built system releases to gh-pages
-make publish-apps ARCH=arm32 APP=calculator   # publish just this package and its catalog entry
 make help      # every target and option
 make clean     # delete build/, downloads and QEMU disks included
 ```
 
-To add a native app, create `apps/<id>/` and run `make apps ARCH=arm32 APP=<id>`.
-The SDK produces an installable package for the running system's ABI.
-See [Building and installing apps](docs/manual.md#building-and-installing).
+The dock starts empty. [Build apps in Shell](docs/manual.md#building-and-installing)
+on the device or in QEMU. Use `make run STORAGE=persistent` to keep your
+sources, builds and data across emulator restarts.
 
 The download targets are `make fetch`, `make sdk-fetch` and `make wpt-fetch`. No target touches a
 phone or tablet.
@@ -103,10 +109,9 @@ disk in MiB. The default is 4096 for x64 and 194 for x86/v86.
 | `boards/redmi2`, `nexus5`, `gta7lite`, `pc` | each device's drivers |
 | `boards/qcom` | what the Qualcomm phones share: I2C, the SD host controller, secure monitor calls |
 | `boot/uefi` | SOS2's UEFI loader for PCs |
-| `sdk` | the C/C++ runtime and syscall interface for programs, and the terminal library of Filer and the Rabbit app |
-| `programs/browser`, `programs/updater` | the engine (`/bin/sos2-browser`) and the updater (`/bin/sos2-updater`) |
-| `programs/filer` | Filer (`/bin/sos2-filer`) |
-| `apps` | native apps, packaged and published apart from the system |
+| `sdk` | the C/C++ runtime and syscall interface for programs, and the terminal library of Shell and Rabbit |
+| `programs/browser`, `programs/update` | the engine (`/bin/browser`) and Update (`/bin/update`) |
+| `programs/shell` | Shell (`/bin/shell`), including the editor, TinyCC and the Rabbit interpreter |
 | `tools` | build, launch, packaging and publishing scripts |
 | `third_party` | vendored libraries and trust data, with their licenses; device firmware, with its source |
 
@@ -130,5 +135,5 @@ firmware or instruction set requires them.
   emulator.
 - [Programmer's manual](docs/manual.md): the system calls, and the
   interface native apps are written against.
-- [Rabbit](docs/rabbit.md): the Rabbit app's prompt and language.
+- [Rabbit](docs/rabbit.md): Shell's interpreter, scripts and language.
 - [Roadmap](docs/roadmap.md): open work.

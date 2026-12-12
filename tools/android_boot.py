@@ -3,8 +3,8 @@ import hashlib
 import re
 import struct
 
-from runtime_bundle import ELF_ARM32, PackagingError, SHARED_CODE, bundle_files, static_executable
-from system_image import app_ids, sorb, validate_release
+from runtime_bundle import PackagingError
+from system_image import device_files, sorb, validate_release
 
 PAGE_SIZE = 2048
 MAX_DTB_SIZE = 1024 * 1024
@@ -191,34 +191,23 @@ def with_jsc_options(cmdline, options):
         raise PackagingError('JavaScriptCore options are 1-127 printable ASCII characters without spaces')
     prefix = cmdline + b' sos2.jsc='
     # The kernel keeps 255 bytes of sos2.* arguments from /chosen/bootargs,
-    # and installed updaters check that the image's whole line fits in them.
+    # and Update checks that the image's whole line fits in them.
     available = 255 - len(prefix)
     if len(options) > available:
         raise PackagingError(f'JavaScriptCore options exceed the {available} bytes left in the boot command line')
     return prefix + options.encode('ascii')
 
 
-def qcom_resource_bundle(data,extra_files=None,ram_only=False,release=None,strip_apps=False):
+def qcom_resource_bundle(data,extra_files=None,ram_only=False,release=None):
     """The SORB for a Qualcomm ARM32 phone: a checked native bundle plus optional private
-    board resources and the release name, /system/release. strip_apps leaves
-    out every app, for the phone, which then needs the system's updater."""
-    files=bundle_files(data)
-    stripped=False
-    if strip_apps:
-        for name in ('/bin/sos2-updater','/bin/sos2-filer'):
-            static_executable(files.get(name.encode(),b''),ELF_ARM32,name,'run make engine')
-        for app_id in app_ids(files):
-            for name in [name for name in files if name.startswith(f'/apps/{app_id}/'.encode())]:
-                del files[name]
-                stripped=True
+    board resources and the release name, /system/release."""
+    files=device_files(data, 'arm32')
     if b'/system/storage-mode' in files:
         raise PackagingError('select storage mode explicitly; input bundle already contains a storage policy')
     if b'/system/release' in files:
         raise PackagingError('input bundle already names a release')
     if ram_only:files[b'/system/storage-mode']=b'RAM1'
     if release is not None:files[b'/system/release']=validate_release(release)
-    for name in SHARED_CODE:
-        static_executable(files.get(name,b''),ELF_ARM32,name.decode(),'run make engine')
     if extra_files:
         for name,content in extra_files.items():
             radio=name==b'/system/wifi-profile' or re.fullmatch(rb'/firmware/wcnss/(?:wcnss\.(?:mdt|b[0-9]{2})|WCNSS_qcom_wlan_nv\.bin)',name)
@@ -235,8 +224,7 @@ def qcom_resource_bundle(data,extra_files=None,ram_only=False,release=None,strip
         try:
             for name,content in gpu_files.items():validate_gpu(name.decode().rsplit('/',1)[1],content)
         except ValueError as error:raise PackagingError(str(error)) from error
-    if extra_files or ram_only or release is not None or stripped:
-        data=sorb(files)
+    data=sorb(files)
     if len(data)>256*1024*1024:
         raise PackagingError('expanded native resources exceed the kernel limit')
     return data

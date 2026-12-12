@@ -1,4 +1,4 @@
-"""Release identities shared by the kernel build, device packagers, publisher and Updater."""
+"""Release identities shared by the kernel build, device packagers, publisher and Update."""
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -7,7 +7,7 @@ import sys
 from native_sources import write_if_changed
 
 MIB = 1 << 20
-# The installed Android image limit shared by lk2nd and the tablet updater.
+# The installed Android image limit shared by lk2nd and Update on the tablet.
 ANDROID_BOOT_LIMIT = 32 * MIB - MIB // 2
 PAGES = 'https://freshpsam.github.io/sos2/'
 
@@ -24,10 +24,6 @@ class Target:
     system_update: bool = True
 
     @property
-    def catalog(self):
-        return 'apps-' + self.arch
-
-    @property
     def update_file(self):
         return f'sos2-{self.name}.update' if self.system_update else None
 
@@ -41,7 +37,7 @@ TARGETS = {target.name: target for target in (
 )}
 
 
-def updater_header(directory, arch):
+def update_targets_header(directory, arch):
     """List the boards for this architecture, including QEMU."""
     targets = [t for t in TARGETS.values() if t.arch == arch]
     rows = []
@@ -50,7 +46,6 @@ def updater_header(directory, arch):
         rows.append(f'    {{{json.dumps(target.board)}, {url}, {json.dumps(target.noun)}, {int(target.wifi)}}},')
     rows.append(f'    {{"qemu", 0, "emulator", {int(targets[0].wifi)}}},')
     write_if_changed(directory/'update_targets.h',
-                     f'#define APPS_URL "{PAGES}{targets[0].catalog}/"\n'
                      'static const struct device devices[] = {\n' + '\n'.join(rows) + '\n};\n')
 
 

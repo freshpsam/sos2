@@ -333,8 +333,8 @@ bool sameSite(const Address &a, const Address &b) {
 // take turns (sdk/runtime/sqlite_vfs.c). A writer gives what it changed a new
 // version ("" for cookies, else the origin), so other pages reload only that.
 // Session cookies are shared too, tagged with this boot's session, which the
-// first page after boot names in the profile's /tmp: every boot empties it.
-// The database pages use lives in /tmp, in RAM. On the eMMC, littlefs copies
+// first page after boot names in the profile's /session: every boot empties it.
+// The database pages use lives in /session, in RAM. On the eMMC, littlefs copies
 // a file's whole tail for each write inside it, and sites that store as they
 // load (YouTube) spent half their load in SQLite's writes. The first page
 // after boot copies the durable database's bytes from /data. A copy goes back
@@ -666,7 +666,7 @@ struct Store::Impl {
             written.emplace_back(bytes.data() + index * pieceSize, piece.size);
         }
         // Reserve the new number before recording ownership. A file that
-        // Filer creates meanwhile must never become a cleanup candidate.
+        // Shell creates meanwhile must never become a cleanup candidate.
         auto name = packPath(generation);
         int fd = ::open(name.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
         if (fd < 0) return false;
@@ -708,7 +708,7 @@ struct Store::Impl {
         return ::rename(part.c_str(), path.c_str()) ? Status::Retry : Status::Ready;
     }
 
-    // The first page after boot copies the durable database into /tmp under
+    // The first page after boot copies the durable database into /session under
     // a lock that ends with its process. A page that finds the copy already
     // there saves it soon if it holds changes the durable copy lacks.
     Status seed() {
@@ -881,10 +881,10 @@ struct Store::Impl {
         }
         // A rollback journal still keeps a page that stops mid-write from
         // breaking the database; syncs would only cost turns in RAM. 6 MiB
-        // leaves /tmp room for the copies littlefs makes while rewriting it.
+        // leaves /session room for the copies littlefs makes while rewriting it.
         // The cache holds all of it: Store::set's quota sums read every item,
         // and through SQLite's default cache, 500 pages, they read an origin
-        // past 1 MB from /tmp on every write (34 ms a write at 800 items).
+        // past 1 MB from /session on every write (34 ms a write at 800 items).
         if (!exec("PRAGMA journal_mode=DELETE;PRAGMA synchronous=OFF;PRAGMA max_page_count=1536;"
                   "PRAGMA cache_size=1536;") ||
             !exec("BEGIN IMMEDIATE"))
@@ -929,7 +929,7 @@ struct Store::Impl {
 
     // Inside the write transaction, so exactly one page starts the session.
     bool joinSession() {
-        static constexpr const char *file = "/tmp/session";
+        static constexpr const char *file = "/session/id";
         char id[33] = {};
         int fd = ::open(file, O_RDONLY);
         if (fd >= 0) {

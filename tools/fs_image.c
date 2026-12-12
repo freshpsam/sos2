@@ -61,11 +61,11 @@ static bool valid_path(const char *p) {
     return true;
 }
 
-/* Profiles as the kernel names them (include/fs.h): every web page uses
- * "browser"; an app uses "apps/<id>", with an id as kernel/protection/apps.c
- * accepts it. */
+/* The name selects /data/<program> or /apps/<id>/data on disk. */
 static bool valid_profile(const char *p) {
-    if (!strcmp(p, "browser")) return true;
+    const char *programs[] = {SYSTEM_PROGRAM_DIRS};
+    for (unsigned i = 0; i < sizeof(programs) / sizeof(*programs); ++i)
+        if (!strcmp(p, programs[i])) return true;
     return !strncmp(p, "apps/", 5) && app_id_valid(p + 5);
 }
 
@@ -148,7 +148,10 @@ static int profile_file(lfs_t *fs, const char *profile, const char *operation, c
                         const char *source) {
     if (!valid_path(guest)) return LFS_ERR_INVAL;
     char path[DISK_PATH];
-    snprintf(path, sizeof(path), "/data/profiles/%s%s", profile, guest);
+    if (!strncmp(profile, "apps/", 5))
+        snprintf(path, sizeof(path), "/%s/data%s", profile, guest);
+    else
+        snprintf(path, sizeof(path), "/data/%s%s", profile, guest);
     return copy_file(fs, operation, path, source);
 }
 
@@ -190,11 +193,11 @@ int main(int argc, char **argv) {
     if (!valid) {
         fprintf(stderr, "usage: fs-image IMAGE PROFILE get PATH | put|create PATH HOST_FILE\n"
                         "       fs-image --batch IMAGE PROFILE put|create (NUL-separated path/source pairs on stdin)\n"
-                        "PROFILE is browser (every web page) or apps/<id>\n");
+                        "PROFILE is browser, shell, update or apps/<id>\n");
         return 2;
     }
     if (!valid_profile(argv[2])) {
-        fprintf(stderr, "invalid profile: browser or apps/<id>\n");
+        fprintf(stderr, "invalid profile: browser, shell, update or apps/<id>\n");
         return 2;
     }
     FILE *f = fopen(argv[1], "r+b");

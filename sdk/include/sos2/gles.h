@@ -1,7 +1,7 @@
 #ifndef SOS2_GLES_H
 #define SOS2_GLES_H
-/* OpenGL ES 3.2 and EGL 1.5, from the system's GL library (sdk/gles): an app
- * lists "gles" among its app.json "libraries" and includes this header. It
+/* OpenGL ES 3.2 and EGL 1.5, from the system's GL library (sdk/gles).
+ * A program built with the full SDK links libgles and includes this header. It
  * draws with EGL's surfaceless platform into a framebuffer object of its
  * own (its EGL config chosen with EGL_SURFACE_TYPE EGL_PBUFFER_BIT, as the
  * platform has no windows), on the phones' Adreno GPU or, elsewhere, Mesa's

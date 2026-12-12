@@ -1,25 +1,24 @@
 #ifndef SOS2_APPS_H
 #define SOS2_APPS_H
 #include "runtime_files.h"
+#include "user_abi.h"
 
-/* Native apps appear under /apps/<id>/ with two files:
- *   program  static ELF built with the SDK (tools/build_native_apps.py)
- *   launcher package header with the name (1..APP_NAME_MAX printable ASCII
- *            characters), followed by APP_ICON_SIZE x APP_ICON_SIZE
- *            little-endian ARGB8888 pixels. Alpha below 128 is transparent.
- * Updater installs packages on userdata. A development RAM session can
- * supply these same files in the resource bundle. Each app runs in a page
- * slot and owns the apps/<id> profile (include/fs.h).
- *
- * The desktop's UPDATER and FILER buttons open system programs. Updater
- * (/bin/sos2-updater) runs with the updater profile and exclusive access to
- * SYS_UPDATE. Filer (/bin/sos2-filer) can browse the whole file system. */
-#define APP_LIMIT     10u
 #define APP_ID_MAX    15u
 #define APP_NAME_MAX  12u
 #define APP_ICON_SIZE 48u
 
-/* An app id, which also names its profile: 1..APP_ID_MAX lowercase letters,
+/* Stored at the end of bin/program so an ordinary file copy retains
+ * everything needed to check the executable. */
+struct app_footer {
+    uint32_t abi;
+    uint8_t sha256[32];
+};
+struct app_launcher {
+    char name[APP_NAME_MAX + 1];
+    char icon;
+};
+
+/* An app id, which names its project directory: 1..APP_ID_MAX lowercase letters,
  * digits and hyphens. */
 static inline bool app_id_valid(const char *id) {
     size_t n = 0;
@@ -31,35 +30,23 @@ static inline bool app_id_valid(const char *id) {
     return n > 0;
 }
 
-/* A record stays where it is while the app is installed: processes and the
- * launcher hold pointers to it. */
+/* Processes keep stable pointers to their project while running. */
 struct app {
-    char id[APP_ID_MAX + 1], name[APP_NAME_MAX + 1];
-    const struct runtime_file *program; /* built in; NULL when installed */
-    const uint32_t *icon;
-    bool present, stored;
-    bool system; /* the system's updater or Filer, not an app */
-    /* Installed: built for another USER_ABI_VERSION, so it does not start. */
-    bool stale;
-    unsigned position;  /* installed: its app store position */
-    unsigned generation; /* userdata: active program directory, 0 or 1 */
-    uint32_t size, abi; /* installed: its package's size, ABI and SHA-256 */
-    uint8_t sha256[32];
+    struct app *next;
+    const struct runtime_file *program; /* system programs only */
+    char id[APP_ID_MAX + 1], name[APP_NAME_MAX + 1], icon;
+    bool system, runnable, changed;
 };
 
-/* Scan the bundle once it is mapped, then the app store; invalid entries are
- * skipped. */
 void apps_init(void);
-/* The apps the launcher shows, built in first: at most APP_LIMIT, none stale. */
 unsigned apps_count(void);
+unsigned apps_held_pages(void);
 const struct app *app_at(unsigned index);
-/* Every record present, stale ones too, and a lookup by id. */
-unsigned apps_records(const struct app **out, unsigned capacity);
-const struct app *apps_find(const char *id);
-/* The record for an app store position, for app_store.c to fill or clear,
- * with the icon pixels it owns. */
-struct app *apps_store_record(unsigned position, uint32_t **icon);
-/* The system's updater and Filer, or NULL when the bundle has none. */
-const struct app *apps_updater(void);
-const struct app *apps_filer(void);
+struct app *apps_find(const char *id);
+/* A missing launcher means a source-only or damaged project. A missing
+ * directory removes the record. */
+void apps_publish(const char *id, bool directory, const struct app_launcher *launcher, bool runnable);
+/* System programs, or NULL when absent from the bundle. */
+const struct app *apps_update(void);
+const struct app *apps_shell(void);
 #endif

@@ -6,7 +6,7 @@ function definitions and imports. Execution starts at `main()`.
 
 ## The prompt
 
-Rabbit opens at its prompt. Use `print` to display an expression's value: try
+Enter `rabbit` in [Shell](manual.md#shell) to open the prompt. Use `print` to display an expression's value: try
 `print(2 + 3);` and press Enter. The `...` prompt means input continues.
 After a block or function, enter a blank line or append `;` to its closing
 brace. Ctrl-C discards what you have typed, for example after an unclosed
@@ -26,10 +26,15 @@ error leaves earlier changes in place. Ctrl-C stops running code.
 modules it imports, replace the prompt's only while it runs. To keep a
 file's functions at the prompt, `import` it there.
 
-Rabbit has no editor and starts with no scripts: write and change them in
-Filer, in `/data/profiles/apps/rabbit`, a folder that is there
-once Rabbit has been opened. `:run` reads the file each time, so Rabbit can
-stay open meanwhile.
+Create a script with `edit double.ra` in Shell. Type `rabbit`, then
+`:run double`. The prompt reads the source each time, and file operations
+stay within the folder where you started Rabbit. Use `:quit` to return
+to Shell. A new prompt starts with fresh variables.
+
+To use the dock, run `new double`, then `cp double.ra /apps/double/src/main.ra`.
+Put imported modules in the same folder. Then `build double` packages the
+script and its imports with the interpreter. Opening the app runs `main()`
+and waits for a key when the script ends. Rebuild to pick up edits.
 
 ```text
 >>> :list
@@ -43,7 +48,7 @@ double
 ```
 
 The second `:list` is after `double.ra`, the script under
-[Language](#language), was saved in Filer.
+[Language](#language), was saved in Shell.
 
 ## Language
 
@@ -87,8 +92,8 @@ refers to shared storage, so changes to its elements are visible to callers.
 Use `return expr;` to return a value.
 
 `import "math";` loads the functions in `math.ra` except `main()`. Relative
-imports start in the importing file's directory, or in the app's directory
-at the prompt. Use `import "/data/math";` for an absolute path. Each module
+imports start in the importing file's directory, or in the current directory
+at the prompt. Each module
 loads once. Circular imports are errors.
 
 ### Operators, highest precedence first
@@ -229,16 +234,17 @@ bounded. Prompt declarations occupy storage until Rabbit closes.
   the prompt or `input()` waits for typing and while a script polls
   `keyboard()`, and the console then shows the 12 rows around the cursor.
   Its HIDE key puts it away until the next tap on the console.
-- **Files.** Scripts and the files of `load` and `save` are in the app's
-  own `/data`, where relative paths start: `/data/profiles/apps/rabbit` in
-  Filer. An [installed](architecture.md#storage) system keeps
-  them; a RAM session loses them at power-off. Removing the app deletes them.
+- **Files.** At the prompt, `load` and `save` use the working folder.
+  In a dock app, they start in the app's private `/data`. For `double`,
+  Shell sees those files in `/apps/double/data`. Removing the files in
+  `/apps/double/bin` keeps the data. The command `delete double` erases the
+  entire project. A RAM session loses its files at power-off.
 - **Stopping.** Ctrl-C ends a running script with `error line N: stopped`.
-  Without a keyboard that has Ctrl, close Rabbit to end a script that does
+  Without a keyboard that has Ctrl, close the app or Shell to end a script that does
   not end itself, which loses the prompt's variables and functions.
 - **Network.** TCP only, to host names as well as addresses.
-- **Sources.** The interpreter lives in `apps/rabbit/rabbit.c`, and
-  `apps/rabbit/main.c` starts the prompt. Rabbit and Filer share the SDK's
+- **Sources.** The interpreter and prompt live in `programs/shell/rabbit.c`.
+  Rabbit and Shell use the SDK's
   terminal library (`sdk/terminal/terminal.c`) for the console, the
   keyboard and the pointer; files and sockets are the C library's and
   `<sos2.h>`'s.

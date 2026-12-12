@@ -5,7 +5,7 @@
 /* Loads a bounded static executable (ELF32 on ARM32 and x86, ELF64
  * elsewhere) into an otherwise empty part of a space: an app, as private
  * copies, or the engine, which every page runs, or the GL library
- * (/lib/sos2-gles, sdk/gles), which every process maps, their read-only
+ * (/lib/gles, sdk/gles), which every process maps, their read-only
  * segments from their shared blocks. The library goes in USER_LIBRARY_BASE
  * to USER_LIBRARY_END, the others in USER_IMAGE_BASE to USER_IMAGE_END. */
 enum elf_kind { ELF_APP, ELF_ENGINE, ELF_LIBRARY };

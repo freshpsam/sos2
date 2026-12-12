@@ -1,18 +1,12 @@
-/* Filer's text editor uses a bounded buffer and the SDK terminal.
- * The status bar has SAVE and CLOSE buttons. A tap places the cursor
- * and a drag scrolls. */
+/* Shell's editor. The only touch controls are SAVE and QUIT. */
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <unistd.h>
-#include "filer.h"
+#include "shell.h"
 #include <sos2/terminal.h>
 
 #define TEXT_SIZE   32768       /* editor capacity, independent of filesystem */
 #define MAX_COLS    256          /* upper bound for the visible-line buffer */
-#define SAVE_COLS   8           /* "  SAVE  " and "  CLOSE  ", a cell apart at */
-#define CLOSE_COLS  9           /* the status bar's right end */
-
 /* The rows in view, which the touch keyboard changes: the text's, then the
  * status bar's. */
 static int scr_cols, edit_rows;
@@ -83,20 +77,15 @@ static void int_text(int value, char *out) {
     sprintf(out, "%d", value);
 }
 
-/* Where a button starts: SAVE is the first, CLOSE the second. */
-static int close_col(void) {
-    return scr_cols - CLOSE_COLS;
-}
+enum { BUTTON_COLS = 8 };
 
-static int save_col(void) {
-    return close_col() - 1 - SAVE_COLS;
-}
+static int quit_col(void) { return scr_cols - BUTTON_COLS; }
+static int save_col(void) { return quit_col() - 1 - BUTTON_COLS; }
 
-/* The bar, one row: a message, or else the file's name and [modified]; the
- * cursor's place; and the two buttons. */
+/* Show the filename, cursor position and editor controls. */
 static void draw_status(void) {
     int row = edit_rows;
-    int right = save_col() - 1;         /* the text's room, a cell short of SAVE */
+    int right = save_col() - 1;
     static char shown[MAX_COLS + 1];
     term_color(TERM_COLOR_BLACK, TERM_COLOR_LIGHT_GREY);
     term_clear(row);
@@ -135,7 +124,7 @@ static void draw_status(void) {
 
     term_color(TERM_COLOR_WHITE, TERM_COLOR_DARK_GREY);
     term_print_at("  SAVE  ", save_col(), row);
-    term_print_at("  CLOSE  ", close_col(), row);
+    term_print_at("  QUIT  ", quit_col(), row);
     term_color(TERM_COLOR_LIGHT_GREY, TERM_COLOR_BLACK);
 }
 
@@ -217,24 +206,8 @@ static void delete(void) {
     }
 }
 
-/* The text is staged beside the file: even a short write or a failed close
- * leaves the previously saved file intact. */
-static int write_text(void) {
-    static const char suffix[] = ".saving";
-    char temporary[USER_PATH_MAX + 1];
-    if (strlen(filename) + sizeof(suffix) > sizeof(temporary)) return 0;
-    strcpy(temporary, filename);
-    strcat(temporary, suffix);
-    FILE *file = fopen(temporary, "wb");
-    if (!file) return 0;
-    size_t done = fwrite(text, 1, (size_t)text_len, file);
-    if (!fclose(file) && done == (size_t)text_len && !rename(temporary, filename)) return 1;
-    unlink(temporary);
-    return 0;
-}
-
 static void save(void) {
-    if (write_text()) {
+    if (save_text(filename, text, (size_t)text_len)) {
         modified = 0;
         status_msg = "Saved";
     } else {
@@ -293,37 +266,6 @@ static void measure(void) {
     }
 }
 
-/* Put the cursor on the line and column in view at a cell, or as near as
- * the text reaches. */
-static void place_cursor(int col, int row) {
-    cursor_y = scroll_offset + row;
-    if (cursor_y > num_lines - 1) {
-        cursor_y = num_lines - 1;
-    }
-    int len = get_line_len(cursor_y);
-    cursor_x = scroll_x + col;
-    if (cursor_x > len) {
-        cursor_x = len;
-    }
-}
-
-/* Move the view by lines. The cursor stays in view, so it moves with the
- * view's edge. */
-static void scroll_view(int lines) {
-    int last = num_lines - edit_rows;
-    scroll_offset += lines;
-    if (scroll_offset > last) {
-        scroll_offset = last;
-    }
-    if (scroll_offset < 0) {
-        scroll_offset = 0;
-    }
-    int row = cursor_y - scroll_offset;
-    if (row < 0 || row >= edit_rows) {
-        place_cursor(cursor_x - scroll_x, row < 0 ? 0 : edit_rows - 1);
-    }
-}
-
 const char *edit_file(const char *path) {
     filename = path;
     text_len = cursor_x = cursor_y = scroll_offset = scroll_x = 0;
@@ -336,6 +278,7 @@ const char *edit_file(const char *path) {
     const char *problem = load();
     if (problem) return problem;
 
+    term_gestures(1);
     term_color(TERM_COLOR_LIGHT_GREY, TERM_COLOR_BLACK);
     term_clear(-1);
     measure();
@@ -344,44 +287,31 @@ const char *edit_file(const char *path) {
     for (;;) {
         int c = term_getchar();
 
-        status_msg = 0;
-        int closing = c == TERM_KEY_CTRL_Q;
         if (c == TERM_KEY_TAP) {
             int col, row;
             term_tap(&col, &row);
-            if (row < edit_rows) {
-                place_cursor(col, row);
-            } else if (row == edit_rows && col >= close_col()) {
-                closing = 1;
-            } else if (row == edit_rows && col >= save_col() && col < save_col() + SAVE_COLS) {
-                c = TERM_KEY_CTRL_S;
-            }
-        }
-        if (!closing) {
-            quit_armed = 0;
-        }
-
-        if (closing) {
-            if (!modified || quit_armed) {
-                term_clear(-1);
-                return NULL;
-            }
-            quit_armed = 1;
-            status_msg = "Unsaved: CLOSE again discards them";
-        }
-        switch (c) {
-            case TERM_KEY_CTRL_S:
+            if (row != edit_rows) continue;
+            if (col >= quit_col() && col < scr_cols) {
+                if (!modified || quit_armed) break;
+                quit_armed = 1;
+                status_msg = "QUIT again to discard";
+            } else if (col >= save_col() && col < save_col() + BUTTON_COLS) {
+                quit_armed = 0;
                 save();
-                break;
-            case TERM_KEY_RESIZE:
-                measure();
-                break;
-            case TERM_KEY_SCROLL_UP:
-                scroll_view(-1);
-                break;
-            case TERM_KEY_SCROLL_DOWN:
-                scroll_view(1);
-                break;
+            } else continue;
+            draw();
+            continue;
+        }
+        if (c == TERM_KEY_RESIZE) {
+            measure();
+            ensure_scroll();
+            draw();
+            continue;
+        }
+        if (c < ' ' && c != '\b' && c != '\n') continue;
+        status_msg = 0;
+        quit_armed = 0;
+        switch (c) {
             case TERM_KEY_UP:
                 if (cursor_y > 0) {
                     cursor_y--;
@@ -443,4 +373,7 @@ const char *edit_file(const char *path) {
         ensure_scroll();
         draw();
     }
+    term_gestures(0);
+    term_clear(-1);
+    return NULL;
 }

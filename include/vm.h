@@ -37,7 +37,7 @@ void vm_cpu_free(void *buffer, unsigned count);
 
 /* Immutable blocks of read-only pages, each shared by every address space
  * that maps it and freed with its last user: the engine's code and read-only
- * data, which every page runs, and the GL library's (/lib/sos2-gles), which
+ * data, which every page runs, and the GL library's (/lib/gles), which
  * every process maps. Create, fill through the returned cached pointer,
  * publish, then map pages read-only. Shared pages cannot be unmapped,
  * protected or cleared. */

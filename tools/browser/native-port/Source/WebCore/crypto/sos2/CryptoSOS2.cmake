@@ -19,11 +19,6 @@ set(SOS2_CRYPTO_SOURCES
 )
 list(APPEND WebCore_SOURCES ${SOS2_CRYPTO_SOURCES})
 
-# Pages seldom use it: ARM32 builds it for size, like WebCore's other crypto code.
-if (WTF_CPU_ARM)
-    set_source_files_properties(${SOS2_CRYPTO_SOURCES} PROPERTIES COMPILE_OPTIONS -Os)
-endif ()
-
 # The browser gives its pages this crypto client, for keys in structured clones.
 list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
     crypto/sos2/CryptoClientSOS2.h

@@ -27,7 +27,7 @@ struct shared_index {
 struct native_file {
     sqlite3_file base;
     int fd, level, delete_on_close;
-    int database; /* A main database in /data or /tmp: it takes the kernel lock. */
+    int database; /* A main database on writable storage: it takes the kernel lock. */
     char path[USER_PATH_MAX + 1];
     struct shared_index *shared;
     unsigned shared_locks, exclusive_locks;
@@ -307,16 +307,17 @@ static int open_file(sqlite3_vfs *vfs, sqlite3_filename name, sqlite3_file *base
         pthread_mutex_lock(&registry);
         unsigned id = ++temporary_id;
         pthread_mutex_unlock(&registry);
-        /* Pages share the browser profile's /tmp. */
+        /* Transient files are private to the process. */
         snprintf(file->path, sizeof(file->path), "/tmp/sqlite-%u-%u.tmp", (unsigned)getpid(), id);
         oflags = O_RDWR | O_CREAT | O_EXCL;
     }
     file->fd = open(file->path, oflags, 0600);
     if (file->fd < 0) return SQLITE_CANTOPEN;
     file->delete_on_close = !!(flags & SQLITE_OPEN_DELETEONCLOSE);
-    /* Read-only resources never change; only /data and /tmp need the kernel lock. */
+    /* Browser pages lock the same live database in their shared RAM session. */
     file->database = (flags & SQLITE_OPEN_MAIN_DB) &&
-                     (!strncmp(file->path, "/data/", 6) || !strncmp(file->path, "/tmp/", 5));
+                     (!strncmp(file->path, "/data/", 6) || !strncmp(file->path, "/tmp/", 5) ||
+                      !strncmp(file->path, "/session/", 9));
     pthread_mutex_lock(&registry);
     if (flags & SQLITE_OPEN_MAIN_DB) {
         for (struct native_file *other = opened; other; other = other->next)

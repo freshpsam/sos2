@@ -72,7 +72,7 @@ with every other device built (`PUBLISH=redmi2` publishes the phone alone).
 | File | Contents |
 | --- | --- |
 | `flash-boot.img` | The RAM image's whole system, with `sos2.storage=installed` |
-| `sos2-redmi2.update` | The same image, for the [updater](#updates) |
+| `sos2-redmi2.update` | The same image, for [Update](#updates) |
 | `userdata.img` | A 2 MiB SOS2 userdata seed for a fresh install |
 | `install.json` | The release, the files' sizes and SHA-256s, the commands below |
 
@@ -87,26 +87,26 @@ fastboot reboot
 ```
 
 lk2nd keeps its first 512 KiB of boot. SOS2 grows the marked littlefs to the
-stock userdata partition's capacity. It stores active apps under `/apps` and
-profiles and settings under `/data`. The 320 MiB cache stages system updates.
+stock userdata partition's capacity. It stores app projects under `/apps` and
+system program files and settings under `/data`. The 320 MiB cache stages system updates.
 Later system updates preserve userdata. A missing or unprovisioned userdata
 partition gives an installed phone a RAM session.
 
 ## Updates
 
-The updater (**UPDATER** on the desktop) needs Wi-Fi and the network time. It
-shows the running release (UTC build time, commit, `+` if uncommitted).
+Connect to Wi-Fi and sync the clock, then open **UPDATE** on the desktop.
+It shows the running release (UTC build time, commit, `+` if uncommitted).
 
-1. **CHECK FOR UPDATES** reads the app list and the release published in
+1. **CHECK FOR UPDATES** reads the system release from
    `https://freshpsam.github.io/sos2/redmi2/sos2-redmi2.update`.
 2. **INSTALL SYSTEM** (**REINSTALL** for the running release) downloads the
    boot image, about 24 MB, into cache. The kernel checks it, then writes it and
    reads it back, its first sector cleared first and written last.
 3. **RESTART** starts the new release.
 
-A failed download keeps the running release. Closing the updater does not stop
-a write; a power loss during one leaves lk2nd in fastboot, where flashing `flash-boot.img` finishes the job. A
-RAM session can check for updates. QEMU can install apps on its persistent disk. Updates are not
+A failed download keeps the running release. Closing Update does not stop
+a write. A power loss during one leaves lk2nd in fastboot, where flashing `flash-boot.img` finishes the job. A
+RAM session can check for updates. Updates are not
 signed: SHA-256s guard against damage, and whoever can publish to the Pages
 site can install software on the phone. `make publish` refuses builds with a
 Wi-Fi profile (Pages is public) or without the Wi-Fi firmware (the phone could
@@ -114,22 +114,11 @@ not update again).
 
 ## Apps
 
-Images build in no apps. Native apps such as the calculator are packages,
-`<id>.sos2app` (`include/app_store.h`). `make apps ARCH=arm32` writes them to
-`build/apps-arm32` with an `index.txt`. `make publish-apps ARCH=arm32` uploads them under
-`apps-arm32/` on Pages. The Redmi 2 and Nexus 5 share the
-[ARM32 app index](https://freshpsam.github.io/sos2/apps-arm32/index.txt).
-
-After **CHECK FOR UPDATES** the updater lists every published or installed app.
-
-- **INSTALL** or **UPDATE** downloads a package; the kernel checks it and its
-  program and writes it into the app store. It starts at its next launch.
-- **REMOVE** takes it out and deletes its files.
-- A running app is neither updated nor removed; one built for another system
-  ABI waits for a matching system or app update.
-- The launcher supports ten apps. Updates stream into a second directory on
-  userdata and switch versions after verification. A package can be up to
-  2,147,483,647 bytes, subject to available space and the executable limits.
+The dock starts empty. Build apps locally in [Shell](manual.md#building-and-installing).
+Run `new hello`, write `main.c` or `main.ra` in `/apps/hello/src`, then run
+`build hello`. Tap **Home** and open **hello** from the dock.
+The installed system keeps your sources, builds and app data on userdata.
+RAM sessions keep them only until reboot.
 
 ## Packaging options
 
@@ -151,7 +140,7 @@ After **CHECK FOR UPDATES** the updater lists every published or installed app.
 
 ## Persistent storage
 
-The persistent image (started with `fastboot boot`) keeps profiles on one GPT
+The persistent image (started with `fastboot boot`) keeps data on one GPT
 partition, which no SOS2 tool creates. The kernel accepts only a single
 partition named `sos2-data`, type GUID `0f8d5c18-7f04-4af2-98d5-937c32e075a7`,
 4 KiB aligned, at least 2 MiB, in a valid primary GPT, holding a marked SOS2

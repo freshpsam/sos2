@@ -1,5 +1,6 @@
 #ifndef SOS2_PAGE_HOST_H
 #define SOS2_PAGE_HOST_H
+#include "desktop_ui.h"
 #include "graphics.h"
 #include "touch.h"
 #include "vm.h"
@@ -37,22 +38,6 @@ int32_t page_host_surface_present(unsigned slot, const struct vm_space *,
 uint32_t page_host_display_latency_us(void);
 /* Every surface's width, the screen's (include/display.h). */
 unsigned page_host_surface_width(void);
-/* The desktop's measures, its Wi-Fi screen's too: 16-pixel margins at the
- * sides; buttons and text fields 36 pixels tall, a button 104 wide (a
- * password's eight characters at the labels' size), as wide as two with
- * their gap, or, for a pair that takes a row (the Wi-Fi screen's), half the
- * width between the margins each, 12 apart; 6 pixels between the buttons, fields or cards of one group and
- * 12 between groups, the top bar being one, with 6 above and below its
- * buttons. Text starts at the margin, and 8 pixels inside a field or card. */
-enum {
-    DESKTOP_MARGIN = 16,
-    DESKTOP_GAP = 6,
-    DESKTOP_SPACE = 12,
-    CONTROL_HEIGHT = 36,
-    BUTTON_WIDTH = 104,
-    BUTTON_PITCH = BUTTON_WIDTH + DESKTOP_GAP,
-    WIDE_BUTTON = BUTTON_PITCH + BUTTON_WIDTH
-};
 /* A button CONTROL_HEIGHT tall, its label centred at the labels' size; marked
  * (chosen, or its program running), a green bar under the label, as under a
  * running app in the dock. */

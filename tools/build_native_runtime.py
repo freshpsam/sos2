@@ -57,7 +57,9 @@ def sources(*names, fetch=False):
             continue
         path=DOWNLOADS/record['url'].rsplit('/',1)[1]
         if fetch: download(record['url'],path,record['sha256'])
-        else: source_tree(path,BASE/'src'/record.get('directory',path.name.removesuffix('.tar.gz').removesuffix('.tar.xz')),record['sha256'])
+        else:
+            directory = record.get('directory', path.name.removesuffix('.tar.gz').removesuffix('.tar.xz'))
+            source_tree(path, BASE/'src'/directory, record['sha256'], flat=record.get('flat', False))
 
 
 def run(command,directory,label,env=None):
@@ -163,7 +165,7 @@ def program_sources(directory):
     return sources
 
 
-def build_program(directory, out, libraries, *, includes=()):
+def build_program(directory, out, libraries, *, includes=(), extra_inputs=()):
     """Link an SDK C program and return the stripped ELF path."""
     for library in [*libraries, 'graphics']:
         if not re.fullmatch(r'[a-z0-9_]+', library) or not (SYSROOT/'lib'/f'lib{library}.a').is_file():
@@ -171,7 +173,8 @@ def build_program(directory, out, libraries, *, includes=()):
     out.mkdir(parents=True, exist_ok=True)
     linked, stripped = out/'program.elf', out/'program'
     subprocess.run([arch.tool('gcc'), *sdk_flags(), '-Wall', '-Wextra', '-Werror',
-                    *[f'-I{path}' for path in includes], *program_sources(directory), '-o', linked, *link_flags(),
+                    *[f'-I{path}' for path in includes], *program_sources(directory), *extra_inputs,
+                    '-o', linked, *link_flags(),
                     *[f'-l{library}' for library in libraries], '-lgraphics', *link_libraries()],
                    cwd=ROOT, check=True)
     subprocess.run([arch.tool('strip'), '--strip-unneeded', '-o', stripped, linked], check=True)
@@ -206,7 +209,7 @@ def sdk_library(name, source):
 
 
 def prepare_c_sdk(jobs):
-    """Prepare the selected compiler's SDK once, including across concurrent app builds."""
+    """Prepare the selected compiler's SDK once across concurrent builds."""
     build = BASE/'sdk'
     build.mkdir(parents=True, exist_ok=True)
     stamp = build/'.c-sdk-ready'

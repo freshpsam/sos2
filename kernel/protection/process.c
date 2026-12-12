@@ -6,7 +6,6 @@
 #include "page_host.h"
 #include "runtime_files.h"
 #include "apps.h"
-#include "app_store.h"
 #include "userdata_apps.h"
 #include "system_clock.h"
 #include "battery.h"
@@ -223,10 +222,10 @@ extern char __image_start[], __image_end[];
  * comma-separated (programs/browser/web_main.cpp), to compare the engine's
  * tiers without rebuilding it. */
 static char engine_options[USER_START_OPTIONS_MAX];
-static const char browser_program[] = "/bin/sos2-browser";
+static const char browser_program[] = "/bin/browser";
 /* The GL library (sdk/gles), which every process maps; programs that link
  * libgles use it. */
-static const char gl_library[] = "/lib/sos2-gles";
+static const char gl_library[] = "/lib/gles";
 
 /* The CPUs that run threads: CPU 0 keeps to the kernel's services when
  * others run. */
@@ -249,17 +248,11 @@ static bool spawn(struct process *p, uint32_t pid, const struct app *app) {
     *p = (struct process){.next = p->next, .pid = pid, .state = RUNNABLE, .app = app};
     spin_unlock(&sched);
     const struct runtime_file *program = app ? app->program : runtime_file_find(browser_program);
-    if (!program && !(app && app->stored)) return false;
+    if (!program && (!app || app->system)) return false;
     /* A failed start is removed without another reap: release the per-process
      * file tables here, or the pool baseline check would report a leak. */
-    char profile[FS_PROFILE_MAX] = "browser";
-    if (app && app->system) strcpy(profile, "updater");
-    else if (app) {
-        memcpy(profile, "apps/", 5);
-        strcpy(profile + 5, app->id);
-    }
-    /* Filer has the whole file system in place of a profile. */
-    if (!fs_space_init(&p->files, app && app == apps_filer() ? 0 : profile)) {
+    const char *name = app ? app->id : "browser";
+    if (!fs_space_init(&p->files, name, app && !app->system)) {
         fs_space_close(&p->files);
         return false;
     }
@@ -267,7 +260,7 @@ static bool spawn(struct process *p, uint32_t pid, const struct app *app) {
         fs_space_close(&p->files);
         return false;
     }
-    /* Installed programs are verified and loaded directly from userdata. */
+    /* Built apps are verified and loaded directly from the data volume. */
     user_ptr entry;
     uint32_t size = program ? program->size : 0;
     const void *image = program ? runtime_file_data(program) : 0;
@@ -339,7 +332,7 @@ bool process_init(struct platform_devices *devices, uintptr_t dtb) {
     smp_init(devices);
     boot_progress_report(BOOT_STORAGE, 0, 0);
     fs_init(devices);
-    app_store_load();
+    userdata_apps_load();
     page_host_redraw();
     boot_progress_report(BOOT_SECURITY, 0, 0);
     random_ready = entropy_init(devices);
@@ -360,7 +353,7 @@ bool process_init(struct platform_devices *devices, uintptr_t dtb) {
     redmi2_startup_wait_wifi();
     redmi2_adreno_init();
 #endif
-    baseline_pages = pages_available();
+    baseline_pages = pages_available() + apps_held_pages();
     return true;
 }
 
@@ -749,12 +742,9 @@ static void syscall(struct process *p) {
         }
         case SYS_HAPTIC_TAP: r[0] = (user_reg)page_host_haptic_tap(p->pid - 1); break;
         case SYS_UPDATE:
-            /* The system's updater's alone; INFO and APPS need no I/O. */
-            if (!p->app || p->app != apps_updater()) r[0] = (user_reg)USER_ENOSYS;
+            if (!p->app || p->app != apps_update()) r[0] = (user_reg)USER_ENOSYS;
             else if ((uint32_t)r[0] == USER_UPDATE_INFO)
                 r[0] = (user_reg)system_update_info(&p->space, r[1]);
-            else if ((uint32_t)r[0] == USER_UPDATE_APPS)
-                r[0] = (user_reg)system_update_apps(&p->space, r[1], (uint32_t)r[2]);
             else t->state = T_SERVICE;
             break;
         case SYS_BROWSER_COMMAND: {
@@ -1022,8 +1012,10 @@ static void service_work(void *argument) {
         }
     }
     if (p->parked) return;
+    const struct app *app = p->app;
     remove_process(p);
-    unsigned held = gpu_client_kept_pages() + network_held_pages();
+    if (app && app->changed) userdata_app_closed(app);
+    unsigned held = gpu_client_kept_pages() + network_held_pages() + apps_held_pages();
     if (!processes && pages_available() + held != baseline_pages) panic("process page leak");
 }
 

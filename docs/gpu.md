@@ -36,7 +36,7 @@ surfaceless EGL, OpenGL ES, and the softpipe (CPU) and, on ARM32, freedreno
 phones; elsewhere there is no node.
 
 `tools/build_native_gles.py` links them into one system library,
-`/lib/sos2-gles` (`sdk/gles`), at `USER_LIBRARY_BASE`. The kernel maps it
+`/lib/gles` (`sdk/gles`), at `USER_LIBRARY_BASE`. The kernel maps it
 into every process: its code and constants are one copy that every process
 shares, and each process has its own data, its zeroed part taken as it is
 touched.
@@ -46,9 +46,9 @@ touched.
 | Shared code and constants | 9.3 MB | 9.7 MB | 11.0 MB | 11.3 MB |
 | A process's data / zeroed data | 11 / 251 KB | 15 / 296 KB | 10 / 249 KB | 22 / 296 KB |
 
-Programs reach it through `libgles` (an app's `"libraries": ["gles"]`):
-stubs for every EGL 1.5 and OpenGL ES 3.2 function, which
-`sos2_gles_start` fills by name from the library's `eglGetProcAddress`
+Programs built with the full SDK reach it through `libgles`, which provides
+stubs for every EGL 1.5 and OpenGL ES 3.2 function.
+`sos2_gles_start` fills them by name from the library's `eglGetProcAddress`
 before the program's constructors run (from `.preinit_array`).
 
 - The library keeps no state of the process's own. Memory, `errno` and

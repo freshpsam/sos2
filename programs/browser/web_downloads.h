@@ -5,8 +5,8 @@
 // policy saves (convertMainResourceLoadToDownload: an attachment, or a type
 // the browser cannot show; web_navigation.cpp). Each goes into the
 // browser's /data/downloads, made when first needed: its durable volume,
-// the one place a page writes that outlives a restart, where Filer finds
-// it as /data/profiles/browser/downloads and a file control's chooser
+// the one place a page writes that outlives a restart, where Shell finds
+// it as /data/browser/downloads and a file control's chooser
 // (web_picker.h) as /data/downloads, to upload it again.
 // A file takes the name the link or the server gives, else the last part of
 // its address, else "download", made safe (no folders, control characters,

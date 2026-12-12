@@ -5,9 +5,8 @@ The source-backed contract and device prerequisites are in docs/redmi2.md.
 Only a verified Redmi 2 ELF/raw pair and a minimal wt88047 DTB are accepted.
 With --install-dir, the same image, its data kept on the eMMC, also becomes
 the installed system: flash-boot.img for lk2nd's boot partition, and
-sos2-redmi2.update, which the system's updater, /bin/sos2-updater, downloads
-(docs/redmi2.md#installing). Updater installs native apps from the separate
-ARM32 catalog built by make apps (docs/redmi2.md#apps).
+sos2-redmi2.update, which Update (/bin/update) downloads
+(docs/redmi2.md#installing).
 """
 
 import argparse
@@ -22,8 +21,8 @@ import system_image
 from android_boot import PAGE_SIZE, align, android_ramdisk, parse_dtb, with_jsc_options
 from android_boot import qcom_resource_bundle as resource_bundle
 from host_tools import write_outputs
-from runtime_bundle import PackagingError, bundle_files
-from system_image import app_ids, install_outputs, sorz, unpack_resources, validate_release
+from runtime_bundle import PackagingError
+from system_image import install_outputs, sorz, unpack_resources, validate_release
 # These helpers were first exposed by the lk2nd packager. Keep existing host scripts working.
 from system_image import (apply_filters, arm32_runs, arm64_branches, arm_branches, branch_filters,
                           filters_valid, fresh_userdata, sorb, thumb_branches)
@@ -117,7 +116,7 @@ def android_image(payload, cmdline, ramdisk, kernel_address=ARM32_KERNEL_ADDRESS
                                      second_address, tags_address, name)
 
 
-def make_boot_image(kernel, elf, dtb, resources=None,extra_files=None,ram_only=False,release=None,strip_apps=False,jsc=None):
+def make_boot_image(kernel, elf, dtb, resources=None,extra_files=None,ram_only=False,release=None,jsc=None):
     cmdline = CMDLINE
     if resources is not None:
         # MSM8916 forces ramdisks to 0x82000000; the full browser crosses
@@ -135,7 +134,7 @@ def make_boot_image(kernel, elf, dtb, resources=None,extra_files=None,ram_only=F
     payload, image_size = boot_payload(kernel, elf, dtb)
     if extra_files and resources is None:raise PackagingError('Wi-Fi provisioning requires native browser resources')
     if release is not None and resources is None:raise PackagingError('a release name requires a resource bundle')
-    expanded=resource_bundle(resources,extra_files,ram_only,release,strip_apps) if resources is not None else None
+    expanded=resource_bundle(resources,extra_files,ram_only,release) if resources is not None else None
     ramdisk=compress_resources(expanded) if expanded is not None else b''
     kernel_address = ARM32_KERNEL_ADDRESS
     image_format = "Android boot v0; uncompressed ARM32 zImage-shaped image followed by one DTB"
@@ -156,6 +155,7 @@ def make_boot_image(kernel, elf, dtb, resources=None,extra_files=None,ram_only=F
         "kernel_file_bytes": len(kernel),
         "dtb_bytes": len(dtb),
         "boot_image_bytes": len(image),
+        "boot_free_bytes": BOOT_PARTITION_SPACE - len(image),
         "page_size": PAGE_SIZE,
         "cmdline": cmdline.decode("ascii"),
         "framebuffer_relocation": resources is not None,
@@ -189,9 +189,6 @@ def make_boot_image(kernel, elf, dtb, resources=None,extra_files=None,ram_only=F
             'lk2nd continuous-splash framebuffer relocation support',
             'reported RAM and live framebuffer must not overlap the ramdisk or expanded resources']
     if release is not None:manifest['release']=release
-    if resources is not None:
-        manifest['resources']['apps']=app_ids(bundle_files(expanded))
-        if strip_apps:manifest['resources']['apps_left_out']=app_ids(bundle_files(resources))
     return image, manifest
 
 
@@ -202,8 +199,7 @@ def update_header(release, boot, board=BOARD):
 def make_install_files(kernel, elf, dtb, ramdisk, release, jsc=None):
     """The installed system from a RAM image's compressed resources: lk2nd's
     boot partition gets the same boot image with sos2.storage=installed, which
-    keeps apps and data on userdata. The update package carries it for the
-    updater."""
+    keeps apps and data on userdata. The update package contains that same image."""
     expanded = unpack_resources(ramdisk)
     files = {}
     for i in range(struct.unpack_from("<I", expanded, 12)[0]):
@@ -239,7 +235,7 @@ def main(argv=None):
     parser.add_argument('--wifi-firmware-dir',type=Path,help='local matching wcnss.mdt, split segments and board NV')
     parser.add_argument('--wifi-profile',type=Path,help='explicit Wi-Fi profile created by tools/redmi2_wifi.py')
     parser.add_argument('--adreno-firmware-dir',type=Path,help='pinned A306 firmware pair and redistribution notices')
-    parser.add_argument('--release',help='the build\'s name for the updater, 1-47 printable ASCII characters')
+    parser.add_argument('--release',help='the build\'s name shown in Update, 1-47 printable ASCII characters')
     parser.add_argument('--jsc',help='JavaScriptCore options for pages, comma-separated (the sos2.jsc= boot argument)')
     parser.add_argument('--install-dir',type=Path,help='also write the installed system and update package here (RAM-only images)')
     args = parser.parse_args(argv)
@@ -270,10 +266,9 @@ def main(argv=None):
             raise PackagingError("output must not overwrite an input file")
         kernel, elf, dtb = (path.read_bytes() for path in inputs)
         resources = args.resources.read_bytes() if args.resources else None
-        # The phone's images build in no apps: the updater is part of the system.
         image, manifest = make_boot_image(kernel, elf, dtb,
                                           resources=resources,extra_files=extra_files,ram_only=args.ram_only,
-                                          release=args.release,strip_apps=resources is not None,jsc=args.jsc)
+                                          release=args.release,jsc=args.jsc)
         outputs = [(args.output, image),
                    (manifest_path, (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))]
         if args.install_dir:
@@ -285,7 +280,7 @@ def main(argv=None):
     except (OSError, PackagingError) as exc:
         print(f"Cannot package Redmi 2 image: {exc}", file=sys.stderr)
         return 1
-    print(f"Created boot image: {args.output} ({len(image)} bytes)")
+    print(f"Created boot image: {args.output} ({len(image)} bytes, {manifest['boot_free_bytes']} bytes free after lk2nd)")
     print(f"Manifest: {manifest_path}; no device was accessed.")
     if args.install_dir:
         print(f"Installed system and update: {args.install_dir} ({', '.join(INSTALL_FILES)})")

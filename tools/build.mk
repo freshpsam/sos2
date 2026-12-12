@@ -290,7 +290,7 @@ $(HOST_TOOLS): tools/build.mk
 	$(HOST_CC) $(HOST_CFLAGS) $(HOST_TOOL_FLAGS) -MM -MP -MT $@ $(filter %.c,$^) > $@.d
 	$(HOST_CC) $(HOST_CFLAGS) $(HOST_TOOL_FLAGS) $(filter %.c,$^) $(HOST_TOOL_LIBS) -o $@
 
-# The updater identifies the board. The store and AHCI also use its boot limit.
+# Update identifies the board. The store and AHCI also use its boot limit.
 $(filter %/kernel/protection/system_update.o %/kernel/protection/emmc_store.o %/boards/pc/ahci.o,$(PHONE_OBJECTS) $(GTA7LITE_OBJECTS) $(NEXUS5_OBJECTS) $(PC_OBJECTS) $(PC_X86_OBJECTS)): $(TARGETS_MK)
 
 -include $(QEMU_OBJECTS:.o=.d) $(PHONE_OBJECTS:.o=.d) $(ARM64_OBJECTS:.o=.d) $(X64_OBJECTS:.o=.d) \

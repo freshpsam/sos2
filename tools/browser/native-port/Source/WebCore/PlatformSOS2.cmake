@@ -19,19 +19,16 @@ if (NOT WTF_CPU_ARM)
     list(APPEND WebCore_LIBRARIES ${SOS2_BROTLIENC} ${SOS2_BROTLICOMMON})
 endif ()
 
-# ARM32 builds the code pages run least, or least of, for size: the
-# JavaScript bindings (a quarter of WebCore's code), SVG, editing, the
-# inspector's backend, the Modules (Web Audio, WebCodecs, IndexedDB and the
-# other APIs' glue), workers and the like, so that the Nexus 5's system fits
-# its 22 MiB boot partition. Unified sources come bundled by top directory
-# (UnifiedSource-svg-3.cpp); a bundle that does not exist takes no harm.
+# Leave room for Shell and TinyCC on the Nexus 5. Keep parsing, style and
+# layout at -O2 to avoid the slowdown from -Os in those paths. Unified
+# sources come bundled by top directory (UnifiedSource-html-1.cpp, etc.).
 if (WTF_CPU_ARM)
-    foreach (group JSBindings svg inspector editing accessibility xml mathml crypto fileapi history
-                   worklets Modules workers)
+    target_compile_options(WebCore PRIVATE -Os -fno-asynchronous-unwind-tables)
+    foreach (group html dom css style layout rendering page)
         foreach (index RANGE 1 100)
             set_source_files_properties(
                 ${WebCore_DERIVED_SOURCES_DIR}/unified-sources/UnifiedSource-${group}-${index}.cpp
-                PROPERTIES COMPILE_OPTIONS -Os)
+                PROPERTIES COMPILE_OPTIONS -O2)
         endforeach ()
     endforeach ()
 endif ()

@@ -1,6 +1,6 @@
 #ifndef SOS2_SYSTEM_H
 #define SOS2_SYSTEM_H
-/* What the engine, the updater and libraries such as Mesa and SQLite use
+/* What the engine, Update and libraries such as Mesa and SQLite use
  * beneath the C library; apps use <sos2.h>. As there, a function returns 0
  * or more, or a negative errno value, and none sets errno. */
 #include <stddef.h>
@@ -35,7 +35,7 @@ int sos2_thread_wake(uint32_t *word, unsigned count);
 int sos2_thread_suspend(pthread_t thread, struct user_thread_context *context);
 int sos2_thread_resume(pthread_t thread);
 
-/* Locks a /data or /tmp path against other processes; 0 releases it. At most
+/* Locks a writable path. Pass 0 to release the lock. At most
  * one process holds a path, a process at most four, and a lock ends with its
  * process. Taking a lock reopens this process's open file if another process
  * wrote it since; releasing one commits this process's writes. -EBUSY while
@@ -50,7 +50,7 @@ int sos2_path_absolute(const char *path, char out[USER_PATH_MAX + 1]);
 /* SYS_GPU, Mesa's: argument is a structure's address, or a handle for
  * USER_GPU_ADRENO_CLOSE. */
 int sos2_gpu(unsigned operation, uintptr_t argument);
-/* SYS_UPDATE, the updater's; size counts the bytes at data, and is 0 for
+/* Only Update can call SYS_UPDATE. The size counts bytes at data and is 0 for
  * USER_UPDATE_INFO, which fills a struct user_update_info there. -EAGAIN while
  * USER_UPDATE_FINISH has more to do. */
 int sos2_update(unsigned operation, void *data, uint32_t size);

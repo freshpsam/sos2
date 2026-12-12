@@ -8,8 +8,7 @@ BIOS PC starts too (make x86-run); never accesses a disk. Writes to
                     sos2.storage=installed in its boot information: v86's
                     "Kernel image (bzimage)"
   sos2-x86.initrd   its resources, engine included, as on x64
-                    (tools/package_pc.py): SORZ-compressed, without the
-                    apps, which the updater installs, and with a RAM-only
+                    (tools/package_pc.py): SORZ-compressed, with a RAM-only
                     storage policy, which that command line lifts for a data
                     disk
   sos2-x86-data.img that data disk: a GPT with a sos2-data partition
@@ -130,7 +129,7 @@ def install_files(release, image, ramdisk, disk):
         f'it starts in a web browser: under Setup on https://copy.sh/v86/, give {NAMES[0]} as the kernel image '
         f'(bzImage), {NAMES[1]} as the initrd and, to keep apps and data, {NAMES[2]}, uncompressed, as the hard '
         'disk image; set the memory to 2048 MB and turn ACPI on. Before leaving, save the disk with Get hard '
-        'disk image and start from that file next time. Apps update from the updater; the system with new '
+        'disk image and start from that file next time. Build apps in Shell. Replace the system with new '
         'files from here (docs/x86.md):',
         [f'xz -dk {NAMES[2]}.xz'])
     return outputs

@@ -9,8 +9,8 @@
  *   fastboot flash boot flash-boot.img   the installed system's image
  *   fastboot reboot
  *   fastboot reboot bootloader     Samsung's download mode, for Heimdall
- * A download is staged in cache until flash writes it as the updater writes an
- * update (kernel/protection/system_update.c). In a CPU 0 panic's loop
+ * A download is staged in cache until flash writes it through the same
+ * service as Update (kernel/protection/system_update.c). In a CPU 0 panic's loop
  * (kernel/platform.c) the service worker cannot be resumed: there a flash
  * needs it idle. Nothing restarts while a system update is being written. */
 

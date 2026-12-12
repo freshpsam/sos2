@@ -13,15 +13,14 @@ the firmware's memory hole at 0x07B00000, which holds the splash). The
 installed system (include/system_store.h) is the same image with
 sos2.storage=installed, which the 22 MiB boot partition holds whole and which
 keeps its apps and data on an explicitly provisioned userdata partition
-(boards/nexus5/emmc.c). Updater installs apps from the ARM32 catalog shared
-with the Redmi 2. With
+(boards/nexus5/emmc.c). With
 --wifi-firmware, the image carries the Wi-Fi chip's firmware and its board's
 calibration from the stock system partition (boards/nexus5/wifi.c); with
 --wifi-profile too, a profile made by tools/redmi2_wifi.py, which the phone
 joins at boot (the image then holds the network's key: keep it private).
 Writes boot.img and boot.img.json to --output-dir, and with --install-dir
 what tools/publish_pages.py publishes there: flash-boot.img, sos2-nexus5.update
-(the updater's file), a fresh userdata.img and install.json. See docs/nexus5.md.
+(the update package), a fresh userdata.img and install.json. See docs/nexus5.md.
 """
 
 import argparse
@@ -35,7 +34,7 @@ import sys
 from android_boot import align, android_image, parse_dtb, qcom_resource_bundle, validate_arm32_kernel, with_jsc_options
 from host_tools import write_outputs
 from runtime_bundle import PackagingError, bundle_files
-from system_image import app_ids, install_outputs, sorb, sorz
+from system_image import install_outputs, sorb, sorz
 from targets import TARGETS
 from redmi2_wifi import WifiError, profile_bytes
 
@@ -99,7 +98,7 @@ def main(argv=None):
     parser.add_argument('--elf', type=Path, required=True, help='build/nexus5-arm32/kernel.elf')
     parser.add_argument('--dtb', type=Path, required=True, help='build/nexus5/boot.dtb')
     parser.add_argument('--resources', type=Path, required=True, help='the ARM32 native-web.bundle')
-    parser.add_argument('--release', required=True, help="the build's name, shown by the updater")
+    parser.add_argument('--release', required=True, help="the build's name, shown in Update")
     parser.add_argument('--jsc', help='JavaScriptCore options for pages, comma-separated (the sos2.jsc= boot argument)')
     parser.add_argument('--wifi-firmware', type=Path,
                         help='folder with the stock fw_bcmdhd.bin and bcmdhd.cal; without it, no Wi-Fi')
@@ -120,7 +119,7 @@ def main(argv=None):
         if align(len(kernel) + len(dtb), PAGE_SIZE) > allocation:
             raise PackagingError("the kernel's allocation must hold the bootloader's copy of it and its DTB")
         bundle = args.resources.read_bytes()
-        expanded = qcom_resource_bundle(bundle, ram_only=True, release=args.release, strip_apps=True)
+        expanded = qcom_resource_bundle(bundle, ram_only=True, release=args.release)
         if args.wifi_profile and not args.wifi_firmware:
             raise PackagingError('a Wi-Fi profile needs the Wi-Fi firmware')
         files = bundle_files(expanded)
@@ -169,8 +168,8 @@ def main(argv=None):
             'ramdisk_bytes': len(ramdisk),
             'expanded_bytes': len(expanded),
             'boot_image_bytes': len(image),
+            'boot_free_bytes': BOOT_PARTITION_SIZE - len(image),
             'cmdline': cmdline.decode('ascii'),
-            'apps_left_out': app_ids(bundle_files(bundle)),
             'wifi_firmware': bool(args.wifi_firmware),
             'adreno_firmware': bool(args.adreno_firmware_dir),
             'wifi_profile': bool(args.wifi_profile),
@@ -181,7 +180,7 @@ def main(argv=None):
         outputs = [(args.output_dir / 'boot.img', image),
                    (args.output_dir / 'boot.img.json', json.dumps(manifest, indent=2).encode() + b'\n')]
         if args.install_dir:
-            # The updater's file is the image after its 4 KiB header
+            # The update package contains a 4 KiB header followed by the image
             # (kernel/protection/system_update.c).
             files = install_outputs(args.release, BOARD, INSTALL_FILES, installed,
                                     bool(args.wifi_profile), installed_cmdline,
@@ -199,7 +198,8 @@ def main(argv=None):
         write_outputs(outputs)
     except (OSError, subprocess.CalledProcessError, PackagingError) as error:
         parser.exit(1, f'{error}\n')
-    print(f"{args.output_dir / 'boot.img'}: {len(image)} bytes, sha256 {manifest['sha256']['boot_image']}")
+    print(f"{args.output_dir / 'boot.img'}: {len(image)} bytes, {manifest['boot_free_bytes']} bytes free "
+          f"in boot, sha256 {manifest['sha256']['boot_image']}")
     if args.install_dir:
         print(f"{args.install_dir / 'flash-boot.img'}: {len(installed)} bytes, with userdata.img, the update and install.json")
     if not args.wifi_firmware:

@@ -76,8 +76,14 @@ int main(int argc, char **argv) {
     if (ok) ok = lfs_format(&fs, &config) == 0 && lfs_mount(&fs, &config) == 0;
     if (ok) {
         ok = !lfs_mkdir(&fs, "/apps") && !lfs_mkdir(&fs, "/data") &&
-             !lfs_mkdir(&fs, "/data/settings") && !lfs_mkdir(&fs, "/data/profiles") &&
+             !lfs_mkdir(&fs, "/data/settings") &&
              !lfs_setattr(&fs, "/", USERDATA_LAYOUT_ATTR, USERDATA_LAYOUT, USERDATA_LAYOUT_BYTES);
+        const char *programs[] = {SYSTEM_PROGRAM_DIRS};
+        for (unsigned i = 0; ok && i < sizeof(programs) / sizeof(*programs); ++i) {
+            char path[32];
+            snprintf(path, sizeof(path), "/data/%s", programs[i]);
+            ok = !lfs_mkdir(&fs, path);
+        }
         if (lfs_unmount(&fs)) ok = false;
     }
     if (fclose(f)) ok = false;
