@@ -1,0 +1,26 @@
+ARM CMP sets the flags and has no destination register. Keep its Rd field
+zero even when the value being tested is outside r0, as in errno == EINTR
+after a failed read.
+
+--- a/arm-gen.c
++++ b/arm-gen.c
+@@ -1556,4 +1556,5 @@ void gen_opi(int op)
+ {
+   int c, func = 0;
++  int compare = op >= TOK_ULT && op <= TOK_GT;
+   uint32_t opc = 0, r, fr;
+   unsigned short retreg = REG_IRET;
+@@ -1677 +1678 @@
+-	  r=intr(vtop[-1].r=get_reg_ex(RC_INT,regmask(vtop[-1].r)));
++	  r=compare ? 0 : intr(vtop[-1].r=get_reg_ex(RC_INT,regmask(vtop[-1].r)));
+@@ -1687,8 +1688,8 @@
+       }
+-      r=intr(vtop[-1].r=get_reg_ex(RC_INT,two2mask(vtop->r,vtop[-1].r)));
++      r=compare ? 0 : intr(vtop[-1].r=get_reg_ex(RC_INT,two2mask(vtop->r,vtop[-1].r)));
+       o(opc|(c<<16)|(r<<12)|fr);
+ done:
+       vtop--;
+-      if (op >= TOK_ULT && op <= TOK_GT)
++      if (compare)
+         vset_VT_CMP(op);
+       break;

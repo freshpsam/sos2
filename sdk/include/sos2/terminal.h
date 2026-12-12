@@ -44,7 +44,8 @@ enum {
     TERM_COLOR_WHITE = 15,
 };
 
-/* Before any other call: the terminal, cleared. */
+/* Start with a cleared terminal before using term_* directly. Shell-built
+ * C apps also start it on their first standard input or output. */
 void term_start(void);
 
 /* Keys. term_getchar waits for one and term_keyboard returns the next one or

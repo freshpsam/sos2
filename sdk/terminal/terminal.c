@@ -1,6 +1,7 @@
 /* The terminal (sos2/terminal.h) on a program's surface: 12 by 18 pixel
  * cells in the desktop's 5x7 font (kernel/graphics.c) at twice its size, 24
  * rows of 53 or more. A Shell over Telnet uses a text stream instead. */
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@
 #include <sos2/graphics.h>
 #include <sos2/system.h>
 #include <sos2/terminal.h>
+#include "../runtime/console.h"
 
 enum {
     HEIGHT = USER_SURFACE_HEIGHT,
@@ -61,6 +63,7 @@ static unsigned paste_at, paste_length;
 static bool keyboard_on, keyboard_refused, keyboard_unwanted;
 static int shown; /* the rows the last surface event gave: 0 off the screen */
 static bool running, gestures;
+static bool console_output; /* standard output since the last wait for a key */
 static uint64_t keys_wanted_at, pumped_at;
 static int mouse_x, mouse_y, buttons;
 static bool finger, moved;
@@ -525,8 +528,7 @@ int term_keyboard(void) {
     return next_key();
 }
 
-/* Shows what was printed, then sleeps until input arrives. */
-int term_getchar(void) {
+static int wait_key(void) {
     for (;;) {
         want_keys();
         if (!paste) pump();
@@ -535,6 +537,19 @@ int term_getchar(void) {
         if (term_stop) return TERM_KEY_CTRL_C;
         read_events(USER_THREAD_WAIT_FOREVER);
     }
+}
+
+/* A raw read or term_getchar bypasses Newlib's flush of a line-buffered
+ * prompt. Do this once per wait, leaving redirected output alone. */
+static void begin_input(void) {
+    if (!cols) term_start();
+    if (isatty(STDOUT_FILENO)) fflush(stdout);
+    console_output = false;
+}
+
+int term_getchar(void) {
+    if (sos2_console_write) begin_input();
+    return wait_key();
 }
 
 int term_mouse(int *x, int *y) {
@@ -638,4 +653,75 @@ void term_start(void) {
                                   .format = PIXEL_ARGB8888};
     redraw = true;
     term_clear(-1);
+}
+
+/* A C app can use stdio alone, alongside term_* calls, or never use the
+ * terminal at all. Leave its surface alone until the first console I/O. */
+static int console_write(const void *buffer, size_t length) {
+    if (!cols) term_start();
+    const char *bytes = buffer;
+    for (size_t i = 0; i < length; ++i) {
+        if (bytes[i] == '\r') col = 0;
+        else emit(bytes[i]);
+    }
+    show();
+    console_output = true;
+    return (int)length;
+}
+
+static int read_line(char *line, size_t capacity) {
+    begin_input();
+    size_t n = 0;
+    while (n < capacity) {
+        int key = wait_key();
+        if (key == TERM_KEY_CTRL_D) break;
+        if (key == TERM_KEY_CTRL_C) {
+            term_print("^C\n");
+            show();
+            errno = EINTR;
+            return -1;
+        }
+        if (key == TERM_KEY_BACKSPACE) {
+            if (n) {
+                --n;
+                emit('\b');
+            }
+        } else if (key == TERM_KEY_ENTER || key == '\t' || (key >= ' ' && key <= '~')) {
+            line[n++] = (char)key;
+            emit((char)key);
+            if (key == TERM_KEY_ENTER) break;
+        }
+    }
+    show();
+    return (int)n;
+}
+
+/* Edit and echo a whole line even for a one-byte read. Short reads leave
+ * the rest here for the next call. */
+static int console_read(void *buffer, size_t length) {
+    static char line[4096];
+    static size_t at, end;
+    if (at == end) {
+        int count = read_line(line, sizeof(line));
+        if (count <= 0) return count;
+        at = 0;
+        end = count;
+    }
+    if (length > end - at) length = end - at;
+    memcpy(buffer, line + at, length);
+    at += length;
+    return (int)length;
+}
+
+/* Newlib calls exit handlers before flushing its streams. Keep a final
+ * result visible, as Rabbit does, unless the app already waited for a key. */
+static void console_finish(void) {
+    fflush(NULL);
+    if (console_output) wait_key();
+}
+
+void sos2_console_init(void) {
+    sos2_console_read = console_read;
+    sos2_console_write = console_write;
+    atexit(console_finish);
 }

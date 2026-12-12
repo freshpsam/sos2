@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "console.h"
 #include <user_abi.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -286,6 +287,9 @@ static struct {
 #define CONSOLE_IN  (USER_FILE_HANDLE_MAX + 1)
 #define CONSOLE_OUT (USER_FILE_HANDLE_MAX + 2)
 #define CONSOLE_ERR (USER_FILE_HANDLE_MAX + 3)
+int (*sos2_console_read)(void *, size_t);
+int (*sos2_console_write)(const void *, size_t);
+
 /* libc descriptors reference open descriptions, whose offsets are shared by
  * dup. Kernel handles remain live until their last libc descriptor closes. */
 static unsigned descriptors[DESCRIPTORS] = {CONSOLE_IN, CONSOLE_OUT, CONSOLE_ERR};
@@ -635,14 +639,14 @@ static int transfer(int fd, void *buffer, size_t length, int writing, off_t at) 
         errno = ESPIPE;
         return -1;
     }
+    /* Never hold the descriptor lock while waiting for a line or drawing. */
     if (!writing && item == CONSOLE_IN) {
         sos2_unlock(&files_lock);
-        return 0;
+        return length && sos2_console_read ? sos2_console_read(buffer, length) : 0;
     }
-    /* The console has no output: what programs print goes nowhere. */
     if (writing && (item == CONSOLE_OUT || item == CONSOLE_ERR)) {
         sos2_unlock(&files_lock);
-        return length;
+        return length && sos2_console_write ? sos2_console_write(buffer, length) : (int)length;
     }
     int index = index_of(fd);
     size_t total = 0;

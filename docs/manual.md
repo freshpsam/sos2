@@ -541,8 +541,8 @@ quotes around a path with spaces, as in `mkdir "my project"`.
 
 | Command | What it does |
 | --- | --- |
-| `pwd`, `cd [DIR]` | Show or change the current folder. `cd` alone returns to `/data/shell`. |
 | `ls [DIR]` | List names and sizes in a folder. |
+| `cd [DIR]` | Change the current folder shown in the prompt. `cd` alone returns to `/data/shell`. |
 | `mkdir DIR`, `rmdir DIR` | Create a folder or remove an empty folder. Removing the current folder returns you to its parent. |
 | `df [PATH]` | Show free and total space on the volume containing a file or folder. The default is the current folder. At the root, `df` measures the data volume. |
 | `edit FILE` | Open a text file up to 32 KiB. If the file is missing, Shell creates it immediately. |
@@ -597,12 +597,13 @@ edit main.c
 Type the following in the editor.
 
 ```c
-#include <sos2/terminal.h>
+#include <stdio.h>
 
 int main(void) {
-    term_start();
-    term_print("Hello, SOS2!\n");
-    term_getchar();
+    char name[64];
+    printf("Your name? ");
+    if (fgets(name, sizeof name, stdin))
+        printf("Hello, %s", name);
     return 0;
 }
 ```
@@ -650,16 +651,29 @@ with the interpreter. Press **Home** and tap **greet** on the dock to run
 
 ## How an app runs
 
-- Tapping its icon starts the app, or shows it again if it runs: there is
-  one instance. **Home** shows the desktop and leaves it running;
-  **Close** ends it. Returning from `main`, `exit` and a fault end it too.
+- Tapping the icon starts the app or returns to the running instance.
+  **Home** shows the desktop and leaves the app running. **Close** or a
+  fault ends the app.
 - `main` gets `argc` 1 and no arguments. The environment is `HOME=/data`,
   `TMPDIR=/tmp`, `LANG=C`. The working directory starts at `/`.
 - Nothing is saved for the app when it ends. An app in the background is
   not stopped: it keeps running until closed, and a surface event with no
   rows in view tells it that it is off the screen. Standby freezes it.
-- What it prints to `stdout` and `stderr` goes nowhere, and `stdin` is at
-  its end. An app shows things by drawing.
+- Shell-built C apps get a [terminal](#sos2terminalh) on their own surface
+  the first time they use standard input or output. Rebuild existing apps
+  with `build ID` to use it. Graphics apps that never use these streams
+  keep the surface to themselves.
+- `printf`, `puts`, `fprintf(stderr, ...)` and writes to descriptors 1 and 2
+  share the terminal. A newline or `fflush(stdout)` shows buffered output.
+  The terminal also shows pending prompts before waiting for input.
+  If the app has printed since its last wait for input, returning from
+  `main` or calling `exit` waits for a key before closing the app.
+- `fgets`, `scanf`, `getchar` and reads from descriptor 0 use the hardware
+  or touch keyboard. Edit with Backspace and press Enter to send a line,
+  including its newline. Long lines are delivered in 4096-byte chunks.
+  Ctrl+D sends the text so far or signals end-of-file on an empty line.
+  Ctrl+C cancels the read with `EINTR`. For individual key presses, use
+  `term_getchar()`.
 - The usual shape is one loop: wait for events, draw what changed, present
   it. The wait is the event read itself, so an idle app does not run at
   all. Network and audio calls never wait, so one thread can serve the
@@ -766,7 +780,7 @@ or pointer. Use the C library and `<sos2.h>` for files, connections and time.
 
 | Group | Functions |
 | --- | --- |
-| Start | `term_start()` before anything else. |
+| Start | Call `term_start()` before using the terminal directly. Standard I/O starts it automatically in Shell-built C apps. Calling `term_start()` again clears the display. |
 | Keys | `term_getchar()` waits for a key; `term_keyboard()` returns one or -1. Both give ASCII or `TERM_KEY_*` codes (arrows, Home, End, Page Up and Down, Delete, Ctrl-C and others) from a US layout, and keep the touch keyboard up unless `term_touch_keyboard(0)`. |
 | Paste | On the device, **Paste** or **Ctrl+V** supplies the first line as printable ASCII, with spaces for tabs and no Enter. With `term_gestures(1)`, the app receives `TERM_KEY_PASTE` and can read the whole clipboard with `sos2_clipboard_read`. Rebuild existing terminal apps to pick up this behavior. |
 | Pointer | `term_mouse(&x, &y)` returns the buttons (a finger is the left one). With `term_gestures(1)`, taps and scrolls arrive as `TERM_KEY_TAP` (at `term_tap`'s cell), `TERM_KEY_SCROLL_UP`, `TERM_KEY_SCROLL_DOWN` and `TERM_KEY_RESIZE`. |

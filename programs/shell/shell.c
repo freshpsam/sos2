@@ -15,11 +15,10 @@ static void help(void) {
     enum { GROUPS = 4 };
     static const char *const lines[][GROUPS] = {
         {"FOLDERS",   "FILES",      "APPS",      "SHELL"},
-        {"pwd",       "edit FILE",  "create ID", "rabbit"},
-        {"ls [DIR]",  "cp FROM TO", "build ID",  "help"},
-        {"cd [DIR]",  "mv FROM TO", "delete ID", "quit"},
-        {"mkdir DIR", "rm FILE"},
-        {"rmdir DIR"},
+        {"ls [DIR]",  "edit FILE",  "create ID", "rabbit"},
+        {"cd [DIR]",  "cp FROM TO", "build ID",  "help"},
+        {"mkdir DIR", "mv FROM TO", "delete ID", "quit"},
+        {"rmdir DIR", "rm FILE"},
         {"df [PATH]"},
     };
     int cols, rows;
@@ -145,10 +144,7 @@ int main(void) {
         const char *cmd = words[0], *path = n > 1 ? words[1] : ".";
         if (n == 1 && !strcmp(cmd, "quit")) return 0;
         if (n == 1 && !strcmp(cmd, "help")) help();
-        else if (n == 1 && !strcmp(cmd, "pwd")) {
-            term_print(cwd);
-            term_putchar('\n');
-        } else if (n <= 2 && !strcmp(cmd, "cd")) {
+        else if (n <= 2 && !strcmp(cmd, "cd")) {
             if (chdir(n == 2 ? path : SHELL_HOME)) term_print("Cannot enter folder\n");
         } else if (n <= 2 && !strcmp(cmd, "ls")) list_files(path);
         else if (n <= 2 && !strcmp(cmd, "df")) show_space(path);

@@ -13,12 +13,13 @@ PROGRAM = ROOT / 'programs/shell'
 TCC = runtime.BASE / 'src/tinycc'
 OUT = runtime.BASE / 'shell'
 PATCH = ROOT / 'tools/browser/patches/tinycc-0.9.27-sos2.patch'
+ARM_CMP = ROOT / 'tools/browser/patches/tinycc-0.9.27-arm-cmp.patch'
 
 
 def sources():
     # The lock covers TinyCC and Newlib. Checking a prebuilt engine does
     # not need their source trees.
-    return [Path(__file__).resolve(), runtime.LOCK, PATCH, *PROGRAM.glob('*.[ch]'),
+    return [Path(__file__).resolve(), runtime.LOCK, PATCH, ARM_CMP, *PROGRAM.glob('*.[ch]'),
             ROOT / 'include/user_abi.h', ROOT / 'include/boot/elf.h',
             ROOT / 'include/gfx.h', ROOT / 'include/apps.h', ROOT / 'include/runtime_files.h']
 
@@ -59,9 +60,13 @@ def app_runtime(rabbit):
         exports = set("""
             malloc free calloc realloc memcpy memmove memset memcmp memchr strlen
             strcpy strncpy strcmp strncmp strchr strrchr strstr strcat strncat strdup
-            atoi strtol strtoul strtod abs qsort rand srand sprintf snprintf vsnprintf
+            atoi strtol strtoul strtod abs qsort rand srand
             open read write close lseek stat fstat mkdir rmdir unlink rename remove
-            fopen fclose fread fwrite fgets fputs fgetc fputc fseek ftell fflush fprintf
+            dup dup2 isatty fileno fopen freopen fclose fread fwrite fseek ftell fflush
+            fgets fputs fgetc fputc getchar putchar getc putc puts ungetc
+            printf fprintf sprintf snprintf vprintf vfprintf vsprintf vsnprintf
+            scanf fscanf sscanf vscanf vfscanf vsscanf
+            feof ferror clearerr perror strerror setbuf setvbuf
             opendir readdir closedir getcwd chdir time clock usleep sleep gettimeofday
             sqrt sqrtf sin sinf cos cosf tan atan2 pow log exp floor ceil round fabs fmod
             exit abort __errno __getreent __assert_func __srget_r __swbuf_r
@@ -97,6 +102,8 @@ def app_runtime(rabbit):
 def files():
     runtime.sources('tinycc')
     apply_patch(TCC, PATCH, '.sos2-port', 'TinyCC')
+    if arch.ARCH == 'arm32':
+        apply_patch(TCC, ARM_CMP, '.sos2-arm-cmp', 'TinyCC ARM')
     OUT.mkdir(parents=True, exist_ok=True)
     runtimes = {'/lib/tcc/c.runtime': app_runtime(False), '/lib/tcc/rabbit.runtime': app_runtime(True)}
     obj = OUT / 'libtcc.o'
