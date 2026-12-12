@@ -105,14 +105,20 @@ def remote_password(remote):
         raise ValueError('--remote: a password of 1-8 printable ASCII characters')
     return remote
 
-def screen_size(screen):
+def screen_size(screen, *, vga=False):
     """WIDTHxHEIGHT as two numbers: a screen's shape sets the desktop's width
     (kernel/display.c)."""
     width, _, height = screen.partition("x")
     if not (width.isdigit() and height.isdigit() and 320 <= int(width) <= 7680
             and 240 <= int(height) <= 4320):
         raise ValueError("--screen: WIDTHxHEIGHT, such as 1280x720 or 1920x1200")
-    return int(width), int(height)
+    # QEMU's VGA device truncates the width to whole groups of eight
+    # pixels, but OVMF uses the advertised width for the framebuffer stride.
+    # Offer a supported mode so both agree on where each row starts.
+    width = int(width)
+    if vga:
+        width = (width + 4) // 8 * 8
+    return width, int(height)
 
 def pc_command(disk, display="gtk", cpus=4, audio=None, accel=None, pointer="tablet", screen=None,
                nic="e1000e", remote_port=None, files_port=None, telnet_port=None):
@@ -136,7 +142,7 @@ def pc_command(disk, display="gtk", cpus=4, audio=None, accel=None, pointer="tab
            "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={path(code)}",
            "-drive", f"if=pflash,format=raw,unit=1,file={path(variables)}",
            "-display", display, "-serial", "none", "-monitor", "none",
-           "-device", "VGA" + (",xres=%d,yres=%d" % screen_size(screen) if screen else ""),
+           "-device", "VGA" + (",xres=%d,yres=%d" % screen_size(screen, vga=True) if screen else ""),
            "-device", "qemu-xhci,id=xhci",
            "-drive", f"if=none,id=sata,format=raw,file={path(disk)}",
            "-device", "ide-hd,bus=ide.0,drive=sata,bootindex=0",
@@ -291,7 +297,8 @@ def main():
                         help="QEMU window backend, or none for a headless run")
     parser.add_argument("--screen", metavar="WIDTHxHEIGHT",
                         help="the screen's size, whose shape sets the desktop's width: virtio-gpu's "
-                             "display, or with --machine pc the VGA mode offered first "
+                             "display, or with --machine pc the VGA mode offered first, "
+                             "with width rounded to the nearest multiple of 8 "
                              "(default: 1280x720, a 16:9 desktop)")
     parser.add_argument("--audio", metavar="OUTPUT",
                         help="sound through pa (PulseAudio, or PipeWire's PulseAudio server), pipewire, alsa "

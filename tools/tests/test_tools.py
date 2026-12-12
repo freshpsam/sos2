@@ -11,9 +11,17 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
 import package_pc
 import publish_pages
+import run_qemu
 import system_image
 from targets import PAGES, TARGETS
 import wpt
+
+
+class Display(unittest.TestCase):
+    def test_only_vga_rounds_width_to_multiple_of_eight(self):
+        self.assertEqual(run_qemu.screen_size('854x480'), (854, 480))
+        for width, expected in ((854, 856), (1366, 1368), (1280, 1280), (1281, 1280)):
+            self.assertEqual(run_qemu.screen_size(f'{width}x480', vga=True), (expected, 480))
 
 
 class Releases(unittest.TestCase):
