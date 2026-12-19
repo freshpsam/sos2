@@ -1,0 +1,1048 @@
+Painting, compositing and text on SOS2.
+
+- Skia's NEON code, with explicit vector casts where bare-metal GCC's NEON
+  lanes are long and SOS2's int32_t is int.
+- WebKit's own GPU painting and compositing are built (WebCore's layer
+  rules follow Coordinated Graphics) but never run: Skia's GL interface comes
+  from the system GL library's EGL (through the SDK's libgles) so that they
+  link, and WebCore paints the scrollbars (no scrolling thread).
+- Filters: wide Gaussian blurs run on a reduced copy (YouTube's poster blur
+  took 250 ms on the Nexus 5), and NEON blends never read or write past
+  their pixel buffers.
+- Shadows: the outset shadow of a solid rectangle or rounded rectangle (a
+  box shadow) is drawn as the shape blurred by a mask filter, whose
+  blurred masks Skia keeps (nine patches), where the drop shadow image
+  filter blurred the shape again on every paint: box shadows were most of
+  a scrolled page's painting.
+- Forms: a switch (<input type=checkbox switch>) is painted by the port's
+  SwitchAdwaita, a track and a thumb as GTK draws its switch, and sized as
+  one: WebKit's Adwaita theme paints none.
+- Animations: the cubic Bezier solver's bisection stops at a floor of
+  precision, as in later WebKit: given none (a transition of infinite
+  duration), it spun the page forever.
+- Compositing: the RenderView paints into its own layer, as with
+  Coordinated Graphics; fixed elements' layers follow page scrolling.
+- Text on SOS2 uses a fallback face that covers the whole cluster.
+  HarfBuzz shapes supplementary characters. As on GTK and WPE, it
+  also shapes the simple path's runs that kerning or ligatures change.
+  Skia has no Font::applyTransforms, so no text was
+  kerned and no ligature formed, icon fonts' included. Variable web fonts
+  take their optical size from the font size (font-optical-sizing: auto),
+  which WebKit's Skia code left to do. The port unpacks WOFF and WOFF2
+  fonts once (WOFFFileFormatSOS2.cpp): FreeType would unpack them for every
+  face, and Skia opens one for each variation instance.
+- WebGL: ANGLE's OpenGL ES backend on the phones' Adrenos (freedreno
+  through SOS2's render node) when the kernel offers them, else on Mesa's
+  software device (softpipe), both in the system's GL library. ANGLE takes
+  SOS2 for Linux without a loader (the library's eglGetProcAddress), futexes,
+  signals or uname.
+  Multisampled renderbuffers, which ES 3.0 and so WebGL 2 require, are
+  stored single-sampled. The canvas paints into its layer from pixels read
+  back, as a 2D canvas does.
+
+--- a/Source/ThirdParty/ANGLE/src/common/SimpleMutex.h
++++ b/Source/ThirdParty/ANGLE/src/common/SimpleMutex.h
+@@ -33,8 +33,9 @@
+ //
+ // There is no TSAN support for futex currently, so it is disabled in that case
+ #if !defined(ANGLE_WITH_TSAN)
+-#    if defined(ANGLE_PLATFORM_LINUX) || defined(ANGLE_PLATFORM_ANDROID)
+-// Linux has had futexes for a very long time.  Assume support.
++#    if (defined(ANGLE_PLATFORM_LINUX) || defined(ANGLE_PLATFORM_ANDROID)) && !defined(__sos2__)
++// Linux has had futexes for a very long time.  Assume support. SOS2, which
++// ANGLE treats as Linux, has none.
+ #        define ANGLE_USE_FUTEX 1
+ #    elif defined(ANGLE_PLATFORM_WINDOWS) && !defined(ANGLE_ENABLE_WINDOWS_UWP) && \
+         !defined(ANGLE_WINDOWS_NO_FUTEX)
+--- a/Source/ThirdParty/ANGLE/src/common/platform.h
++++ b/Source/ThirdParty/ANGLE/src/common/platform.h
+@@ -20,7 +20,7 @@
+ #elif defined(ANDROID) && !defined(ANGLE_ANDROID_DMA_BUF)
+ #    define ANGLE_PLATFORM_ANDROID 1
+ #    define ANGLE_PLATFORM_POSIX 1
+-#elif defined(__linux__) || defined(EMSCRIPTEN)
++#elif defined(__linux__) || defined(EMSCRIPTEN) || defined(__sos2__)
+ #    define ANGLE_PLATFORM_LINUX 1
+ #    define ANGLE_PLATFORM_POSIX 1
+ #elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) ||              \
+--- a/Source/ThirdParty/ANGLE/src/common/system_utils_posix.cpp
++++ b/Source/ThirdParty/ANGLE/src/common/system_utils_posix.cpp
+@@ -405,6 +405,18 @@ bool SetMemoryProtection(uintptr_t start, size_t size, int protections)
+     return ret == 0;
+ }
+ 
++#if defined(__sos2__)
++// SOS2 has no signals, so no page-fault tracking (frame capture, mapped
++// buffer tracking).
++class PosixPageFaultHandler : public PageFaultHandler
++{
++  public:
++    PosixPageFaultHandler(PageFaultCallback callback) : PageFaultHandler(callback) {}
++    bool enable() override { return false; }
++    bool disable() override { return false; }
++};
++PosixPageFaultHandler *gPosixPageFaultHandler = nullptr;
++#else
+ class PosixPageFaultHandler : public PageFaultHandler
+ {
+   public:
+@@ -471,6 +483,7 @@ bool PosixPageFaultHandler::enable()
+     return sigaction(SIGSEGV, &sigAction, &mDefaultSegvAction) == 0 &&
+            sigaction(SIGBUS, &sigAction, &mDefaultBusAction) == 0;
+ }
++#endif
+ }  // namespace
+ 
+ // Set write protection
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/driver_utils.cpp
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/driver_utils.cpp
+@@ -17,7 +17,9 @@
+ #include "gpu_info_util/SystemInfo.h"
+ 
+ #if defined(ANGLE_PLATFORM_LINUX)
+-#    include <sys/utsname.h>
++#    if !defined(__sos2__)
++#        include <sys/utsname.h>
++#    endif
+ 
+ #    include "common/linux/window_system.h"
+ #endif
+@@ -376,7 +378,7 @@ bool ParseLinuxOSVersion(const char *version, int *major, int *minor, int *patch
+ 
+ OSVersion GetLinuxOSVersion()
+ {
+-#if defined(ANGLE_PLATFORM_LINUX)
++#if defined(ANGLE_PLATFORM_LINUX) && !defined(__sos2__)
+     struct utsname uname_info;
+     if (uname(&uname_info) != 0)
+     {
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/gl/RenderbufferGL.cpp
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/gl/RenderbufferGL.cpp
+@@ -88,6 +88,10 @@ angle::Result RenderbufferGL::setStorageMultisample(const gl::Context *context,
+         nativegl::GetRenderbufferFormat(functions, features, internalformat);
+     if (mode == gl::MultisamplingMode::Regular)
+     {
++#if defined(__sos2__)
++        // Single-sampled on SOS2's softpipe (see GenerateTextureFormatCaps).
++        samples = 0;
++#endif
+         ANGLE_GL_TRY_ALWAYS_CHECK(context, functions->renderbufferStorageMultisample(
+                                                GL_RENDERBUFFER, samples,
+                                                renderbufferFormat.internalFormat, width, height));
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/gl/egl/FunctionsEGL.cpp
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/gl/egl/FunctionsEGL.cpp
+@@ -9,6 +9,7 @@
+ #include "libANGLE/renderer/gl/egl/FunctionsEGL.h"
+ 
+ #include <algorithm>
++#include <cstring>
+ 
+ #include "common/platform.h"
+ #include "common/string_utils.h"
+@@ -24,6 +25,10 @@
+ // clang-format on
+ #endif  // defined(ANGLE_HAS_LIBDRM)
+ 
++#if defined(__sos2__)
++#include <sos2/system.h>
++#endif
++
+ namespace
+ {
+ 
+@@ -282,12 +287,14 @@ egl::Error FunctionsEGL::initialize(EGLAttrib platformType, EGLNativeDisplayType
+     {
+         mEGLDisplay = EGL_NO_DISPLAY;
+     }
++#if !defined(__sos2__)
+     if (mEGLDisplay == EGL_NO_DISPLAY)
+     {
+         // If no display was available, try to fallback to the first available
+         // native device object's display.
+         mEGLDisplay = getNativeDisplay(&majorVersion, &minorVersion);
+     }
++#endif
+     if (mEGLDisplay == EGL_NO_DISPLAY)
+     {
+         return egl::Error(EGL_NOT_INITIALIZED, "Failed to get system egl display");
+@@ -435,6 +442,54 @@ EGLDisplay FunctionsEGL::getPlatformDisplay(EGLAttrib platformType,
+     }
+ 
+     ASSERT(IsValidPlatformTypeForPlatformDisplayConnection(platformType));
++#if defined(__sos2__)
++    // SOS2 draws WebGL with Mesa's software device (softpipe), and on the
++    // phones' Adrenos (USER_GPU_ADRENO) with the render node's device,
++    // freedreno, unless that display does not start. The device is the native
++    // display, since the EXT entry point's EGLint attributes cannot carry a
++    // pointer on 64-bit systems.
++    if (platformType == EGL_PLATFORM_SURFACELESS_MESA)
++    {
++        PFNEGLQUERYDEVICESTRINGEXTPROC queryDeviceStringEXTPtr;
++        if (!(hasExtension("EGL_EXT_device_enumeration") || hasExtension("EGL_EXT_device_base")) ||
++            !hasExtension("EGL_EXT_platform_device") ||
++            !SetPtr(&queryDeviceStringEXTPtr, getProcAddress("eglQueryDeviceStringEXT")))
++        {
++            return EGL_NO_DISPLAY;
++        }
++        int major = 0;
++        int minor = 0;
++        const bool hardware = sos2_gpu(USER_GPU_INFO, 0) == USER_GPU_ADRENO;
++        const std::vector<EGLDeviceEXT> devices = queryDevices(&major, &minor);
++        for (int pass = hardware ? 0 : 1; pass < 2; ++pass)
++        {
++            for (const EGLDeviceEXT device : devices)
++            {
++                const char *extensions = queryDeviceStringEXTPtr(device, EGL_EXTENSIONS);
++                const bool software = extensions && strstr(extensions, "EGL_MESA_device_software");
++                if (software != (pass == 1))
++                {
++                    continue;
++                }
++                EGLDisplay display =
++                    getPlatformDisplayEXTPtr(EGL_PLATFORM_DEVICE_EXT, device, nullptr);
++                if (display == EGL_NO_DISPLAY)
++                {
++                    continue;
++                }
++                EGLint majorVersion = 0;
++                EGLint minorVersion = 0;
++                if (software ||
++                    mFnPtrs->initializePtr(display, &majorVersion, &minorVersion) == EGL_TRUE)
++                {
++                    return display;
++                }
++                mFnPtrs->terminatePtr(display);
++            }
++        }
++        return EGL_NO_DISPLAY;
++    }
++#endif
+     switch (platformType)
+     {
+         case EGL_PLATFORM_SURFACELESS_MESA:
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/gl/egl/FunctionsEGLDL.cpp
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/gl/egl/FunctionsEGLDL.cpp
+@@ -8,10 +8,17 @@
+ 
+ #include "libANGLE/renderer/gl/egl/FunctionsEGLDL.h"
+ 
+-#include <dlfcn.h>
++#if defined(__sos2__)
++// SOS2 programs are static, with the system GL library's EGL linked in
++// (libgles): its eglGetProcAddress resolves EGL and GL names alike.
++extern "C" __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *procname);
++#else
++#    include <dlfcn.h>
++#endif
+ 
+ namespace rx
+ {
++#if !defined(__sos2__)
+ namespace
+ {
+ // In ideal world, we would want this to be a member of FunctionsEGLDL,
+@@ -23,6 +30,7 @@ namespace
+ // referencing crbug.com/250813 and http://www.xfree86.org/4.3.0/DRI11.html
+ void *nativeEGLHandle;
+ }  // anonymous namespace
++#endif
+ 
+ FunctionsEGLDL::FunctionsEGLDL() : mGetProcAddressPtr(nullptr) {}
+ 
+@@ -33,7 +41,11 @@ egl::Error FunctionsEGLDL::initialize(EGLAttrib platformType,
+                                       const char *libName,
+                                       void *eglHandle)
+ {
+-
++#if defined(__sos2__)
++    (void)libName;
++    (void)eglHandle;
++    mGetProcAddressPtr = eglGetProcAddress;
++#else
+     if (eglHandle)
+     {
+         // If the handle is provided, use it.
+@@ -58,6 +70,7 @@ egl::Error FunctionsEGLDL::initialize(EGLAttrib platformType,
+     {
+         return egl::Error(EGL_NOT_INITIALIZED, "Could not find eglGetProcAddress");
+     }
++#endif
+ 
+     return FunctionsEGL::initialize(platformType, nativeDisplay);
+ }
+@@ -65,11 +78,15 @@ egl::Error FunctionsEGLDL::initialize(EGLAttrib platformType,
+ void *FunctionsEGLDL::getProcAddress(const char *name) const
+ {
+     void *f = reinterpret_cast<void *>(mGetProcAddressPtr(name));
++#if defined(__sos2__)
++    return f;
++#else
+     if (f)
+     {
+         return f;
+     }
+     return dlsym(nativeEGLHandle, name);
++#endif
+ }
+ 
+ }  // namespace rx
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/gl/renderergl_utils.cpp
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/gl/renderergl_utils.cpp
+@@ -697,6 +697,19 @@ static gl::TextureCaps GenerateTextureFormatCaps(const FunctionsGL *functions,
+         }
+     }
+ 
++#if defined(__sos2__)
++    // SOS2's softpipe cannot multisample (GL_MAX_SAMPLES is 1), but ES 3.0, and
++    // so WebGL 2, needs 4 samples of every renderable format but integer
++    // colour ones (stencil formats included). RenderbufferGL stores such
++    // renderbuffers single-sampled: resolves are copies, and nothing is smoothed.
++    const gl::InternalFormat &sos2FormatInfo = gl::GetSizedInternalFormatInfo(internalFormat);
++    if (textureCaps.renderbuffer && !(sos2FormatInfo.isInt() && sos2FormatInfo.stencilBits == 0) &&
++        textureCaps.sampleCounts.getMaxSamples() < 4)
++    {
++        textureCaps.sampleCounts.insert(4);
++    }
++#endif
++
+     // GLES 3.0.5 section 4.4.2.2: "Implementations must support creation of renderbuffers in these
+     // required formats with up to the value of MAX_SAMPLES multisamples, with the exception of
+     // signed and unsigned integer formats."
+@@ -1215,6 +1228,10 @@ void GenerateCaps(const FunctionsGL *functions,
+         functions->hasGLESExtension("GL_EXT_multisampled_render_to_texture"))
+     {
+         caps->maxSamples = std::min(QuerySingleGLInt(functions, GL_MAX_SAMPLES), sampleCountLimit);
++#if defined(__sos2__)
++        // Single-sampled 4x, as in GenerateTextureFormatCaps.
++        caps->maxSamples = std::max(caps->maxSamples, 4);
++#endif
+     }
+     else
+     {
+--- a/Source/ThirdParty/skia/src/core/SkVx.h
++++ b/Source/ThirdParty/skia/src/core/SkVx.h
+@@ -887,10 +887,10 @@ public:
+ 
+     Vec<4, uint32_t> divide(const Vec<4, uint32_t>& numerator) const {
+ #if SKVX_USE_SIMD && defined(SK_ARM_HAS_NEON)
+-        uint64x2_t hi = vmull_n_u32(vget_high_u32(to_vext(numerator)), fDivisorFactor);
+-        uint64x2_t lo = vmull_n_u32(vget_low_u32(to_vext(numerator)),  fDivisorFactor);
++        uint64x2_t hi = vmull_n_u32(vget_high_u32(sk_bit_cast<uint32x4_t>(numerator)), fDivisorFactor);
++        uint64x2_t lo = vmull_n_u32(vget_low_u32(sk_bit_cast<uint32x4_t>(numerator)),  fDivisorFactor);
+ 
+-        return to_vec<4, uint32_t>(vcombine_u32(vshrn_n_u64(lo,32), vshrn_n_u64(hi,32)));
++        return sk_bit_cast<Vec<4, uint32_t>>(vcombine_u32(vshrn_n_u64(lo,32), vshrn_n_u64(hi,32)));
+ #else
+         return cast<uint32_t>((cast<uint64_t>(numerator) * fDivisorFactor) >> 32);
+ #endif
+@@ -926,7 +926,7 @@ SIN Vec<N,uint32_t> mull(const Vec<N,uint16_t>& x,
+ #if SKVX_USE_SIMD && defined(SK_ARM_HAS_NEON)
+     // NEON can do four u16*u16 -> u32 in one instruction, vmull_u16
+     if constexpr (N == 4) {
+-        return to_vec<4,uint32_t>(vmull_u16(to_vext(x), to_vext(y)));
++        return sk_bit_cast<Vec<4,uint32_t>>(vmull_u16(to_vext(x), to_vext(y)));
+     } else if constexpr (N < 4) {
+         return mull(join(x,x), join(y,y)).lo;
+     } else { // N > 4
+--- a/Source/ThirdParty/skia/src/opts/SkRasterPipeline_opts.h
++++ b/Source/ThirdParty/skia/src/opts/SkRasterPipeline_opts.h
+@@ -211,16 +211,19 @@ namespace SK_OPTS_NS {
+     using U16 = V<uint16_t>;
+     using U8  = V<uint8_t >;
+ 
++    // Bare-metal GCC uses long lanes in its NEON types, while SOS2 uses int32_t
++    // == int. Equal-size vector casts at intrinsic boundaries preserve lane bits
++    // without weakening vector type checking for the rest of the library.
+     // We polyfill a few routines that Clang doesn't build into ext_vector_types.
+     SI F   min(F a, F b)     { return vminq_f32(a,b); }
+-    SI I32 min(I32 a, I32 b) { return vminq_s32(a,b); }
+-    SI U32 min(U32 a, U32 b) { return vminq_u32(a,b); }
++    SI I32 min(I32 a, I32 b) { return (I32)vminq_s32((int32x4_t)a,(int32x4_t)b); }
++    SI U32 min(U32 a, U32 b) { return (U32)vminq_u32((uint32x4_t)a,(uint32x4_t)b); }
+     SI F   max(F a, F b)     { return vmaxq_f32(a,b); }
+-    SI I32 max(I32 a, I32 b) { return vmaxq_s32(a,b); }
+-    SI U32 max(U32 a, U32 b) { return vmaxq_u32(a,b); }
++    SI I32 max(I32 a, I32 b) { return (I32)vmaxq_s32((int32x4_t)a,(int32x4_t)b); }
++    SI U32 max(U32 a, U32 b) { return (U32)vmaxq_u32((uint32x4_t)a,(uint32x4_t)b); }
+ 
+     SI F   abs_  (F v)       { return vabsq_f32(v); }
+-    SI I32 abs_  (I32 v)     { return vabsq_s32(v); }
++    SI I32 abs_  (I32 v)     { return (I32)vabsq_s32((int32x4_t)v); }
+     SI F   rcp_approx(F v)   { auto e = vrecpeq_f32(v);  return vrecpsq_f32 (v,e  ) * e; }
+     SI F   rcp_precise(F v)  { auto e = rcp_approx(v);   return vrecpsq_f32 (v,e  ) * e; }
+     SI F   rsqrt_approx(F v) { auto e = vrsqrteq_f32(v); return vrsqrtsq_f32(v,e*e) * e; }
+@@ -228,8 +231,8 @@ namespace SK_OPTS_NS {
+     SI U16 pack(U32 v)       { return __builtin_convertvector(v, U16); }
+     SI U8  pack(U16 v)       { return __builtin_convertvector(v,  U8); }
+ 
+-    SI F   if_then_else(I32 c, F   t, F   e) { return vbslq_f32((U32)c,t,e); }
+-    SI I32 if_then_else(I32 c, I32 t, I32 e) { return vbslq_s32((U32)c,t,e); }
++    SI F   if_then_else(I32 c, F   t, F   e) { return vbslq_f32((uint32x4_t)c,t,e); }
++    SI I32 if_then_else(I32 c, I32 t, I32 e) { return (I32)vbslq_s32((uint32x4_t)c,(int32x4_t)t,(int32x4_t)e); }
+ 
+     #if defined(SK_CPU_ARM64)
+         SI bool any(I32 c) { return vmaxvq_u32((U32)c) != 0; }
+@@ -267,11 +270,11 @@ namespace SK_OPTS_NS {
+         }
+ 
+         SI I32 iround(F v) {
+-            return vcvtq_s32_f32(v + 0.5f);
++            return (I32)vcvtq_s32_f32(v + 0.5f);
+         }
+ 
+         SI U32 round(F v) {
+-            return vcvtq_u32_f32(v + 0.5f);
++            return (U32)vcvtq_u32_f32(v + 0.5f);
+         }
+     #endif
+ 
+--- a/Source/WTF/wtf/PlatformUse.h
++++ b/Source/WTF/wtf/PlatformUse.h
+@@ -83,7 +83,8 @@
+ #define USE_SOUP 1
+ #endif
+ 
+-#if USE(COORDINATED_GRAPHICS) && USE(THEME_ADWAITA) && USE(SKIA)
++/* SOS2 has no scrolling thread; WebCore paints its scrollbars. */
++#if USE(COORDINATED_GRAPHICS) && USE(THEME_ADWAITA) && USE(SKIA) && !OS(SOS2)
+ #define USE_COORDINATED_GRAPHICS_ASYNC_SCROLLBAR 1
+ #endif
+ 
+--- a/Source/WebCore/html/canvas/CanvasRenderingContext.cpp
++++ b/Source/WebCore/html/canvas/CanvasRenderingContext.cpp
+@@ -101,6 +101,12 @@ bool CanvasRenderingContext::delegatesDisplay() const
+ #if USE(SKIA)
+     if (auto* context2D = dynamicDowncast<CanvasRenderingContext2DBase>(*this))
+         return context2D->isAccelerated();
++#endif
++#if OS(SOS2)
++    // SOS2's WebGL renders on the CPU (GraphicsContextGLSOS2), and its canvas
++    // paints into the layer it is in, as a 2D canvas does.
++    if (isWebGL())
++        return false;
+ #endif
+     return isPlaceholder() || isGPUBased();
+ }
+--- a/Source/WebCore/platform/adwaita/ScrollbarThemeAdwaita.cpp
++++ b/Source/WebCore/platform/adwaita/ScrollbarThemeAdwaita.cpp
+@@ -143,7 +143,7 @@ bool ScrollbarThemeAdwaita::paint(Scrollbar& scrollbar, GraphicsContext& graphic
+ 
+ void ScrollbarThemeAdwaita::paintScrollCorner(ScrollableArea& scrollableArea, GraphicsContext& graphicsContext, const IntRect& cornerRect)
+ {
+-    if (graphicsContext.paintingDisabled())
++    if (graphicsContext.paintingDisabled() || cornerRect.isEmpty())
+         return;
+ 
+     Color scrollbarBackgroundColor;
+--- a/Source/WebCore/platform/graphics/FontCache.h
++++ b/Source/WebCore/platform/graphics/FontCache.h
+@@ -84,7 +84,7 @@ struct IDWriteFontCollection;
+ #if USE(SKIA)
+ #include "SkiaHarfBuzzFontCache.h"
+ #include <skia/core/SkFontMgr.h>
+-#if !OS(ANDROID) && !PLATFORM(WIN)
++#if !OS(ANDROID) && !OS(SOS2) && !PLATFORM(WIN)
+ #include "SkiaSystemFallbackFontCache.h"
+ #endif
+ #endif
+@@ -291,7 +291,7 @@ private:
+ #if USE(SKIA)
+     mutable sk_sp<SkFontMgr> m_fontManager;
+     SkiaHarfBuzzFontCache m_harfBuzzFontCache;
+-#if !OS(ANDROID) && !PLATFORM(WIN)
++#if !OS(ANDROID) && !OS(SOS2) && !PLATFORM(WIN)
+     SkiaSystemFallbackFontCache m_skiaSystemFallbackFontCache;
+ #endif
+ #endif
+--- a/Source/WebCore/platform/graphics/FontCascade.cpp
++++ b/Source/WebCore/platform/graphics/FontCascade.cpp
+@@ -381,7 +381,7 @@ float FontCascade::width(CodePath codePathToUse, const TextRun& run, SingleThrea
+ 
+ NEVER_INLINE float FontCascade::widthForSimpleTextSlow(StringView text, TextDirection textDirection, GlyphGeometryCacheEntry* cacheEntry) const
+ {
+-#if PLATFORM(GTK) || PLATFORM(WPE)
++#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(SOS2)
+     TextRun run { text, 0, 0, ExpansionBehavior::defaultBehavior(), textDirection, false, false };
+     float result = width(CodePath::Simple, run);
+ #else
+@@ -674,7 +674,7 @@ bool FontCascade::shouldDisableFontSubpixelAntialiasingForTesting()
+ 
+ bool FontCascade::canHandleRunAsSimpleText(const TextRun& run, unsigned from, unsigned to) const
+ {
+-#if !PLATFORM(GTK) && !PLATFORM(WPE) && !USE(FREETYPE)
++#if !PLATFORM(GTK) && !PLATFORM(WPE) && !PLATFORM(SOS2) && !USE(FREETYPE)
+     // FIXME: Use the fast code path once it handles partial runs with kerning and ligatures. See http://webkit.org/b/100050
+     return !((enableKerning() || requiresShaping()) && (from || to != run.length()));
+ #else
+@@ -685,7 +685,7 @@ bool FontCascade::canHandleRunAsSimpleText(const TextRun& run, unsigned from, un
+ #endif
+ }
+ 
+-#if PLATFORM(GTK) || PLATFORM(WPE)
++#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(SOS2)
+ bool FontCascade::shouldUseComplexTextControllerForSimpleText() const
+ {
+     // For ports that doesn't implement Font::applyTransforms, we can only use WidthIterator when we know for sure
+@@ -871,6 +871,14 @@ FontCascade::CodePath FontCascade::characterRangeCodePath(std::span<const char16
+             if (!U16_IS_TRAIL(next))
+                 continue;
+ 
++#if OS(SOS2)
++            // The simple path, which only text-rendering: optimizeSpeed text
++            // takes here (shouldUseComplexTextControllerForSimpleText), inserts
++            // an extra glyph for the trailing surrogate, and this port has no
++            // Font::applyTransforms to remove it. Let HarfBuzz shape
++            // supplementary characters as complete code points.
++            return CodePath::Complex;
++#endif
+             char32_t supplementaryCharacter = U16_GET_SUPPLEMENTARY(c, next);
+ 
+             if (supplementaryCharacter < 0x10A00)
+--- a/Source/WebCore/platform/graphics/FontCascade.h
++++ b/Source/WebCore/platform/graphics/FontCascade.h
+@@ -278,7 +278,7 @@ public:
+     void updateEnableKerning() { m_enableKerning = computeEnableKerning(); }
+     void updateRequiresShaping() { m_requiresShaping = computeRequiresShaping(); }
+ 
+-#if PLATFORM(GTK) || PLATFORM(WPE)
++#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(SOS2)
+     bool shouldUseComplexTextControllerForSimpleText() const;
+ #endif
+ 
+@@ -317,7 +317,7 @@ private:
+             return true;
+         case CodePath::Simple:
+         case CodePath::SimpleWithGlyphOverflow:
+-#if PLATFORM(GTK) || PLATFORM(WPE)
++#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(SOS2)
+             return shouldUseComplexTextControllerForSimpleText();
+ #else
+             return false;
+--- a/Source/WebCore/platform/graphics/UnitBezier.h
++++ b/Source/WebCore/platform/graphics/UnitBezier.h
+@@ -37,6 +37,7 @@ namespace WebCore {
+ #define CUBIC_BEZIER_SPLINE_SAMPLES 11
+ 
+         static constexpr double kBezierEpsilon = 1e-7;
++        static constexpr double kBisectionEpsilon = 1e-10;
+         static constexpr int kMaxNewtonIterations = 4;
+ 
+         UnitBezier(double p1x, double p1y, double p2x, double p2y)
+@@ -144,9 +145,10 @@ namespace WebCore {
+                 return t2;
+ 
+             // Fall back to the bisection method for reliability.
++            double bisectionEpsilon = std::max(kBisectionEpsilon, epsilon);
+             while (t0 < t1) {
+                 x2 = sampleCurveX(t2);
+-                if (std::abs(x2 - x) < epsilon)
++                if (std::abs(x2 - x) < bisectionEpsilon)
+                     return t2;
+                 if (x > x2)
+                     t0 = t2;
+--- a/Source/WebCore/platform/graphics/WOFFFileFormat.cpp
++++ b/Source/WebCore/platform/graphics/WOFFFileFormat.cpp
+@@ -306,7 +306,7 @@ bool convertWOFFToSfntIfNecessary(RefPtr<SharedBuffer>& buffer)
+     return true;
+ }
+ 
+-#else
++#elif !PLATFORM(SOS2)
+ 
+ bool convertWOFFToSfntIfNecessary(RefPtr<SharedBuffer>&)
+ {
+--- a/Source/WebCore/platform/graphics/adwaita/ControlFactoryAdwaita.cpp
++++ b/Source/WebCore/platform/graphics/adwaita/ControlFactoryAdwaita.cpp
+@@ -40,6 +40,10 @@
+ #include "SliderThumbAdwaita.h"
+ #include "SliderThumbPart.h"
+ #include "SliderTrackAdwaita.h"
++#if PLATFORM(SOS2)
++#include "SwitchAdwaita.h"
++#include "SwitchPart.h"
++#endif
+ #include "TextAreaPart.h"
+ #include "TextFieldAdwaita.h"
+ #include "TextFieldPart.h"
+@@ -141,10 +145,15 @@ std::unique_ptr<PlatformControl> ControlFactoryAdwaita::createPlatformSliderTrac
+     return makeUnique<SliderTrackAdwaita>(part, *this);
+ }
+ 
+-std::unique_ptr<PlatformControl> ControlFactoryAdwaita::createPlatformSwitch(SwitchPart&)
++std::unique_ptr<PlatformControl> ControlFactoryAdwaita::createPlatformSwitch(SwitchPart& part)
+ {
++#if PLATFORM(SOS2)
++    return makeUnique<SwitchAdwaita>(part, *this);
++#else
++    UNUSED_PARAM(part);
+     notImplemented();
+     return nullptr;
++#endif
+ }
+ 
+ std::unique_ptr<PlatformControl> ControlFactoryAdwaita::createPlatformTextArea(TextAreaPart& part)
+--- a/Source/WebCore/platform/graphics/cpu/arm/filters/FEBlendNeonApplier.cpp
++++ b/Source/WebCore/platform/graphics/cpu/arm/filters/FEBlendNeonApplier.cpp
+@@ -120,6 +120,7 @@ void FEBlendNeonApplier::applyPlatform(unsigned char* srcPixelArrayA, unsigned c
+     uint16x8_t sixteenConst255 = vdupq_n_u16(255);
+     uint16x8_t sixteenConstOne = vdupq_n_u16(1);
+ 
++    ASSERT(!(colorArrayLength % 8));
+     unsigned colorOffset = 0;
+     while (colorOffset < colorArrayLength) {
+         unsigned char alphaA1 = srcPixelArrayA[colorOffset + 3];
+@@ -163,10 +164,6 @@ void FEBlendNeonApplier::applyPlatform(unsigned char* srcPixelArrayA, unsigned c
+         dstPixelArray[colorOffset + 7] = alphaR2;
+ 
+         colorOffset += 8;
+-        if (colorOffset > colorArrayLength) {
+-            ASSERT(colorOffset - 4 == colorArrayLength);
+-            colorOffset = colorArrayLength - 8;
+-        }
+     }
+ }
+ 
+@@ -193,20 +190,23 @@ bool FEBlendNeonApplier::apply(const Filter&, std::span<const Ref<FilterImage>>
+     unsigned sourcePixelArrayLength = sourcePixelArrayA->bytes().size();
+     ASSERT(sourcePixelArrayLength == sourcePixelArrayB->bytes().size());
+ 
+-    if (sourcePixelArrayLength >= 8) {
+-        applyPlatform(sourcePixelArrayA->bytes().data(), sourcePixelArrayB->bytes().data(), destinationPixelArray, sourcePixelArrayLength);
++    ASSERT(!(sourcePixelArrayLength % 4));
++    unsigned pairedLength = sourcePixelArrayLength & ~7u;
++    if (pairedLength)
++        applyPlatform(sourcePixelArrayA->bytes().data(), sourcePixelArrayB->bytes().data(), destinationPixelArray, pairedLength);
++    if (pairedLength == sourcePixelArrayLength)
+         return true;
+-    }
+ 
+-    // If there is just one pixel we expand it to two.
+-    ASSERT(sourcePixelArrayLength > 0);
++    // Keep the final odd pixel inside a local pair. The vector loop must never
++    // read or write beyond a pixel buffer, even temporarily.
++    unsigned lastPixel = pairedLength / 4;
+     uint32_t sourceA[2] = { 0, 0 };
+     uint32_t sourceBAndDest[2] = { 0, 0 };
+ 
+-    sourceA[0] = reinterpret_cast<uint32_t*>(sourcePixelArrayA->bytes().data())[0];
+-    sourceBAndDest[0] = reinterpret_cast<uint32_t*>(sourcePixelArrayB->bytes().data())[0];
++    sourceA[0] = reinterpret_cast<uint32_t*>(sourcePixelArrayA->bytes().data())[lastPixel];
++    sourceBAndDest[0] = reinterpret_cast<uint32_t*>(sourcePixelArrayB->bytes().data())[lastPixel];
+     applyPlatform(reinterpret_cast<uint8_t*>(sourceA), reinterpret_cast<uint8_t*>(sourceBAndDest), reinterpret_cast<uint8_t*>(sourceBAndDest), 8);
+-    reinterpret_cast<uint32_t*>(destinationPixelArray)[0] = sourceBAndDest[0];
++    reinterpret_cast<uint32_t*>(destinationPixelArray)[lastPixel] = sourceBAndDest[0];
+     return true;
+ }
+ 
+--- a/Source/WebCore/platform/graphics/filters/skia/FEGaussianBlurSkiaApplier.cpp
++++ b/Source/WebCore/platform/graphics/filters/skia/FEGaussianBlurSkiaApplier.cpp
+@@ -35,6 +35,7 @@
+ #include "NativeImage.h"
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN // GLib/Win ports
+ #include <skia/core/SkCanvas.h>
++#include <skia/core/SkSurface.h>
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
+ #include <skia/effects/SkImageFilters.h>
+ #include <wtf/TZoneMallocInlines.h>
+@@ -43,6 +44,57 @@ namespace WebCore {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(FEGaussianBlurSkiaApplier);
+ 
++#if OS(SOS2)
++// A blur's work grows with its area, which grows with its width, and pages
++// blur whole backdrops: YouTube's mobile player blurs its poster 66 pixels
++// wide over 1240x1044 pixels, which took 250 ms on the Nexus 5 at every
++// repaint near it. Along an axis whose deviation is above largeSigma, the
++// source is reduced, through mipmaps so that every pixel counts, until the
++// deviation is reducedSigma, blurred there, and drawn back enlarged: so wide
++// a blur leaves nothing the reduction loses.
++static constexpr float largeSigma = 8;
++static constexpr float reducedSigma = 4;
++
++static float reduction(float sigma)
++{
++    return sigma > largeSigma ? reducedSigma / sigma : 1;
++}
++
++static bool drawReducedBlur(SkCanvas& canvas, const sk_sp<SkImage>& image, FloatSize sigma, IntPoint offset)
++{
++    if (!image || image->width() <= 0 || image->height() <= 0 || !std::isfinite(sigma.width()) || !std::isfinite(sigma.height()) || sigma.width() < 0 || sigma.height() < 0)
++        return false;
++    int width = std::max(1, static_cast<int>(std::ceil(image->width() * reduction(sigma.width()))));
++    int height = std::max(1, static_cast<int>(std::ceil(image->height() * reduction(sigma.height()))));
++    float scaleX = static_cast<float>(width) / image->width();
++    float scaleY = static_cast<float>(height) / image->height();
++    double rawOutsetX = std::ceil(3.0 * sigma.width() * scaleX);
++    double rawOutsetY = std::ceil(3.0 * sigma.height() * scaleY);
++    if (!std::isfinite(rawOutsetX) || !std::isfinite(rawOutsetY) || rawOutsetX < 0 || rawOutsetY < 0 || rawOutsetX > 4096 || rawOutsetY > 4096)
++        return false;
++    int outsetX = static_cast<int>(rawOutsetX);
++    int outsetY = static_cast<int>(rawOutsetY);
++    if (width > 16384 - 2 * outsetX || height > 16384 - 2 * outsetY)
++        return false;
++    // In the result's color space, where the blur runs unreduced too: an SVG
++    // filter's linearRGB, which mixes colors otherwise than sRGB.
++    auto info = image->imageInfo().makeColorSpace(canvas.imageInfo().refColorSpace());
++    auto reduced = SkSurfaces::Raster(info.makeWH(width, height));
++    auto blurred = SkSurfaces::Raster(info.makeWH(width + 2 * outsetX, height + 2 * outsetY));
++    if (!reduced || !blurred)
++        return false;
++    reduced->getCanvas()->clear(SK_ColorTRANSPARENT);
++    reduced->getCanvas()->drawImageRect(image, SkRect::MakeIWH(width, height), SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear));
++    SkPaint paint;
++    paint.setImageFilter(SkImageFilters::Blur(sigma.width() * scaleX, sigma.height() * scaleY, nullptr));
++    blurred->getCanvas()->clear(SK_ColorTRANSPARENT);
++    blurred->getCanvas()->drawImage(reduced->makeImageSnapshot(), outsetX, outsetY, { }, &paint);
++    auto destination = SkRect::MakeXYWH(offset.x() - outsetX / scaleX, offset.y() - outsetY / scaleY, (width + 2 * outsetX) / scaleX, (height + 2 * outsetY) / scaleY);
++    canvas.drawImageRect(blurred->makeImageSnapshot(), destination, SkSamplingOptions(SkFilterMode::kLinear));
++    return true;
++}
++#endif
++
+ bool FEGaussianBlurSkiaApplier::apply(const Filter& filter, std::span<const Ref<FilterImage>> inputs, FilterImage& result) const
+ {
+     ASSERT(inputs.size() == 1);
+@@ -59,6 +111,12 @@ bool FEGaussianBlurSkiaApplier::apply(const Filter& filter, std::span<const Ref<
+ 
+     FloatSize sigma = FloatSize(m_effect->stdDeviationX(), m_effect->stdDeviationY()) * filter.filterScale();
+ 
++#if OS(SOS2)
++    if ((sigma.width() > largeSigma || sigma.height() > largeSigma)
++        && drawReducedBlur(*resultImage->context().platformContext(), nativeImage->platformImage(), sigma, input.absoluteImageRectRelativeTo(result).location()))
++        return true;
++#endif
++
+     SkPaint paint;
+     paint.setImageFilter(SkImageFilters::Blur(sigma.width(), sigma.height(), nullptr));
+ 
+--- a/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
+@@ -42,7 +42,9 @@
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+ #include <skia/ports/SkFontScanner_FreeType.h>
+ 
+-#if OS(ANDROID)
++#if OS(SOS2)
++#include <skia/ports/SkFontMgr_directory.h>
++#elif OS(ANDROID)
+ #include <skia/ports/SkFontMgr_android.h>
+ #elif PLATFORM(WIN)
+ #include <dwrite.h>
+@@ -61,7 +63,9 @@ void FontCache::platformInit()
+ SkFontMgr& FontCache::fontManager() const
+ {
+     if (!m_fontManager) {
+-#if OS(ANDROID)
++#if OS(SOS2)
++        m_fontManager = SkFontMgr_New_Custom_Directory("/fonts");
++#elif OS(ANDROID)
+         m_fontManager = SkFontMgr_New_Android(nullptr, SkFontScanner_Make_FreeType());
+ #elif OS(WINDOWS)
+         auto result = createDWriteFactory();
+@@ -132,6 +136,30 @@ RefPtr<Font> FontCache::systemFallbackForCharacterCluster(const FontDescription&
+     if (isDefaultIgnorableCodePoint(baseCharacter) || isPrivateUseAreaCharacter(baseCharacter))
+         return nullptr;
+ 
++#if OS(SOS2)
++    UNUSED_PARAM(preferColoredFont);
++    // Skia's directory manager has no character fallback. Find a face
++    // covering the whole cluster and let HarfBuzz handle joiners and selectors.
++    auto& manager = fontManager();
++    auto style = skiaFontStyle(description);
++    auto coversCluster = [&](const SkTypeface& face) {
++        for (auto character : codePoints) {
++            if (!isDefaultIgnorableCodePoint(character) && !face.unicharToGlyph(character))
++                return false;
++        }
++        return true;
++    };
++    sk_sp<SkTypeface> typeface;
++    for (int i = 0; i < manager.countFamilies(); ++i) {
++        SkString family;
++        manager.getFamilyName(i, &family);
++        auto candidate = manager.matchFamilyStyle(family.c_str(), style);
++        if (candidate && coversCluster(*candidate)) {
++            typeface = WTF::move(candidate);
++            break;
++        }
++    }
++#else
+     bool isEmoji = (codePointsIterator != codePoints.end() && *codePointsIterator == emojiVariationSelector) || preferColoredFont == PreferColoredFont::Yes;
+ 
+ #if OS(ANDROID) || PLATFORM(WIN)
+@@ -142,6 +170,7 @@ RefPtr<Font> FontCache::systemFallbackForCharacterCluster(const FontDescription&
+     auto typeface = fontManager().matchFamilyStyleCharacter(nullptr, { }, bcp47.mutableSpan().data(), bcp47.size(), baseCharacter);
+ #else
+     auto typeface = m_skiaSystemFallbackFontCache.fontForCharacterCluster(isEmoji ? "und-Zsye"_s : description.computedLocale(), stringView);
++#endif
+ #endif
+     if (!typeface)
+         return nullptr;
+@@ -179,7 +208,9 @@ bool FontCache::isSystemFontForbiddenForEditing(const String&)
+ 
+ Ref<Font> FontCache::lastResortFallbackFont(const FontDescription& fontDescription)
+ {
+-#if PLATFORM(WIN)
++#if OS(SOS2)
++    const auto defaultFontName = "DejaVu Sans"_s;
++#elif PLATFORM(WIN)
+     const auto defaultFontName = "Times New Roman"_s;
+ #else
+     const auto defaultFontName = "serif"_s;
+@@ -451,7 +482,7 @@ void FontCache::platformInvalidate()
+ void FontCache::platformPurgeInactiveFontData()
+ {
+     m_harfBuzzFontCache.clear();
+-#if !OS(ANDROID) && !PLATFORM(WIN)
++#if !OS(ANDROID) && !OS(SOS2) && !PLATFORM(WIN)
+     m_skiaSystemFallbackFontCache.clear();
+ #endif
+ }
+--- a/Source/WebCore/platform/graphics/skia/FontCustomPlatformDataSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCustomPlatformDataSkia.cpp
+@@ -58,7 +58,17 @@ FontPlatformData FontCustomPlatformData::fontPlatformData(const FontDescription&
+             if (iterator == defaultValues.end())
+                 return;
+ 
+-            variationsToBeApplied.append({ SkSetFourByteTag(tag[0], tag[1], tag[2], tag[3]), iterator->value.clamp(value) });
++            // A later value for an axis replaces an earlier one, as in Skia,
++            // so that one instance is cached once: an explicit 'opsz' would
++            // otherwise make a copy of the font for every size.
++            SkFontArguments::VariationPosition::Coordinate coordinate { SkSetFourByteTag(tag[0], tag[1], tag[2], tag[3]), iterator->value.clamp(value) };
++            for (auto& applied : variationsToBeApplied) {
++                if (applied.axis == coordinate.axis) {
++                    applied.value = coordinate.value;
++                    return;
++                }
++            }
++            variationsToBeApplied.append(coordinate);
+         };
+ 
+         float weight = description.weight();
+@@ -81,7 +91,11 @@ FontPlatformData FontCustomPlatformData::fontPlatformData(const FontDescription&
+             applyVariation(FontVariationAxisTag::slnt, -slope);
+         }
+ 
+-        // FIXME: optical sizing.
++        // font-optical-sizing: auto sets the opsz axis to the font size in CSS
++        // pixels, as Chrome and Firefox do; font-variation-settings, applied
++        // after it, wins.
++        if (description.opticalSizing() == FontOpticalSizing::Auto)
++            applyVariation(FontVariationAxisTag::opsz, description.computedSize());
+ 
+         const auto& variations = description.variationSettings();
+         for (auto& variation : variations)
+--- a/Source/WebCore/platform/graphics/skia/GraphicsContextSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/GraphicsContextSkia.cpp
+@@ -49,6 +49,8 @@
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+ #include <skia/core/SkColorFilter.h>
+ #include <skia/core/SkImage.h>
++#include <skia/core/SkBlurTypes.h>
++#include <skia/core/SkMaskFilter.h>
+ #include <skia/core/SkPathBuilder.h>
+ #include <skia/core/SkPathEffect.h>
+ #include <skia/core/SkPathTypes.h>
+@@ -548,6 +550,30 @@ bool GraphicsContextSkia::drawOutsetShadow(SkPaint& paint, Function<void(const S
+     return false;
+ }
+ 
++// Draws the outset shadow of a solid rectangle or rounded rectangle, which
++// drawOutsetShadow hands its drawing function with the shadow's image filter
++// set, as a blurred copy of the shape: Skia keeps the blurred masks of such
++// shapes (nine patches), where the image filter blurs the shape again on
++// every paint. Box shadows made most of a scrolled page's painting on SOS2.
++// False for what only the image filter draws the same: a shader's,
++// a stroke's or a filtered paint, or a shadow that ignores transforms.
++static bool drawShadowAsBlurredShape(SkCanvas& canvas, const GraphicsContext& context, const SkPaint& paint, const SkRRect& shape)
++{
++    const auto& shadow = context.dropShadow();
++    if (!shadow || context.state().shadowsIgnoreTransforms() || paint.getShader() || paint.getColorFilter()
++        || paint.getMaskFilter() || paint.getPathEffect() || paint.getStyle() != SkPaint::kFill_Style)
++        return false;
++    SkPaint shadowPaint(paint);
++    shadowPaint.setImageFilter(nullptr);
++    shadowPaint.setColor(SkColor(shadow->color));
++    shadowPaint.setAlphaf(shadowPaint.getAlphaf() * paint.getAlphaf());
++    // The image filter's sigma; none draws the shape where it falls.
++    if (float sigma = shadow->radius / 2.0; sigma > 0)
++        shadowPaint.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, sigma, true));
++    canvas.drawRRect(shape.makeOffset(shadow->offset.width(), shadow->offset.height()), shadowPaint);
++    return true;
++}
++
+ SkPaint GraphicsContextSkia::createFillPaint() const
+ {
+     SkPaint paint;
+@@ -601,7 +627,8 @@ void GraphicsContextSkia::drawSkiaRect(const SkRect& boundaries, SkPaint& paint)
+     bool inExtraTransparencyLayer = false;
+     if (hasDropShadow()) {
+         inExtraTransparencyLayer = drawOutsetShadow(paint, [&](const SkPaint& paint) {
+-            m_canvas.drawRect(boundaries, paint);
++            if (!drawShadowAsBlurredShape(m_canvas, *this, paint, SkRRect::MakeRect(boundaries)))
++                m_canvas.drawRect(boundaries, paint);
+         });
+     }
+     m_canvas.drawRect(boundaries, paint);
+@@ -1045,7 +1072,8 @@ void GraphicsContextSkia::fillRoundedRectImpl(const FloatRoundedRect& rect, cons
+     bool inExtraTransparencyLayer = false;
+     if (hasDropShadow()) {
+         inExtraTransparencyLayer = drawOutsetShadow(paint, [&](const SkPaint& paint) {
+-            m_canvas.drawRRect(rect, paint);
++            if (!drawShadowAsBlurredShape(m_canvas, *this, paint, rect))
++                m_canvas.drawRRect(rect, paint);
+         });
+     }
+     m_canvas.drawRRect(rect, paint);
+--- a/Source/WebCore/platform/graphics/skia/PlatformDisplaySkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/PlatformDisplaySkia.cpp
+@@ -42,6 +42,10 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+ #if USE(LIBEPOXY)
+ #include <epoxy/egl.h>
+ #include <skia/gpu/ganesh/gl/epoxy/GrGLMakeEpoxyEGLInterface.h>
++#elif OS(SOS2)
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <skia/gpu/ganesh/gl/GrGLAssembleInterface.h>
+ #else
+ #include <EGL/egl.h>
+ #include <EGL/eglext.h>
+@@ -85,6 +89,11 @@ static sk_sp<const GrGLInterface> skiaGLInterface()
+     static NeverDestroyed<sk_sp<const GrGLInterface>> grGLInterface {
+ #if USE(LIBEPOXY)
+         GrGLInterfaces::MakeEpoxyEGL()
++#elif OS(SOS2)
++        // The system GL library's EGL (libgles) resolves every GLES entry point.
++        GrGLMakeAssembledGLESInterface(nullptr, [](void*, const char* name) -> GrGLFuncPtr {
++            return eglGetProcAddress(name);
++        })
+ #else
+         GrGLInterfaces::MakeEGL()
+ #endif
+--- a/Source/WebCore/platform/graphics/skia/SkiaSystemFallbackFontCache.cpp
++++ b/Source/WebCore/platform/graphics/skia/SkiaSystemFallbackFontCache.cpp
+@@ -26,7 +26,7 @@
+ #include "config.h"
+ #include "SkiaSystemFallbackFontCache.h"
+ 
+-#if USE(SKIA) && !OS(ANDROID) && !PLATFORM(WIN)
++#if USE(SKIA) && !OS(ANDROID) && !OS(SOS2) && !PLATFORM(WIN)
+ #include "FontCache.h"
+ #include <fontconfig/fontconfig.h>
+ #include <wtf/FileSystem.h>
+@@ -222,4 +222,4 @@ void SkiaSystemFallbackFontCache::clear()
+ 
+ } // namepsace WebCore
+ 
+-#endif // USE(SKIA) && !OS(ANDROID) && !PLATFORM(WIN)
++#endif // USE(SKIA) && !OS(ANDROID) && !OS(SOS2) && !PLATFORM(WIN)
+--- a/Source/WebCore/platform/graphics/skia/SkiaSystemFallbackFontCache.h
++++ b/Source/WebCore/platform/graphics/skia/SkiaSystemFallbackFontCache.h
+@@ -25,7 +25,7 @@
+ 
+ #pragma once
+ 
+-#if USE(SKIA) && !OS(ANDROID) && !PLATFORM(WIN)
++#if USE(SKIA) && !OS(ANDROID) && !OS(SOS2) && !PLATFORM(WIN)
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+ #include <skia/core/SkFontStyle.h>
+ #include <skia/core/SkTypeface.h>
+@@ -51,4 +51,4 @@ private:
+ 
+ } // namespace WebCore
+ 
+-#endif // USE(SKIA) && !OS(ANDROID) && !PLATFORM(WIN)
++#endif // USE(SKIA) && !OS(ANDROID) && !OS(SOS2) && !PLATFORM(WIN)
+--- a/Source/WebCore/platform/graphics/texmap/TextureMapperGLHeaders.h
++++ b/Source/WebCore/platform/graphics/texmap/TextureMapperGLHeaders.h
+@@ -36,6 +36,10 @@
+ #define GL_BGRA 0x80E1
+ #endif
+ 
++#ifndef GL_RGBA8
++#define GL_RGBA8 0x8058
++#endif
++
+ #ifndef GL_TEXTURE_RECTANGLE_ARB
+ #define GL_TEXTURE_RECTANGLE_ARB 0x84F5
+ #endif
+--- a/Source/WebCore/rendering/RenderLayerBacking.cpp
++++ b/Source/WebCore/rendering/RenderLayerBacking.cpp
+@@ -3994,7 +3994,9 @@ LayoutSize RenderLayerBacking::offsetRelativeToRendererOriginForDescendantLayers
+ 
+ bool RenderLayerBacking::paintsIntoWindow() const
+ {
+-#if USE(COORDINATED_GRAPHICS)
++    // SOS2 composites on the CPU: like Coordinated Graphics, the RenderView
++    // paints into its own layer, so root-level negative z-order layers stay below.
++#if USE(COORDINATED_GRAPHICS) || OS(SOS2)
+         return false;
+ #endif
+ 
+--- a/Source/WebCore/rendering/RenderLayerCompositor.cpp
++++ b/Source/WebCore/rendering/RenderLayerCompositor.cpp
+@@ -1077,7 +1077,13 @@ bool RenderLayerCompositor::updateCompositingLayers(CompositingUpdateType update
+ 
+     if (updateType == CompositingUpdateType::OnScroll || updateType == CompositingUpdateType::OnCompositedScroll) {
+         // We only get here if we didn't scroll on the scrolling thread, so this update needs to re-position viewport-constrained layers.
++#if OS(SOS2)
++        // Without acceleratedCompositingForFixedPositionEnabled, fixed
++        // elements still get layers when they overlap composited content.
++        if (isPageScroll) {
++#else
+         if (m_renderView.settings().acceleratedCompositingForFixedPositionEnabled() && isPageScroll) {
++#endif
+             if (auto* viewportConstrainedObjects = m_renderView.frameView().viewportConstrainedObjects()) {
+                 for (auto& renderer : *viewportConstrainedObjects) {
+                     if (auto* layer = renderer.layer())
+--- a/Source/WebCore/rendering/adwaita/RenderThemeAdwaita.cpp
++++ b/Source/WebCore/rendering/adwaita/RenderThemeAdwaita.cpp
+@@ -94,6 +94,9 @@ bool RenderThemeAdwaita::canCreateControlPartForRenderer(const RenderElement& re
+     case StyleAppearance::SliderHorizontal:
+     case StyleAppearance::SliderVertical:
+     case StyleAppearance::SquareButton:
++#if PLATFORM(SOS2)
++    case StyleAppearance::Switch:
++#endif
+         return true;
+     default:
+         break;
+@@ -132,6 +135,9 @@ bool RenderThemeAdwaita::supportsFocusRing(const RenderElement&, const Style::Co
+     case StyleAppearance::Checkbox:
+     case StyleAppearance::SliderHorizontal:
+     case StyleAppearance::SliderVertical:
++#if PLATFORM(SOS2)
++    case StyleAppearance::Switch:
++#endif
+         return true;
+     default:
+         break;
+@@ -429,6 +435,17 @@ Style::PreferredSizePair RenderThemeAdwaita::controlSize(StyleAppearance appeara
+             spinButtonSizeHeight = Style::PreferredSize::Fixed { fontCascade.size() };
+         return { WTF::move(spinButtonSizeWidth), WTF::move(spinButtonSizeHeight) };
+     }
++#if PLATFORM(SOS2)
++    case StyleAppearance::Switch: {
++        auto switchWidth = zoomedSize.width();
++        auto switchHeight = zoomedSize.height();
++        if (switchWidth.isSizingKeywordOrAuto())
++            switchWidth = 32_css_px * zoomFactor;
++        if (switchHeight.isSizingKeywordOrAuto())
++            switchHeight = 18_css_px * zoomFactor;
++        return { WTF::move(switchWidth), WTF::move(switchHeight) };
++    }
++#endif
+     default:
+         break;
+     }
+--- a/Source/WebCore/rendering/svg/SVGTextMetricsBuilder.cpp
++++ b/Source/WebCore/rendering/svg/SVGTextMetricsBuilder.cpp
+@@ -104,7 +104,7 @@ void SVGTextMetricsBuilder::advanceIterator(ComplexTextController& complexTextCo
+ 
+ static inline bool NODELETE shouldUseComplexTextController(FontCascade::CodePath codePathToUse, const FontCascade& scaledFont)
+ {
+-#if PLATFORM(GTK) || PLATFORM(WPE)
++#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(SOS2)
+     if (codePathToUse != FontCascade::CodePath::Complex && scaledFont.shouldUseComplexTextControllerForSimpleText())
+         return true;
+ #else

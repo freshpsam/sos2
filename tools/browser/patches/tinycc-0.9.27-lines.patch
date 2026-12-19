@@ -1,0 +1,23 @@
+Tell Shell where expressions begin in the normal text section. A test
+can then report a source location without linking a debugger or putting
+debug sections in the installed executable.
+
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -5463,2 +5463,4 @@
++extern void shell_tcc_line(void *, const char *, const char *, int, int);
++
+ ST_FUNC void unary(void)
+ {
+@@ -5470,3 +5472,5 @@
+     /* generate line number info */
++    if (!nocode_wanted && cur_text_section == text_section && file && *funcname)
++        shell_tcc_line(tcc_state->error_opaque, file->filename, funcname, file->line_num, ind);
+     if (tcc_state->do_debug)
+         tcc_debug_line(tcc_state);
+@@ -8165,3 +8169,5 @@
+     gfunc_epilog();
++    if (cur_text_section == text_section)
++        shell_tcc_line(tcc_state->error_opaque, "", "", 0, ind);
+     cur_text_section->data_offset = ind;
+     local_scope = 0;

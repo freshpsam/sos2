@@ -1,0 +1,12 @@
+An ARM BLX immediate stores bit 1 of the displacement in bit 24 (H).
+Normalize it before shifting so calls to halfword-aligned Thumb functions
+such as Newlib's __aeabi_memset reach their first instruction.
+
+--- a/arm-link.c
++++ b/arm-link.c
+@@ -194,4 +194,4 @@
+ #endif
+-                h = x & 2;
++                h = (x & 2) >> 1;
+                 th_ko = (x & 3) && (!blx_avail || !is_call);
+                 if (th_ko || x >= 0x2000000 || x < -0x2000000)

@@ -1,0 +1,36 @@
+An absolute lvalue without VT_SYM has no symbol. Materialize the address
+in x30. Using the stale symbol field here can hang the linker before an
+app with a bad pointer ever runs.
+
+--- a/arm64-gen.c
++++ b/arm64-gen.c
+@@ -495,11 +495,8 @@
+     if (svr == (VT_CONST | VT_LVAL)) {
+-        arm64_sym(30, sv->sym, // use x30 for address
+-	          arm64_check_offset(0, arm64_type_size(svtt), sv->c.i));
++        arm64_movimm(30, sv->c.i);
+         if (IS_FREG(r))
+-            arm64_ldrv(arm64_type_size(svtt), fltr(r), 30,
+-		       arm64_check_offset(1, arm64_type_size(svtt), sv->c.i));
++            arm64_ldrv(arm64_type_size(svtt), fltr(r), 30, 0);
+         else
+-            arm64_ldrx(!(svtt&VT_UNSIGNED), arm64_type_size(svtt), intr(r), 30,
+-		       arm64_check_offset(1, arm64_type_size(svtt), sv->c.i));
++            arm64_ldrx(!(svtt&VT_UNSIGNED), arm64_type_size(svtt), intr(r), 30, 0);
+         return;
+     }
+@@ -610,11 +607,8 @@
+     if (svr == (VT_CONST | VT_LVAL)) {
+-        arm64_sym(30, sv->sym, // use x30 for address
+-		  arm64_check_offset(0, arm64_type_size(svtt), sv->c.i));
++        arm64_movimm(30, sv->c.i);
+         if (IS_FREG(r))
+-            arm64_strv(arm64_type_size(svtt), fltr(r), 30,
+-		       arm64_check_offset(1, arm64_type_size(svtt), sv->c.i));
++            arm64_strv(arm64_type_size(svtt), fltr(r), 30, 0);
+         else
+-            arm64_strx(arm64_type_size(svtt), intr(r), 30,
+-		       arm64_check_offset(1, arm64_type_size(svtt), sv->c.i));
++            arm64_strx(arm64_type_size(svtt), intr(r), 30, 0);
+         return;
+     }

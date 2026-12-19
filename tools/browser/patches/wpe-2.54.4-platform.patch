@@ -1,0 +1,3394 @@
+SOS2 as a WebKit port (PORT=SOS2; tools/browser/native-port adds the port's
+own files).
+
+- Build: the SOS2 port and target in CMake, position-dependent code (the
+  engine is a static program at a fixed address: no GOT), Skia and ANGLE
+  for a bare-metal target. Incremental bindings follow partial interface
+  mixins: an interface's bindings are generated again when a mixin it
+  includes gains, loses or changes a partial file.
+- WTF: OS(SOS2), a Unix without signals, semaphores or thread priorities;
+  thread suspension and register reads through the SDK (for the GC's
+  conservative scan); monotonic waits; the clock, the core count, random
+  numbers, the memory footprint and the guard pages of reservations. The
+  generic RunLoop tells when it next has work (at once while dispatched
+  functions wait, else when its earliest timer is due): the browser's page
+  loop waits for SOS2's events itself and sleeps no longer than that.
+  Workers' threads run theirs each turn of their loop, as on Windows:
+  JavaScriptCore's timers there (the deferred work that ends WebAssembly's
+  asynchronous compilations, the GC's) never fired, so compileStreaming()
+  never settled in a worker.
+  A red-black tree's removed node keeps no links: they are CheckedPtrs, and
+  a timer the generic RunLoop stopped kept pointing at its former
+  children, so deleting one of their timers ended the page when the
+  stopped timer started again or was deleted (a media player paused, then
+  torn down).
+- bmalloc: zeroing through MADV_DONTNEED (SOS2's mmap never replaces a
+  mapping), libpas's assertion macro and its pair helpers on 32-bit x86 as
+  on ARM32 (GCC has no 128-bit integer there; libpas runs on 64-bit
+  systems only).
+- JavaScriptCore: cache maintenance for the 64-bit JITs, LLInt's global
+  addresses as static code, x64's AVX only where SOS2 saves its state, and
+  JIT headers that compile without WebAssembly's. WebAssembly runs in its
+  in-place interpreter without FTL: B3 conversions only where B3 is built,
+  and memories bounds-checked where no machine context reaches a fault
+  handler. Shared memories, which JavaScriptCore made only with a fault
+  handler, are bounds-checked too, reserved at their maximum size (a
+  SharedArrayBuffer comes from one even where SharedArrayBuffer itself is
+  hidden).
+- x64's engine is static and linked far above 4 GiB, where a call to an
+  undefined weak TLS init function cannot reach address 0: the one
+  thread_local WebCore reads across files is constinit.
+- WebCore: the media engine's registration (platform/graphics/sos2), no
+  accelerated filters, and declarations a port without accessibility, a
+  pasteboard or shared memory needs. Canvases make
+  WebCodecs VideoFrames through the port's VideoFrame, as Cocoa's and
+  GStreamer's do, and the codec fallbacks compile.
+- Web Crypto: EC and RSA keys hold what the port's Mbed TLS backend
+  (crypto/sos2) works from, and the generic Ed25519, X25519 and OKP key
+  code and RSA-PSS's guard give way to it, as to Cocoa's and GCrypt's.
+  The Ed25519 and X25519 classes and OKP keys serve Ed448 and X448 too
+  (the page patch's modern algorithms), and WebCore builds the modern
+  algorithms' parameter dictionaries.
+- WebCodecs: the port's frames (VideoFrameSOS2, FFmpeg's or Skia's pixels)
+  stand in for the generic VideoFrame stubs and give their pixel format
+  themselves; audio decoders and raw audio data come from the port
+  (WebCodecsSOS2.cpp), as from Cocoa's and GStreamer's code.
+  VideoFrame has rotation and flip, carried through construction, clone,
+  decoders, encoders, canvas drawing, ImageBitmap and WebGL; copyTo()
+  converts to RGBA, RGBX, BGRA or BGRX in a chosen colour space; I422 and
+  I444 frames can be built from data (the port's createI422/createI444),
+  with their own chroma subsampling; RGBX and BGRX frames are opaque.
+  ImageDecoder, ImageTrackList and ImageTrack decode on WebCore's image
+  decoders into VideoFrames with timestamps, durations and the EXIF
+  rotation and flip; a canvas styled image-orientation: none draws
+  VideoFrames unrotated.
+
+--- a/Source/JavaScriptCore/assembler/ARM64Assembler.h
++++ b/Source/JavaScriptCore/assembler/ARM64Assembler.h
+@@ -38,6 +38,10 @@
+ #include <limits.h>
+ #include <wtf/Assertions.h>
+ #include <wtf/Vector.h>
++
++#if OS(SOS2)
++#include <sos2/system.h>
++#endif
+ #include <stdint.h>
+ 
+ #if OS(FUCHSIA)
+@@ -4036,6 +4040,8 @@ public:
+         linuxPageFlush(current, end);
+ #elif OS(WINDOWS)
+         FlushInstructionCache(GetCurrentProcess(), code, size);
++#elif OS(SOS2)
++        sos2_memory_sync(code, size);
+ #else
+ #error "The cacheFlush support is missing on this platform."
+ #endif
+--- a/Source/JavaScriptCore/assembler/ARMv7Assembler.h
++++ b/Source/JavaScriptCore/assembler/ARMv7Assembler.h
+@@ -2886,6 +2886,12 @@ public:
+             linuxPageFlush(current, current + page);
+ 
+         linuxPageFlush(current, end);
++#elif OS(SOS2)
++        // SOS2 has no JIT, so no code is generated, and user code cannot
++        // maintain caches: the kernel cleans code that it makes executable.
++        UNUSED_PARAM(code);
++        UNUSED_PARAM(size);
++        RELEASE_ASSERT_NOT_REACHED();
+ #else
+ #error "The cacheFlush support is missing on this platform."
+ #endif
+--- a/Source/JavaScriptCore/assembler/MacroAssemblerX86_64.cpp
++++ b/Source/JavaScriptCore/assembler/MacroAssemblerX86_64.cpp
+@@ -510,7 +510,16 @@ void MacroAssemblerX86_64::collectCPUFeatures()
+ #if OS(DARWIN)
+             s_avxCheckState = CPUIDCheckState::Set;
+ #else
+-            s_avxCheckState = (cpuid[2] & (1 << 28)) ? CPUIDCheckState::Set : CPUIDCheckState::Clear;
++            // AVX also needs the system to save its registers: OSXSAVE, then
++            // XCR0's SSE and AVX state. SOS2 saves SSE's alone (FXSAVE), so
++            // its VEX instructions would fault there.
++            bool avx = (cpuid[2] & (1 << 28)) && (cpuid[2] & (1 << 27));
++            if (avx) {
++                uint32_t xcr0, xcr0High;
++                __asm__ ("xgetbv" : "=a"(xcr0), "=d"(xcr0High) : "c"(0));
++                avx = (xcr0 & 6) == 6;
++            }
++            s_avxCheckState = avx ? CPUIDCheckState::Set : CPUIDCheckState::Clear;
+ #endif
+         }
+ #if OS(DARWIN)
+@@ -525,9 +534,11 @@ void MacroAssemblerX86_64::collectCPUFeatures()
+         }
+ #else
+         {
++            // BMI1 and AVX2 are EBX's bits 3 and 5 (ECX's are PKU and
++            // WAITPKG), and AVX2 needs AVX's saved state too.
+             CPUID cpuid = getCPUID(0x7);
+-            s_bmi1CheckState = (cpuid[2] & (1 << 3)) ? CPUIDCheckState::Set : CPUIDCheckState::Clear;
+-            s_avx2CheckState = (cpuid[2] & (1 << 5)) ? CPUIDCheckState::Set : CPUIDCheckState::Clear;
++            s_bmi1CheckState = (cpuid[1] & (1 << 3)) ? CPUIDCheckState::Set : CPUIDCheckState::Clear;
++            s_avx2CheckState = (cpuid[1] & (1 << 5)) && s_avxCheckState == CPUIDCheckState::Set ? CPUIDCheckState::Set : CPUIDCheckState::Clear;
+         }
+ #endif
+         {
+--- a/Source/JavaScriptCore/bytecode/InlineCacheCompiler.h
++++ b/Source/JavaScriptCore/bytecode/InlineCacheCompiler.h
+@@ -275,8 +275,9 @@ public:
+     static void NODELETE emitDataICEpilogue(CCallHelpers&);
+     static void emitDataICPrepareForCall(CCallHelpers&);
+     static void emitDataICRestoreAfterCall(CCallHelpers&);
+-    static CCallHelpers::Jump emitDataICCheckStructure(CCallHelpers&, GPRReg baseGPR, GPRReg scratchGPR);
+-    static CCallHelpers::JumpList emitDataICCheckUid(CCallHelpers&, bool isSymbol, JSValueRegs, GPRReg scratchGPR);
++    // MacroAssembler's Jump types are CCallHelpers', complete without WebAssembly's headers.
++    static MacroAssembler::Jump emitDataICCheckStructure(CCallHelpers&, GPRReg baseGPR, GPRReg scratchGPR);
++    static MacroAssembler::JumpList emitDataICCheckUid(CCallHelpers&, bool isSymbol, JSValueRegs, GPRReg scratchGPR);
+     static void emitDataICJumpNextHandler(CCallHelpers&);
+ 
+     bool NODELETE useHandlerIC() const;
+--- a/Source/JavaScriptCore/offlineasm/arm.rb
++++ b/Source/JavaScriptCore/offlineasm/arm.rb
+@@ -986,6 +986,11 @@ class Instruction
+             $asm.puts "add #{dest.armOperand}, pc, #{dest.armOperand}"
+             $asm.puts "ldr #{dest.armOperand}, [#{dest.armOperand}, #{temp.armOperand}]"
+ 
++            # SOS2 runs static executables at their link addresses.
++            $asm.putStr("#elif OS(SOS2)")
++            $asm.puts "movw #{dest.armOperand}, :lower16:#{labelRef.asmLabel}"
++            $asm.puts "movt #{dest.armOperand}, :upper16:#{labelRef.asmLabel}"
++
+             # Throw a compiler error everywhere else.
+             $asm.putStr("#else")
+             $asm.putStr("#error Missing globaladdr implementation")
+--- a/Source/JavaScriptCore/offlineasm/arm64.rb
++++ b/Source/JavaScriptCore/offlineasm/arm64.rb
+@@ -1468,8 +1468,9 @@ class Instruction
+             $asm.puts "ldr #{operands[1].arm64Operand(:quad)}, [#{operands[1].arm64Operand(:quad)}, :got_lo12:#{operands[0].asmLabel}]"
+             $asm.putStr("#endif")
+ 
+-            # On Windows, use COFF-style addressing.
+-            $asm.putStr("#elif OS(WINDOWS)")
++            # On Windows, use COFF-style addressing; SOS2 runs static
++            # executables at their link addresses, so the same suits it.
++            $asm.putStr("#elif OS(WINDOWS) || OS(SOS2)")
+ 
+             $asm.puts "adrp #{operands[1].arm64Operand(:quad)}, #{operands[0].asmLabel}"
+             $asm.puts "add #{operands[1].arm64Operand(:quad)}, #{operands[1].arm64Operand(:quad)}, :lo12:#{operands[0].asmLabel}"
+--- a/Source/JavaScriptCore/runtime/JSCBytecodeCacheVersion.cpp
++++ b/Source/JavaScriptCore/runtime/JSCBytecodeCacheVersion.cpp
+@@ -31,7 +31,7 @@
+ #include <wtf/NeverDestroyed.h>
+ #include <wtf/text/SuperFastHash.h>
+ 
+-#if OS(UNIX)
++#if OS(UNIX) && !OS(SOS2)
+ #include <dlfcn.h>
+ #if OS(DARWIN)
+ #include <mach-o/dyld.h>
+@@ -68,7 +68,7 @@ uint32_t computeJSCBytecodeCacheVersion()
+         }
+         cacheVersion.construct(0);
+         dataLogLnIf(JSCBytecodeCacheVersionInternal::verbose, "Failed to get UUID for JavaScriptCore framework");
+-#elif OS(UNIX) && !PLATFORM(PLAYSTATION) && !OS(HAIKU) && !OS(QNX)
++#elif OS(UNIX) && !PLATFORM(PLAYSTATION) && !OS(HAIKU) && !OS(QNX) && !OS(SOS2)
+         auto result = ([&] -> std::optional<uint32_t> {
+             Dl_info info { };
+             if (!dladdr(jsFunctionAddr, &info))
+--- a/Source/JavaScriptCore/runtime/ScriptExecutable.cpp
++++ b/Source/JavaScriptCore/runtime/ScriptExecutable.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ 
+ #include "CodeBlock.h"
++#include "CompilationResult.h"
+ #include "Debugger.h"
+ #include "EvalCodeBlock.h"
+ #include "FunctionCodeBlock.h"
+--- a/Source/JavaScriptCore/wasm/WasmAddressType.cpp
++++ b/Source/JavaScriptCore/wasm/WasmAddressType.cpp
+@@ -52,7 +52,7 @@ AddressType::AddressType(TypeKind typeKind)
+     }
+ }
+ 
+-#if !PLATFORM(PLAYSTATION) && ENABLE(JIT)
++#if !PLATFORM(PLAYSTATION) && ENABLE(B3_JIT)
+ AddressType::AddressType(B3::Type type)
+ {
+     switch (type.kind()) {
+@@ -92,7 +92,7 @@ Wasm::Type AddressType::asWasmType() const
+     RELEASE_ASSERT_NOT_REACHED(invalidAddressTypeConversion);
+ }
+ 
+-#if !PLATFORM(PLAYSTATION) && ENABLE(JIT)
++#if !PLATFORM(PLAYSTATION) && ENABLE(B3_JIT)
+ B3::TypeKind AddressType::asB3TypeKind() const
+ {
+     switch (m_type) {
+--- a/Source/JavaScriptCore/wasm/WasmAddressType.h
++++ b/Source/JavaScriptCore/wasm/WasmAddressType.h
+@@ -46,7 +46,7 @@ public:
+     AddressType() = default;
+     AddressType(TypeKind);
+     AddressType(AddressType::Kind);
+-#if !PLATFORM(PLAYSTATION) && ENABLE(JIT)
++#if !PLATFORM(PLAYSTATION) && ENABLE(B3_JIT)
+     AddressType(B3::Type);
+ #endif
+     explicit AddressType(bool is64bit);
+--- a/Source/JavaScriptCore/wasm/WasmFaultSignalHandler.cpp
++++ b/Source/JavaScriptCore/wasm/WasmFaultSignalHandler.cpp
+@@ -60,6 +60,7 @@ static constexpr bool verbose = false;
+ }
+ }
+ 
++#if HAVE(MACHINE_CONTEXT)
+ static SignalAction trapHandler(Signal signal, SigInfo& sigInfo, PlatformRegisters& context)
+ {
+     RELEASE_ASSERT(signal == Signal::AccessFault);
+@@ -129,6 +130,7 @@ static SignalAction trapHandler(Signal signal, SigInfo& sigInfo, PlatformRegiste
+     }
+     return SignalAction::NotHandled;
+ }
++#endif // HAVE(MACHINE_CONTEXT)
+ 
+ void activateSignalingMemory()
+ {
+@@ -140,7 +142,9 @@ void activateSignalingMemory()
+         if (!Options::useWasmFaultSignalHandler())
+             return;
+ 
++#if HAVE(MACHINE_CONTEXT)
+         activateSignalHandlersFor(Signal::AccessFault);
++#endif
+     });
+ }
+ 
+@@ -157,9 +161,11 @@ void prepareSignalingMemory()
+ #if CPU(ARM64E) && HAVE(HARDENED_MACH_EXCEPTIONS)
+         presignedTrampoline = g_wtfConfig.signalHandlers.presignReturnPCForHandler(LLInt::getCodePtr<NoPtrTag>(wasm_throw_from_fault_handler_trampoline_reg_instance));
+ #endif
++#if HAVE(MACHINE_CONTEXT)
+         addSignalHandler(Signal::AccessFault, [] (Signal signal, SigInfo& sigInfo, PlatformRegisters& ucontext) {
+             return trapHandler(signal, sigInfo, ucontext);
+         });
++#endif
+     });
+ }
+ 
+--- a/Source/JavaScriptCore/wasm/WasmSectionParser.cpp
++++ b/Source/JavaScriptCore/wasm/WasmSectionParser.cpp
+@@ -284,7 +284,9 @@ auto SectionParser::parseResizableLimits(uint64_t& initial, std::optional<uint64
+ 
+     isShared = flags & isSharedMask;
+     is64bit = flags & is64bitMask;
++#if !OS(SOS2) // SOS2 bounds-checks shared memories (see WebAssemblyMemoryConstructor.cpp).
+     WASM_PARSER_FAIL_IF(isShared && !Options::useWasmFaultSignalHandler(), "shared memory is not enabled"_s);
++#endif
+     WASM_PARSER_FAIL_IF(is64bit && !Options::useWasmMemory64(), "Memory64 is not enabled"_s);
+ 
+     if (is64bit)
+--- a/Source/JavaScriptCore/wasm/js/WebAssemblyMemoryConstructor.cpp
++++ b/Source/JavaScriptCore/wasm/js/WebAssemblyMemoryConstructor.cpp
+@@ -125,7 +125,13 @@ JSWebAssemblyMemory* WebAssemblyMemoryConstructor::createMemoryFromDescriptor(JS
+     // Even though Options::useSharedArrayBuffer() is false, we can create SharedArrayBuffer through wasm shared memory.
+     // But we cannot send SharedArrayBuffer to the other workers, so it is not effective.
+     MemorySharingMode sharingMode = MemorySharingMode::Default;
+-    if (Options::useWasmFaultSignalHandler()) [[likely]] {
++#if OS(SOS2)
++    // SOS2 has no fault handler: its shared memories are bounds-checked and reserved at their maximum size.
++    bool sharedMemoryEnabled = true;
++#else
++    bool sharedMemoryEnabled = Options::useWasmFaultSignalHandler();
++#endif
++    if (sharedMemoryEnabled) [[likely]] {
+         JSValue sharedValue = memoryDescriptor->get(globalObject, Identifier::fromString(vm, "shared"_s));
+         RETURN_IF_EXCEPTION(throwScope, { });
+         bool shared = sharedValue.toBoolean(globalObject);
+--- a/Source/ThirdParty/ANGLE/include/EGL/eglplatform.h
++++ b/Source/ThirdParty/ANGLE/include/EGL/eglplatform.h
+@@ -139,7 +139,7 @@ typedef void              *EGLNativeDisplayType;
+ typedef khronos_uintptr_t  EGLNativePixmapType;
+ typedef khronos_uintptr_t  EGLNativeWindowType;
+ 
+-#elif defined(__Fuchsia__)
++#elif defined(__Fuchsia__) || defined(__sos2__)
+ 
+ typedef void              *EGLNativeDisplayType;
+ typedef khronos_uintptr_t  EGLNativePixmapType;
+--- a/Source/ThirdParty/skia/CMakeLists.txt
++++ b/Source/ThirdParty/skia/CMakeLists.txt
+@@ -1,9 +1,14 @@
+ set_property(DIRECTORY . PROPERTY FOLDER "skia")
++if (SOS2_NATIVE_TARGET)
++    add_compile_definitions(SKCMS_PORTABLE SK_FREETYPE_MINIMUM_RUNTIME_VERSION_IS_BUILD_VERSION)
++endif ()
+ 
+ # Skia dependencies not used directly in WebKit.
+ if (NOT WIN32 AND NOT PLAYSTATION)
+     find_package(Freetype 2.9.0 REQUIRED)
+-    find_package(Fontconfig 2.13.0 REQUIRED)
++    if (NOT SOS2_NATIVE_TARGET)
++        find_package(Fontconfig 2.13.0 REQUIRED)
++    endif ()
+ endif ()
+ 
+ if (USE_SKIA_ENCODERS)
+@@ -833,7 +838,14 @@ else ()
+     )
+     target_link_libraries(Skia PRIVATE Freetype::Freetype)
+ 
+-    if (ANDROID)
++    if (SOS2_NATIVE_TARGET)
++        target_sources(Skia PRIVATE
++            src/ports/SkFontMgr_custom.cpp
++            src/ports/SkFontMgr_custom_directory.cpp
++            src/ports/SkLog_stdio.cpp
++            src/utils/SkOSPath.cpp
++        )
++    elseif (ANDROID)
+         target_sources(Skia PRIVATE
+             src/ports/SkFontMgr_android.cpp
+             src/ports/SkFontMgr_android_parser.cpp
+@@ -852,7 +864,9 @@ else ()
+     endif ()
+ endif ()
+ 
+-if (USE_LIBEPOXY)
++if (SOS2_NATIVE_TARGET)
++    target_sources(Skia PRIVATE src/gpu/ganesh/gl/GrGLMakeNativeInterface_none.cpp)
++elseif (USE_LIBEPOXY)
+     target_sources(Skia PRIVATE src/gpu/ganesh/gl/epoxy/GrGLMakeEpoxyEGLInterface.cpp)
+     target_link_libraries(Skia PRIVATE Epoxy::Epoxy)
+ else ()
+--- a/Source/ThirdParty/skia/include/private/SkFeatures.h
++++ b/Source/ThirdParty/skia/include/private/SkFeatures.h
+@@ -23,6 +23,10 @@
+         // WASM toolchains expose a Unix-like compilation environment, but it is
+         // not Unix (e.g. posix signals are not supported).
+         #define SK_BUILD_FOR_WASM
++    #elif defined(__sos2__)
++        // Select the portable POSIX interfaces supplied by SOS2's SDK.
++        #define SK_BUILD_FOR_SOS2
++        #define SK_BUILD_FOR_UNIX
+     #elif defined(linux) || defined(__linux) || defined(__FreeBSD__) || \
+           defined(__OpenBSD__) || defined(__sun) || defined(__NetBSD__) || \
+           defined(__DragonFly__) || defined(__Fuchsia__) || \
+--- a/Source/WTF/wtf/CurrentTime.cpp
++++ b/Source/WTF/wtf/CurrentTime.cpp
+@@ -303,7 +303,7 @@ MonotonicTime MonotonicTime::now()
+     return fromMachAbsoluteTime(mach_absolute_time());
+ #elif OS(FUCHSIA)
+     return fromRawSeconds(zx_clock_get_monotonic() / static_cast<double>(ZX_SEC(1)));
+-#elif OS(LINUX) || OS(FREEBSD) || OS(OPENBSD) || OS(NETBSD)
++#elif OS(LINUX) || OS(FREEBSD) || OS(OPENBSD) || OS(NETBSD) || OS(SOS2)
+     struct timespec ts { };
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+     return fromRawSeconds(static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1.0e9);
+--- a/Source/WTF/wtf/FastMalloc.cpp
++++ b/Source/WTF/wtf/FastMalloc.cpp
+@@ -24,6 +24,9 @@
+  */
+ 
+ #include "config.h"
++#if OS(SOS2)
++#include <sos2/system.h>
++#endif
+ #include <wtf/FastMalloc.h>
+ 
+ #include <bmalloc/bmalloc.h>
+@@ -615,6 +618,10 @@ FastMallocStatistics fastMallocStatistics()
+     area_info info;
+     while (get_next_area_info(B_CURRENT_TEAM, &cookie, &info) == B_OK)
+         statistics.committedVMBytes += info.ram_size;
++#elif OS(SOS2)
++    user_memory_info memory;
++    if (!sos2_memory_info(&memory))
++        statistics.committedVMBytes = memory.peak_pages * memory.page_size;
+ #elif HAVE(RESOURCE_H)
+     struct rusage resourceUsage;
+     getrusage(RUSAGE_SELF, &resourceUsage);
+--- a/Source/WTF/wtf/InlineASM.h
++++ b/Source/WTF/wtf/InlineASM.h
+@@ -70,7 +70,8 @@
+     || OS(HPUX)                \
+     || OS(NETBSD)              \
+     || OS(OPENBSD)             \
+-    || OS(QNX)
++    || OS(QNX)                 \
++    || OS(SOS2)
+     // ELF platform
+ #define HIDE_SYMBOL(name) ".hidden " #name
+ #else
+@@ -90,6 +91,7 @@
+     || OS(HURD)                \
+     || OS(NETBSD)              \
+     || OS(QNX)                 \
++    || OS(SOS2)                \
+     || OS(WINDOWS)
+     // GNU as-compatible syntax.
+ #define LOCAL_LABEL_STRING(name) ".L" #name
+--- a/Source/WTF/wtf/NumberOfCores.cpp
++++ b/Source/WTF/wtf/NumberOfCores.cpp
+@@ -33,7 +33,7 @@
+ 
+ #if OS(DARWIN)
+ #include <sys/sysctl.h>
+-#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
++#elif OS(SOS2) || OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
+ #include <unistd.h>
+ #elif OS(QNX)
+ #include <sys/syspage.h>
+@@ -75,7 +75,7 @@ int numberOfProcessorCores()
+     int sysctlResult = sysctl(name.data(), name.size(), &result, &length, 0, 0);
+ 
+     s_numberOfCores = sysctlResult < 0 ? defaultIfUnavailable : result;
+-#elif OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
++#elif OS(SOS2) || OS(LINUX) || OS(AIX) || OS(OPENBSD) || OS(NETBSD) || OS(FREEBSD) || OS(HAIKU)
+     long sysconfResult = sysconf(_SC_NPROCESSORS_ONLN);
+ 
+     s_numberOfCores = sysconfResult < 0 ? defaultIfUnavailable : static_cast<int>(sysconfResult);
+--- a/Source/WTF/wtf/PlatformHave.h
++++ b/Source/WTF/wtf/PlatformHave.h
+@@ -197,7 +197,7 @@
+ #define HAVE_RESOURCE_H 1
+ #endif
+ 
+-#if OS(UNIX) && !OS(FUCHSIA)
++#if OS(UNIX) && !OS(FUCHSIA) && !OS(SOS2)
+ #define HAVE_PTHREAD_SETSCHEDPARAM 1
+ #endif
+ 
+--- a/Source/WTF/wtf/PlatformLegacy.h
++++ b/Source/WTF/wtf/PlatformLegacy.h
+@@ -46,7 +46,9 @@
+ /* PLATFORM(IOS_SIMULATOR) */
+ /* PLATFORM(IOS_FAMILY_SIMULATOR) */
+ /* PLATFORM(WIN) */
+-#if defined(BUILDING_GTK__)
++#if defined(BUILDING_SOS2__)
++#define WTF_PLATFORM_SOS2 1
++#elif defined(BUILDING_GTK__)
+ #define WTF_PLATFORM_GTK 1
+ #elif defined(BUILDING_HAIKU__)
+ #define WTF_PLATFORM_HAIKU 1
+--- a/Source/WTF/wtf/PlatformOS.h
++++ b/Source/WTF/wtf/PlatformOS.h
+@@ -132,8 +132,13 @@
+ #endif
+ 
+ 
+-/* OS(UNIX) - Any Unix-like system */
+-#if    OS(AIX)              \
++#if defined(__sos2__)
++#define WTF_OS_SOS2 1
++#endif
++
++/* OS(UNIX) - Platforms providing the selected POSIX source interfaces. */
++#if    OS(SOS2)             \
++    || OS(AIX)             \
+     || OS(DARWIN)           \
+     || OS(FREEBSD)          \
+     || OS(FUCHSIA)          \
+--- a/Source/WTF/wtf/PlatformRegisters.h
++++ b/Source/WTF/wtf/PlatformRegisters.h
+@@ -29,7 +29,9 @@
+ #include <wtf/Platform.h>
+ #include <wtf/StdLibExtras.h>
+ 
+-#if OS(DARWIN)
++#if OS(SOS2)
++#include <user_abi.h>
++#elif OS(DARWIN)
+ #include <mach/exception_types.h>
+ #include <mach/thread_act.h>
+ #include <signal.h>
+@@ -72,6 +74,13 @@ inline PlatformRegisters& registersFromUContext(ucontext_t* ucontext)
+ 
+ using PlatformRegisters = CONTEXT;
+ 
++#elif OS(SOS2)
++
++struct PlatformRegisters {
++    user_thread_context native;
++    void* stackPointer;
++};
++
+ #elif HAVE(MACHINE_CONTEXT)
+ 
+ struct PlatformRegisters {
+--- a/Source/WTF/wtf/RandomDevice.cpp
++++ b/Source/WTF/wtf/RandomDevice.cpp
+@@ -66,6 +66,10 @@ NEVER_INLINE NO_RETURN_DUE_TO_CRASH static void crashUnableToReadFromURandom()
+ #if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS)
+ RandomDevice::RandomDevice()
+ {
++#if OS(SOS2)
++    // Native entropy is a kernel service, not a special filesystem pathname.
++    m_fd = -1;
++#else
+     int ret = 0;
+     do {
+         ret = open("/dev/urandom", O_RDONLY, 0);
+@@ -73,13 +77,16 @@ RandomDevice::RandomDevice()
+     m_fd = ret;
+     if (m_fd < 0)
+         crashUnableToOpenURandom(); // We need /dev/urandom for this API to work...
++#endif
+ }
+ #endif
+ 
+ #if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS)
+ RandomDevice::~RandomDevice()
+ {
++#if !OS(SOS2)
+     close(m_fd);
++#endif
+ }
+ #endif
+ 
+@@ -91,6 +98,12 @@ void RandomDevice::cryptographicallyRandomValues(std::span<uint8_t> buffer)
+     RELEASE_ASSERT(!CCRandomGenerateBytes(buffer.data(), buffer.size()));
+ #elif OS(FUCHSIA)
+     zx_cprng_draw(buffer.data(), buffer.size());
++#elif OS(SOS2)
++    while (!buffer.empty()) {
++        auto chunk = buffer.first(std::min<size_t>(buffer.size(), 256));
++        RELEASE_ASSERT(!getentropy(chunk.data(), chunk.size()));
++        buffer = buffer.subspan(chunk.size());
++    }
+ #elif OS(UNIX)
+     ssize_t amountRead = 0;
+     while (static_cast<size_t>(amountRead) < buffer.size()) {
+--- a/Source/WTF/wtf/RedBlackTree.h
++++ b/Source/WTF/wtf/RedBlackTree.h
+@@ -286,6 +286,11 @@ public:
+         } else if (y->color() == Black)
+             removeFixup(x, xParent);
+ 
++        // The removed node keeps no links. They are CheckedPtrs: one left
++        // pointing at a former child that is deleted while this node is out
++        // of the tree (a timer the generic RunLoop stopped, say) ends the
++        // process when this node is inserted again or deleted.
++        z->reset();
+         return z;
+     }
+     
+--- a/Source/WTF/wtf/RunLoop.h
++++ b/Source/WTF/wtf/RunLoop.h
+@@ -146,6 +146,14 @@ public:
+     WTF_EXPORT_PRIVATE static void setWakeUpCallback(WTF::Function<void()>&&);
+ #endif
+ 
++#if USE(GENERIC_EVENT_LOOP)
++    // When this loop next has work, for a loop that waits for events itself
++    // between cycles, asked on the loop's thread: at once (a time in the past)
++    // while dispatched functions wait, else when the earliest timer is due
++    // (infinity with none).
++    WTF_EXPORT_PRIVATE MonotonicTime nextWorkTime();
++#endif
++
+ #if USE(WINDOWS_EVENT_LOOP)
+     using WindowsMessageHandler = Function<bool(MSG&)>;
+     WTF_EXPORT_PRIVATE static void setWindowsMessageHandler(WindowsMessageHandler&&);
+--- a/Source/WTF/wtf/Threading.h
++++ b/Source/WTF/wtf/Threading.h
+@@ -57,7 +57,7 @@
+ #include <wtf/WordLock.h>
+ #include <wtf/text/AtomStringTable.h>
+ 
+-#if USE(PTHREADS) && !OS(DARWIN)
++#if USE(PTHREADS) && !OS(DARWIN) && !OS(SOS2)
+ #include <signal.h>
+ #endif
+ 
+@@ -326,7 +326,7 @@ protected:
+     void establishPlatformSpecificHandle(PlatformThreadHandle, ThreadIdentifier);
+ #endif
+ 
+-#if USE(PTHREADS) && !OS(DARWIN)
++#if USE(PTHREADS) && !OS(DARWIN) && !OS(SOS2)
+     static void signalHandlerSuspendResume(int, siginfo_t*, void* ucontext);
+ #endif
+ 
+--- a/Source/WTF/wtf/generic/MemoryFootprintGeneric.cpp
++++ b/Source/WTF/wtf/generic/MemoryFootprintGeneric.cpp
+@@ -24,6 +24,9 @@
+  */
+ 
+ #include "config.h"
++#if OS(SOS2)
++#include <sos2/system.h>
++#endif
+ #include <bmalloc/bmalloc.h>
+ #include <wtf/AvailableMemory.h>
+ #include <wtf/MemoryFootprint.h>
+@@ -33,8 +36,13 @@ namespace WTF {
+ 
+ size_t memoryFootprint()
+ {
++#if OS(SOS2)
++    user_memory_info memory;
++    return sos2_memory_info(&memory) ? 0 : memory.current_pages * memory.page_size;
++#else
+     auto memoryUse = memoryStatus();
+     return memoryUse.memoryFootprint;
++#endif
+ }
+ 
+ } // namespace WTF
+--- a/Source/WTF/wtf/generic/RunLoopGeneric.cpp
++++ b/Source/WTF/wtf/generic/RunLoopGeneric.cpp
+@@ -242,6 +242,19 @@ void RunLoop::setWakeUpCallback(WTF::Function<void()>&& function)
+     RunLoop::currentSingleton().m_wakeUpCallback = WTF::move(function);
+ }
+ 
++MonotonicTime RunLoop::nextWorkTime()
++{
++    if (!m_currentIteration.isEmpty())
++        return { };
++    {
++        Locker locker { m_nextIterationLock };
++        if (!m_nextIteration.isEmpty())
++            return { };
++    }
++    Locker locker { m_loopLock };
++    return m_schedules.isEmpty() ? MonotonicTime::infinity() : m_schedules.first()->scheduledTimePoint();
++}
++
+ // RunLoop operations are thread-safe. These operations can be called from outside of the RunLoop's thread.
+ // For example, WorkQueue::{dispatch, dispatchAfter} call the operations of the WorkQueue thread's RunLoop
+ // from the caller's thread.
+--- a/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
++++ b/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
+@@ -120,12 +120,19 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+ #endif
+ 
+     if (numGuardPagesToAddOnEachEnd) {
++#if OS(SOS2)
++        // Native mappings are owned allocations; protect their guard pages
++        // instead of asking mmap to replace an existing allocation.
++        RELEASE_ASSERT(!mprotect(result.mutableSpan().first(guardSize).data(), guardSize, PROT_NONE));
++        RELEASE_ASSERT(!mprotect(result.mutableSpan().last(guardSize).data(), guardSize, PROT_NONE));
++#else
+         // We use mmap to remap the guardpages rather than using mprotect as
+         // mprotect results in multiple references to the code region. This
+         // breaks the madvise based mechanism we use to return physical memory
+         // to the OS.
+         mmap(result.mutableSpan().first(guardSize).data(), guardSize, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, fd, 0);
+         mmap(result.mutableSpan().last(guardSize).data(), guardSize, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, fd, 0);
++#endif
+     }
+     // Since we're only interested in the starting address, we don't have to specify the actual end of the
+     // subspan to exclude the trailing guard pages.
+--- a/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
++++ b/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
+@@ -75,7 +75,11 @@
+ 
+ #if !OS(DARWIN) && OS(UNIX)
+ 
++#if OS(SOS2)
++#include <sos2/system.h>
++#else
+ #include <semaphore.h>
++#endif
+ #include <sys/mman.h>
+ #include <unistd.h>
+ #include <pthread.h>
+@@ -97,9 +101,18 @@
+ 
+ namespace WTF {
+ 
++#if OS(SOS2)
++// The registers a suspension fills in: allocated with the thread, since
++// nothing may allocate while another thread is stopped.
++Thread::~Thread()
++{
++    delete m_platformRegisters;
++}
++#else
+ Thread::~Thread() = default;
++#endif
+ 
+-#if !OS(DARWIN)
++#if !OS(DARWIN) && !OS(SOS2)
+ class Semaphore final {
+     WTF_MAKE_NONCOPYABLE(Semaphore);
+     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(Semaphore);
+@@ -206,7 +219,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+     }
+     g_wtfConfig.isThreadSuspendResumeSignalConfigured = true;
+ 
+-#if !OS(DARWIN)
++#if !OS(DARWIN) && !OS(SOS2)
+     globalSemaphoreForSuspendResume.construct(0);
+ 
+     // Signal handlers are process global configuration.
+@@ -247,7 +260,7 @@ ThreadIdentifier Thread::currentID()
+ 
+ void Thread::initializeCurrentThreadEvenIfNonWTFCreated()
+ {
+-#if !OS(DARWIN)
++#if !OS(DARWIN) && !OS(SOS2)
+     RELEASE_ASSERT(g_wtfConfig.isThreadSuspendResumeSignalConfigured);
+     sigset_t mask;
+     sigemptyset(&mask);
+@@ -565,17 +578,31 @@ Thread& Thread::initializeCurrentTLS()
+ 
+ bool Thread::signal(int signalNumber)
+ {
++#if OS(SOS2)
++    UNUSED_PARAM(signalNumber);
++    return false;
++#else
+     Locker locker { m_mutex };
+     if (hasExited())
+         return false;
+     int errNo = pthread_kill(m_handle, signalNumber);
+     return !errNo; // A 0 errNo means success.
++#endif
+ }
+ 
+ auto Thread::suspend(const ThreadSuspendLocker&) -> Expected<void, PlatformSuspendError>
+ {
+     RELEASE_ASSERT_WITH_MESSAGE(this != &Thread::currentSingleton(), "We do not support suspending the current thread itself.");
+-#if OS(DARWIN)
++#if OS(SOS2)
++    if (!m_suspendCount) {
++        // One call stops the thread and reads its registers.
++        int error = sos2_thread_suspend(m_handle, &m_platformRegisters->native);
++        if (error)
++            return makeUnexpected(-error);
++    }
++    ++m_suspendCount;
++    return { };
++#elif OS(DARWIN)
+     kern_return_t result = thread_suspend(m_platformThread);
+     if (result != KERN_SUCCESS)
+         return makeUnexpected(result);
+@@ -604,7 +631,11 @@ auto Thread::suspend(const ThreadSuspendLocker&) -> Expected<void, PlatformSuspe
+ 
+ void Thread::resume(const ThreadSuspendLocker&)
+ {
+-#if OS(DARWIN)
++#if OS(SOS2)
++    RELEASE_ASSERT(m_suspendCount);
++    if (!--m_suspendCount)
++        RELEASE_ASSERT(!sos2_thread_resume(m_handle));
++#elif OS(DARWIN)
+     thread_resume(m_platformThread);
+ #else
+     if (m_suspendCount == 1) {
+@@ -661,7 +692,12 @@ static ThreadStateMetadata NODELETE threadStateMetadata()
+ 
+ size_t Thread::getRegisters(const ThreadSuspendLocker&, PlatformRegisters& registers)
+ {
+-#if OS(DARWIN)
++#if OS(SOS2)
++    RELEASE_ASSERT(m_suspendCount);
++    registers = *m_platformRegisters;
++    registers.stackPointer = reinterpret_cast<void*>(registers.native.sp);
++    return sizeof(registers);
++#elif OS(DARWIN)
+     auto metadata = threadStateMetadata();
+     kern_return_t result = thread_get_state(m_platformThread, metadata.flavor, (thread_state_t)&registers, &metadata.userCount);
+     if (result != KERN_SUCCESS) {
+@@ -683,6 +719,9 @@ void Thread::establishPlatformSpecificHandle(pthread_t handle)
+     m_handle = handle;
+ #if OS(DARWIN)
+     m_platformThread = pthread_mach_thread_np(handle);
++#elif OS(SOS2)
++    if (!m_platformRegisters)
++        m_platformRegisters = new PlatformRegisters;
+ #endif
+ }
+ 
+@@ -792,7 +831,14 @@ bool ThreadCondition::timedWait(Mutex& mutex, WallTime absoluteTime)
+         return true;
+     }
+ 
++#if OS(SOS2)
++    // ParkingLot converts its deadlines to approximate wall time for this API.
++    // Keep the actual wait on SOS2's available monotonic clock, including when
++    // no calibrated RTC exists. Do not turn a missing RTC into a busy loop.
++    double rawSeconds = (MonotonicTime::now() + (absoluteTime - WallTime::now())).secondsSinceEpoch().value();
++#else
+     double rawSeconds = absoluteTime.secondsSinceEpoch().value();
++#endif
+ 
+     time_t timeSeconds = static_cast<time_t>(rawSeconds);
+     long timeNanoseconds = static_cast<long>((rawSeconds - timeSeconds) * 1E9);
+@@ -801,7 +847,11 @@ bool ThreadCondition::timedWait(Mutex& mutex, WallTime absoluteTime)
+     targetTime.tv_sec = timeSeconds;
+     targetTime.tv_nsec = timeNanoseconds;
+ 
++#if OS(SOS2)
++    return pthread_cond_clockwait(&m_condition, &mutex.impl(), CLOCK_MONOTONIC, &targetTime) == 0;
++#else
+     return pthread_cond_timedwait(&m_condition, &mutex.impl(), &targetTime) == 0;
++#endif
+ }
+ 
+ void ThreadCondition::signal()
+--- a/Source/WTF/wtf/simdutf/simdutf_impl.cpp.h
++++ b/Source/WTF/wtf/simdutf/simdutf_impl.cpp.h
+@@ -67188,7 +67188,9 @@ simdutf_warn_unused size_t implementation::binary_length_from_base64(
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
+-#ifdef __has_include
++#if defined(__cplusplus)
++  // These are language types even when the platform has no C uchar.h header.
++#elif defined(__has_include)
+   #if __has_include(<uchar.h>)
+     #include <uchar.h>
+   #else // __has_include(<uchar.h>)
+--- a/Source/WTF/wtf/threads/Signals.cpp
++++ b/Source/WTF/wtf/threads/Signals.cpp
+@@ -469,6 +469,7 @@ void addSignalHandler(Signal signal, SignalHandler&& handler)
+     g_wtfConfig.signalHandlers.add(signal, WTF::move(handler));
+ }
+ 
++#if !OS(SOS2)
+ static void jscSignalHandler(int sig, siginfo_t* info, void* ucontext)
+ {
+     Signal signal = fromSystemSignal(sig);
+@@ -539,6 +540,8 @@ static void jscSignalHandler(int sig, siginfo_t* info, void* ucontext)
+     }
+ }
+ 
++#endif
++
+ void SignalHandlers::initialize()
+ {
+     SignalHandlers& handlers = g_wtfConfig.signalHandlers;
+@@ -568,6 +571,12 @@ void SignalHandlers::finalize()
+         initMachExceptionHandlerThread();
+ #endif
+ 
++#if OS(SOS2)
++    // Native suspension serves GC. No Unix signal delivery is implemented;
++    // reject an engine configuration that attempts to depend on it.
++    for (unsigned i = 0; i < numberOfSignals; ++i)
++        RELEASE_ASSERT(!handlers.numberOfHandlers[i]);
++#else
+     if (!handlers.useMach) {
+         for (unsigned i = 0; i < numberOfSignals; ++i) {
+             if (!handlers.numberOfHandlers[i])
+@@ -590,6 +599,7 @@ void SignalHandlers::finalize()
+             RELEASE_ASSERT(!result);
+         }
+     }
++#endif
+ }
+ 
+ } // namespace WTF
+--- a/Source/WebCore/CMakeLists.txt
++++ b/Source/WebCore/CMakeLists.txt
+@@ -122,6 +122,7 @@ set(WebCore_PRIVATE_INCLUDE_DIRECTORIES
+     "${WEBCORE_DIR}/css/values/non-standard"
+     "${WEBCORE_DIR}/css/values/primitives"
+     "${WEBCORE_DIR}/css/values/shapes"
++    "${WEBCORE_DIR}/css/values/sizing"
+     "${WEBCORE_DIR}/css/values/text-decoration"
+     "${WEBCORE_DIR}/cssjit"
+     "${WEBCORE_DIR}/dom"
+@@ -429,6 +430,7 @@ set(WebCore_NON_SVG_IDL_FILES
+     Modules/fetch/FetchRequestRedirect.idl
+     Modules/fetch/FetchResponse.idl
+     Modules/fetch/IPAddressSpace.idl
++    Modules/fetch/RequestDuplex.idl
+     Modules/fetch/RequestPriority.idl
+ 
+     Modules/filesystem/FileSystemDirectoryHandle.idl
+@@ -877,6 +879,9 @@ set(WebCore_NON_SVG_IDL_FILES
+     Modules/webcodecs/WebCodecsEncodedVideoChunkOutputCallback.idl
+     Modules/webcodecs/WebCodecsEncodedVideoChunkType.idl
+     Modules/webcodecs/WebCodecsErrorCallback.idl
++    Modules/webcodecs/WebCodecsImageDecoder.idl
++    Modules/webcodecs/WebCodecsImageTrack.idl
++    Modules/webcodecs/WebCodecsImageTrackList.idl
+     Modules/webcodecs/WebCodecsSvcOutputMetadata.idl
+     Modules/webcodecs/WebCodecsVideoDecoder.idl
+     Modules/webcodecs/WebCodecsVideoDecoderConfig.idl
+@@ -902,6 +907,9 @@ set(WebCore_NON_SVG_IDL_FILES
+ 
+     Modules/websockets/CloseEvent.idl
+     Modules/websockets/WebSocket.idl
++    Modules/websockets/WebSocketCloseInfo.idl
++    Modules/websockets/WebSocketError.idl
++    Modules/websockets/WebSocketStream.idl
+ 
+     Modules/webtransport/WebTransport.idl
+     Modules/webtransport/WebTransportBidirectionalStream.idl
+@@ -991,6 +999,11 @@ set(WebCore_NON_SVG_IDL_FILES
+     crypto/parameters/RsaOaepParams.idl
+     crypto/parameters/RsaPssParams.idl
+     crypto/parameters/X25519Params.idl
++    crypto/parameters/Argon2Params.idl
++    crypto/parameters/CShakeParams.idl
++    crypto/parameters/ContextParams.idl
++    crypto/parameters/KmacKeyParams.idl
++    crypto/parameters/TurboShakeParams.idl
+ 
+     css/CSSConditionRule.idl
+     css/CSSContainerRule.idl
+@@ -1107,6 +1120,7 @@ set(WebCore_NON_SVG_IDL_FILES
+     dom/CDATASection.idl
+     dom/CaretPosition.idl
+     dom/CaretPositionFromPointOptions.idl
++    dom/CatchCallback.idl
+     dom/CharacterData.idl
+     dom/CheckVisibilityOptions.idl
+     dom/ClipboardEvent.idl
+@@ -1115,6 +1129,7 @@ set(WebCore_NON_SVG_IDL_FILES
+     dom/CompositionEvent.idl
+     dom/ContentVisibilityAutoStateChangeEvent.idl
+     dom/CreateHTMLCallback.idl
++    dom/CreateParserOptionsCallback.idl
+     dom/CreateScriptCallback.idl
+     dom/CreateScriptURLCallback.idl
+     dom/CustomElementRegistry.idl
+@@ -1180,6 +1195,7 @@ set(WebCore_NON_SVG_IDL_FILES
+     dom/NodeIterator.idl
+     dom/NodeList.idl
+     dom/Observable.idl
++    dom/ObservableEventListenerOptions.idl
+     dom/ObservableInspector.idl
+     dom/ObservableInspectorAbortCallback.idl
+     dom/PageRevealEvent.idl
+@@ -1195,8 +1211,11 @@ set(WebCore_NON_SVG_IDL_FILES
+     dom/Range.idl
+     dom/ReducerCallback.idl
+     dom/RequestAnimationFrameCallback.idl
++    dom/SanitizerConfig.idl
+     dom/SecurityPolicyViolationEvent.idl
+     dom/SecurityPolicyViolationEventDisposition.idl
++    dom/SetHTMLOptions.idl
++    dom/SetHTMLUnsafeOptions.idl
+     dom/ShadowRoot.idl
+     dom/ShadowRootInit.idl
+     dom/ShadowRootMode.idl
+@@ -1223,6 +1242,7 @@ set(WebCore_NON_SVG_IDL_FILES
+     dom/TouchList.idl
+     dom/TreeWalker.idl
+     dom/TrustedHTML.idl
++    dom/TrustedHTMLParserOptions.idl
+     dom/TrustedScript.idl
+     dom/TrustedScriptURL.idl
+     dom/TrustedTypePolicy.idl
+@@ -2064,12 +2084,15 @@ set(WebCore_SUPPLEMENTAL_IDL_FILES
+     dom/Element+PointerLock.idl
+     dom/Element+Typedom.idl
+     dom/ElementContentEditable.idl
++    dom/EventTarget+Observable.idl
+     dom/GlobalEventHandlers+PointerEvents.idl
+     dom/GlobalEventHandlers+Selection.idl
+     dom/GlobalEventHandlers.idl
+     dom/InnerHTML.idl
++    dom/InnerHTML+HTMLParsingMethods.idl
+     dom/NavigatorMaxTouchPoints.idl
+     dom/NonDocumentTypeChildNode.idl
++    dom/NonDocumentTypeChildNode+HTMLParsingMethods.idl
+     dom/NonElementParentNode.idl
+     dom/ParentNode.idl
+     dom/Range+CSSOMView.idl
+@@ -2116,6 +2139,7 @@ set(WebCore_SUPPLEMENTAL_IDL_FILES
+     page/DOMWindow+RequestIdleCallback.idl
+     page/DOMWindow+Selection.idl
+     page/DOMWindow+VisualViewport.idl
++    page/Navigator+ContentUtils.idl
+     page/Navigator+UserActivation.idl
+     page/NavigatorCookies.idl
+     page/NavigatorGlobalPrivacyControl.idl
+@@ -2263,7 +2287,7 @@ if (USE_ANGLE_EGL)
+     )
+ elseif (USE_LIBEPOXY)
+     list(APPEND WebCore_LIBRARIES Epoxy::Epoxy)
+-else ()
++elseif (NOT SOS2_NATIVE_TARGET)
+     list(APPEND WebCore_LIBRARIES OpenGL::GLES)
+ 
+     list(APPEND WebCore_SYSTEM_INCLUDE_DIRECTORIES
+@@ -3346,3 +3370,7 @@ if (${WebCore_LIBRARY_TYPE} MATCHES "SHARED")
+     endif ()
+     install(TARGETS WebCore DESTINATION "${LIB_INSTALL_DIR}")
+ endif ()
++
++if (SOS2_NATIVE_TARGET)
++    include("${SOS2_ROOT}/programs/browser/web_target.cmake")
++endif ()
+--- /dev/null
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageDecoder.cpp
+@@ -0,0 +1,299 @@
++#include "config.h"
++#include "WebCodecsImageDecoder.h"
++
++#if ENABLE(WEB_CODECS)
++
++#include "ContextDestructionObserverInlines.h"
++#include "DOMPromiseProxy.h"
++#include "ExceptionOr.h"
++#include "ImageDecoder.h"
++#include "JSDOMConvertBoolean.h"
++#include "JSDOMConvertDictionary.h"
++#include "JSDOMPromiseDeferred.h"
++#include "JSWebCodecsImageDecoder.h"
++#include "MIMETypeRegistry.h"
++#include "NativeImage.h"
++#include "ReadableStream.h"
++#include "ReadableStreamToSharedBufferSink.h"
++#include "WebCodecsImageTrack.h"
++#include "WebCodecsImageTrackList.h"
++#include "WebCodecsVideoFrame.h"
++#include <JavaScriptCore/ArrayBuffer.h>
++#include <JavaScriptCore/ArrayBufferView.h>
++#include <wtf/TZoneMallocInlines.h>
++
++namespace WebCore {
++
++WTF_MAKE_TZONE_ALLOCATED_IMPL(WebCodecsImageDecoder);
++
++// https://w3c.github.io/webcodecs/#imagedecoder-constructor
++ExceptionOr<Ref<WebCodecsImageDecoder>> WebCodecsImageDecoder::create(ScriptExecutionContext& context, Init&& init)
++{
++    if (init.type.containsOnly<isASCIIWhitespace>())
++        return Exception { ExceptionCode::TypeError, "The type is empty"_s };
++
++    RefPtr<ReadableStream> stream;
++    std::span<const uint8_t> data;
++    bool isValidData = WTF::switchOn(init.data, [&](const Ref<ReadableStream>& readableStream) {
++        stream = readableStream.ptr();
++        return !readableStream->isLocked() && !readableStream->isDisturbed();
++    }, [&](const auto& buffer) {
++        data = buffer->span();
++        return !buffer->isDetached() && !data.empty();
++    });
++    if (!isValidData)
++        return Exception { ExceptionCode::TypeError, "The data is empty, detached, locked or disturbed"_s };
++
++    for (size_t index = 0; index < init.transfer.size(); ++index) {
++        Ref buffer = init.transfer[index];
++        if (buffer->isDetached() || !buffer->isDetachable())
++            return Exception { ExceptionCode::DataCloneError, "A transferred buffer cannot be detached"_s };
++        for (size_t otherIndex = 0; otherIndex < index; ++otherIndex) {
++            if (init.transfer[otherIndex].ptr() == buffer.ptr())
++                return Exception { ExceptionCode::DataCloneError, "A buffer is transferred twice"_s };
++        }
++    }
++
++    Ref decoder = adoptRef(*new WebCodecsImageDecoder(context, WTF::move(init.type)));
++    decoder->suspendIfNeeded();
++
++    if (!MIMETypeRegistry::isSupportedImageMIMEType(decoder->m_type)) {
++        queueTaskKeepingObjectAlive(decoder.get(), TaskSource::MediaElement, [](auto& imageDecoder) {
++            imageDecoder.closeDecoder(Exception { ExceptionCode::NotSupportedError, "The image type is not supported"_s });
++        });
++    } else if (stream)
++        decoder->readStream(*stream);
++    else {
++        decoder->m_data.append(data);
++        decoder->m_isComplete = true;
++        decoder->m_completedPromise->resolve();
++        queueTaskKeepingObjectAlive(decoder.get(), TaskSource::MediaElement, [](auto& imageDecoder) {
++            imageDecoder.dataChanged();
++        });
++    }
++
++    // The data has been copied, so transferring only detaches the buffers.
++    for (auto& buffer : init.transfer) {
++        JSC::ArrayBufferContents contents;
++        buffer->transferTo(context.vm(), contents);
++    }
++
++    return decoder;
++}
++
++WebCodecsImageDecoder::WebCodecsImageDecoder(ScriptExecutionContext& context, String&& type)
++    : ActiveDOMObject(&context)
++    , m_type(WTF::move(type))
++    , m_tracks(WebCodecsImageTrackList::create())
++    , m_completedPromise(makeUniqueRef<CompletedPromise>())
++{
++}
++
++WebCodecsImageDecoder::~WebCodecsImageDecoder() = default;
++
++void WebCodecsImageDecoder::readStream(ReadableStream& stream)
++{
++    m_stream = &stream;
++    Ref sink = ReadableStreamToSharedBufferSink::create([weakThis = WeakPtr { *this }](auto&& result) {
++        RefPtr protectedThis = weakThis.get();
++        if (!protectedThis || protectedThis->m_isClosed)
++            return;
++        WTF::switchOn(result, [&](std::span<const uint8_t> chunk) {
++            protectedThis->m_data.append(chunk);
++            protectedThis->dataChanged();
++        }, [&](std::nullptr_t) {
++            protectedThis->m_isComplete = true;
++            protectedThis->m_stream = nullptr;
++            protectedThis->m_completedPromise->resolve();
++            protectedThis->dataChanged();
++        }, [&](const auto&) {
++            protectedThis->closeDecoder(Exception { ExceptionCode::NotReadableError, "The image data could not be read"_s });
++        });
++    });
++    m_sink = sink.ptr();
++    sink->pipeFrom(stream);
++}
++
++static float repetitionCountForTrack(RepetitionCount repetitionCount)
++{
++    // The platform counts plays, ImageTrack counts the repetitions after the first play.
++    if (repetitionCount == RepetitionCountInfinite)
++        return std::numeric_limits<float>::infinity();
++    return std::max(repetitionCount - 1, 0);
++}
++
++void WebCodecsImageDecoder::dataChanged()
++{
++    if (m_isClosed)
++        return;
++
++    RefPtr data = m_data.buffer();
++    // Unpremultiplied, as a VideoFrame keeps its pixels.
++    if (!m_decoder && data)
++        m_decoder = ImageDecoder::create(*data, m_type, AlphaOption::NotPremultiplied, GammaAndColorProfileOption::Applied);
++
++    RefPtr decoder = m_decoder;
++    if (decoder)
++        decoder->setData(*data, m_isComplete);
++
++    if (!decoder || !decoder->isSizeAvailable()) {
++        if (m_isComplete || (decoder && decoder->encodedDataStatus() == EncodedDataStatus::Error))
++            closeDecoder(Exception { ExceptionCode::EncodingError, "The image could not be decoded"_s });
++        return;
++    }
++
++    auto frameCount = static_cast<unsigned>(decoder->frameCount());
++    if (RefPtr track = m_tracks->item(0))
++        track->setFrameCount(frameCount);
++    else if (frameCount || m_isComplete) {
++        // Images have a single track.
++        bool animated = frameCount > 1;
++        Ref newTrack = WebCodecsImageTrack::create(*this, animated, frameCount, animated ? repetitionCountForTrack(decoder->repetitionCount()) : 0);
++        m_tracks->append(newTrack.copyRef());
++        m_tracks->select(newTrack.ptr());
++        m_tracks->ready().resolve();
++    }
++
++    processDecodeRequests();
++}
++
++// Requests complete in order, each waiting for the data of its frame.
++void WebCodecsImageDecoder::processDecodeRequests()
++{
++    RefPtr context = scriptExecutionContext();
++    while (!m_decodeRequests.isEmpty() && context) {
++        RefPtr track = m_tracks->selectedTrack();
++        RefPtr decoder = m_decoder;
++        if (!track || !decoder)
++            return;
++
++        unsigned frameIndex = m_decodeRequests.first().frameIndex;
++        if (frameIndex >= track->frameCount()) {
++            if (!m_isComplete)
++                return;
++            m_decodeRequests.takeFirst().promise->reject(Exception { ExceptionCode::RangeError, "The frame index is out of range"_s });
++            continue;
++        }
++
++        // Decoding the earlier frames first makes their durations, which give the timestamp, known.
++        int64_t timestamp = 0;
++        for (unsigned index = 0; index < frameIndex; ++index) {
++            if (!decoder->frameIsCompleteAtIndex(index))
++                decoder->createFrameImageAtIndex(index);
++            timestamp += std::llround(decoder->frameDurationAtIndex(index).microseconds());
++        }
++
++        auto image = decoder->createFrameImageAtIndex(frameIndex);
++        if (!image || !decoder->frameIsCompleteAtIndex(frameIndex)) {
++            if (m_isComplete || decoder->encodedDataStatus() == EncodedDataStatus::Error)
++                closeDecoder(Exception { ExceptionCode::EncodingError, "The frame could not be decoded"_s });
++            return;
++        }
++
++        WebCodecsVideoFrame::Init init;
++        init.timestamp = timestamp;
++        if (track->animated())
++            init.duration = static_cast<uint64_t>(std::llround(decoder->frameDurationAtIndex(frameIndex).microseconds()));
++        auto [rotation, flip] = WebCodecsVideoFrame::rotationAndFlip(decoder->frameOrientationAtIndex(frameIndex));
++        init.rotation = static_cast<uint16_t>(rotation);
++        init.flip = flip;
++
++        auto request = m_decodeRequests.takeFirst();
++        RefPtr nativeImage = NativeImage::create(WTF::move(image));
++        if (!nativeImage) {
++            request.promise->reject(Exception { ExceptionCode::EncodingError, "The frame could not be decoded"_s });
++            continue;
++        }
++        auto frame = WebCodecsVideoFrame::create(*context, nativeImage.releaseNonNull(), WTF::move(init));
++        if (frame.hasException()) {
++            request.promise->reject(frame.releaseException());
++            continue;
++        }
++        request.promise->resolve<IDLDictionary<DecodeResult>>(DecodeResult { frame.releaseReturnValue(), true });
++    }
++}
++
++// https://w3c.github.io/webcodecs/#dom-imagedecoder-decode
++void WebCodecsImageDecoder::decode(DecodeOptions&& options, Ref<DeferredPromise>&& promise)
++{
++    if (m_isClosed) {
++        promise->reject(Exception { ExceptionCode::InvalidStateError, "The decoder is closed"_s });
++        return;
++    }
++    if (m_tracks->length() && !m_tracks->selectedTrack()) {
++        promise->reject(Exception { ExceptionCode::InvalidStateError, "No track is selected"_s });
++        return;
++    }
++    m_decodeRequests.append({ options.frameIndex, WTF::move(promise) });
++    // Later, so that an error closing the decoder also rejects the requests queued after this one.
++    queueTaskKeepingObjectAlive(*this, TaskSource::MediaElement, [](auto& decoder) {
++        decoder.processDecodeRequests();
++    });
++}
++
++void WebCodecsImageDecoder::resetDecoder(const Exception& exception)
++{
++    for (auto& request : std::exchange(m_decodeRequests, { }))
++        request.promise->reject(exception);
++}
++
++void WebCodecsImageDecoder::reset()
++{
++    resetDecoder(Exception { ExceptionCode::AbortError, "The decoder was reset"_s });
++}
++
++void WebCodecsImageDecoder::closeDecoder(Exception&& exception)
++{
++    if (m_isClosed)
++        return;
++
++    resetDecoder(exception);
++    m_isClosed = true;
++    m_type = emptyString();
++    m_decoder = nullptr;
++    m_data.reset();
++    m_sink = nullptr;
++    if (!m_tracks->length())
++        m_tracks->ready().reject(exception, RejectAsHandled::Yes);
++    m_tracks->clear();
++    if (!m_isComplete)
++        m_completedPromise->reject(exception, RejectAsHandled::Yes);
++
++    // Last, as cancelling may run script.
++    if (RefPtr stream = std::exchange(m_stream, nullptr))
++        stream->cancel(WTF::move(exception));
++}
++
++void WebCodecsImageDecoder::close()
++{
++    closeDecoder(Exception { ExceptionCode::AbortError, "The decoder was closed"_s });
++}
++
++void WebCodecsImageDecoder::selectTrack(WebCodecsImageTrack& track, bool selected)
++{
++    if (m_isClosed || track.selected() == selected)
++        return;
++    m_tracks->select(selected ? &track : nullptr);
++    resetDecoder(Exception { ExceptionCode::AbortError, "The selected track changed"_s });
++}
++
++void WebCodecsImageDecoder::isTypeSupported(const String& type, DOMPromiseDeferred<IDLBoolean>&& promise)
++{
++    promise.resolve(MIMETypeRegistry::isSupportedImageMIMEType(type));
++}
++
++void WebCodecsImageDecoder::stop()
++{
++    // Cancelling the stream here could run script.
++    m_stream = nullptr;
++    closeDecoder(Exception { ExceptionCode::AbortError, "The decoder was stopped"_s });
++}
++
++bool WebCodecsImageDecoder::virtualHasPendingActivity() const
++{
++    return !m_isClosed && (!m_isComplete || !m_decodeRequests.isEmpty());
++}
++
++} // namespace WebCore
++
++#endif // ENABLE(WEB_CODECS)
+--- /dev/null
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageDecoder.h
+@@ -0,0 +1,101 @@
++#pragma once
++
++#if ENABLE(WEB_CODECS)
++
++#include "ActiveDOMObject.h"
++#include "JSDOMPromiseDeferredForward.h"
++#include "SharedBuffer.h"
++#include <wtf/Deque.h>
++#include <wtf/RefCounted.h>
++#include <wtf/TZoneMalloc.h>
++#include <wtf/UniqueRef.h>
++#include <wtf/text/WTFString.h>
++
++namespace JSC {
++class ArrayBuffer;
++class ArrayBufferView;
++}
++
++namespace WebCore {
++
++class Exception;
++class ImageDecoder;
++class ReadableStream;
++class ReadableStreamToSharedBufferSink;
++class WebCodecsImageTrack;
++class WebCodecsImageTrackList;
++class WebCodecsVideoFrame;
++
++template<typename> class ExceptionOr;
++
++// The WebCodecs ImageDecoder interface, on top of the platform ImageDecoder.
++class WebCodecsImageDecoder : public RefCounted<WebCodecsImageDecoder>, public ActiveDOMObject {
++    WTF_MAKE_TZONE_ALLOCATED(WebCodecsImageDecoder);
++public:
++    struct Init {
++        String type;
++        Variant<Ref<JSC::ArrayBufferView>, Ref<JSC::ArrayBuffer>, Ref<ReadableStream>> data;
++        Vector<Ref<JSC::ArrayBuffer>> transfer;
++    };
++    struct DecodeOptions {
++        unsigned frameIndex { 0 };
++    };
++    struct DecodeResult {
++        Ref<WebCodecsVideoFrame> image;
++        bool complete { false };
++    };
++
++    static ExceptionOr<Ref<WebCodecsImageDecoder>> create(ScriptExecutionContext&, Init&&);
++    ~WebCodecsImageDecoder();
++
++    // ActiveDOMObject.
++    void ref() const final { RefCounted::ref(); }
++    void deref() const final { RefCounted::deref(); }
++
++    const String& type() const { return m_type; }
++    bool complete() const { return m_isComplete; }
++    using CompletedPromise = DOMPromiseProxy<IDLUndefined>;
++    CompletedPromise& completed() { return m_completedPromise.get(); }
++    WebCodecsImageTrackList& tracks() { return m_tracks.get(); }
++
++    void decode(DecodeOptions&&, Ref<DeferredPromise>&&);
++    void reset();
++    void close();
++
++    static void isTypeSupported(const String&, DOMPromiseDeferred<IDLBoolean>&&);
++
++    void selectTrack(WebCodecsImageTrack&, bool selected);
++
++private:
++    WebCodecsImageDecoder(ScriptExecutionContext&, String&& type);
++
++    // ActiveDOMObject.
++    void stop() final;
++    bool virtualHasPendingActivity() const final;
++
++    void readStream(ReadableStream&);
++    void dataChanged();
++    void processDecodeRequests();
++    void resetDecoder(const Exception&);
++    void closeDecoder(Exception&&);
++
++    struct DecodeRequest {
++        unsigned frameIndex;
++        Ref<DeferredPromise> promise;
++    };
++
++    String m_type;
++    SharedBufferBuilder m_data;
++    RefPtr<ImageDecoder> m_decoder;
++    RefPtr<ReadableStream> m_stream;
++    RefPtr<ReadableStreamToSharedBufferSink> m_sink;
++    const Ref<WebCodecsImageTrackList> m_tracks;
++    const UniqueRef<CompletedPromise> m_completedPromise;
++    Deque<DecodeRequest> m_decodeRequests;
++    bool m_isComplete { false };
++    bool m_isClosed { false };
++};
++
++} // namespace WebCore
++
++#endif // ENABLE(WEB_CODECS)
+--- /dev/null
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageDecoder.idl
+@@ -0,0 +1,46 @@
++// https://w3c.github.io/webcodecs/#imagedecoder-interface
++[
++    ActiveDOMObject,
++    Conditional=WEB_CODECS,
++    EnabledBySetting=WebCodecsVideoEnabled,
++    Exposed=(Window,DedicatedWorker),
++    InterfaceName=ImageDecoder,
++    SecureContext,
++] interface WebCodecsImageDecoder {
++    [CallWith=CurrentScriptExecutionContext] constructor(WebCodecsImageDecoderInit init);
++
++    readonly attribute DOMString type;
++    readonly attribute boolean complete;
++    readonly attribute Promise<undefined> completed;
++    readonly attribute WebCodecsImageTrackList tracks;
++
++    Promise<WebCodecsImageDecodeResult> decode(optional WebCodecsImageDecodeOptions options = {});
++    undefined reset();
++    undefined close();
++
++    static Promise<boolean> isTypeSupported(DOMString type);
++};
++
++// colorSpaceConversion, desiredWidth, desiredHeight and preferAnimation are not supported.
++[
++    Conditional=WEB_CODECS,
++] dictionary WebCodecsImageDecoderInit {
++    required DOMString type;
++    required ([AllowShared] ArrayBufferView or [AllowShared] ArrayBuffer or ReadableStream) data;
++    sequence<ArrayBuffer> transfer = [];
++};
++
++// Frames are only returned once complete, so completeFramesOnly has no effect.
++[
++    Conditional=WEB_CODECS,
++] dictionary WebCodecsImageDecodeOptions {
++    [EnforceRange] unsigned long frameIndex = 0;
++};
++
++[
++    Conditional=WEB_CODECS,
++    JSGenerateToJSObject,
++] dictionary WebCodecsImageDecodeResult {
++    required WebCodecsVideoFrame image;
++    required boolean complete;
++};
+--- /dev/null
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageTrack.cpp
+@@ -0,0 +1,26 @@
++#include "config.h"
++#include "WebCodecsImageTrack.h"
++
++#if ENABLE(WEB_CODECS)
++
++#include "WebCodecsImageDecoder.h"
++
++namespace WebCore {
++
++WebCodecsImageTrack::WebCodecsImageTrack(WebCodecsImageDecoder& decoder, bool animated, unsigned frameCount, float repetitionCount)
++    : m_decoder(decoder)
++    , m_animated(animated)
++    , m_frameCount(frameCount)
++    , m_repetitionCount(repetitionCount)
++{
++}
++
++void WebCodecsImageTrack::setSelected(bool selected)
++{
++    if (RefPtr decoder = m_decoder.get())
++        decoder->selectTrack(*this, selected);
++}
++
++} // namespace WebCore
++
++#endif // ENABLE(WEB_CODECS)
+--- /dev/null
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageTrack.h
+@@ -0,0 +1,38 @@
++#pragma once
++
++#if ENABLE(WEB_CODECS)
++
++#include <wtf/Ref.h>
++#include <wtf/RefCounted.h>
++#include <wtf/WeakPtr.h>
++
++namespace WebCore {
++
++class WebCodecsImageDecoder;
++
++class WebCodecsImageTrack : public RefCounted<WebCodecsImageTrack> {
++public:
++    static Ref<WebCodecsImageTrack> create(WebCodecsImageDecoder& decoder, bool animated, unsigned frameCount, float repetitionCount) { return adoptRef(*new WebCodecsImageTrack(decoder, animated, frameCount, repetitionCount)); }
++
++    bool animated() const { return m_animated; }
++    unsigned frameCount() const { return m_frameCount; }
++    float repetitionCount() const { return m_repetitionCount; }
++    bool selected() const { return m_selected; }
++    void setSelected(bool);
++
++    void setFrameCount(unsigned frameCount) { m_frameCount = frameCount; }
++    void setSelectedFlag(bool selected) { m_selected = selected; }
++
++private:
++    WebCodecsImageTrack(WebCodecsImageDecoder&, bool animated, unsigned frameCount, float repetitionCount);
++
++    WeakPtr<WebCodecsImageDecoder> m_decoder;
++    bool m_animated { false };
++    unsigned m_frameCount { 0 };
++    float m_repetitionCount { 0 };
++    bool m_selected { false };
++};
++
++} // namespace WebCore
++
++#endif // ENABLE(WEB_CODECS)
+--- /dev/null
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageTrack.idl
+@@ -0,0 +1,13 @@
++// https://w3c.github.io/webcodecs/#imagetrack-interface
++[
++    Conditional=WEB_CODECS,
++    EnabledBySetting=WebCodecsVideoEnabled,
++    Exposed=(Window,DedicatedWorker),
++    InterfaceName=ImageTrack,
++    SecureContext,
++] interface WebCodecsImageTrack {
++    readonly attribute boolean animated;
++    readonly attribute unsigned long frameCount;
++    readonly attribute unrestricted float repetitionCount;
++    attribute boolean selected;
++};
+--- /dev/null
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageTrackList.cpp
+@@ -0,0 +1,36 @@
++#include "config.h"
++#include "WebCodecsImageTrackList.h"
++
++#if ENABLE(WEB_CODECS)
++
++#include "DOMPromiseProxy.h"
++
++namespace WebCore {
++
++WebCodecsImageTrackList::WebCodecsImageTrackList()
++    : m_readyPromise(makeUniqueRef<ReadyPromise>())
++{
++}
++
++WebCodecsImageTrackList::~WebCodecsImageTrackList() = default;
++
++void WebCodecsImageTrackList::select(WebCodecsImageTrack* selectedTrack)
++{
++    m_selectedIndex = -1;
++    for (size_t index = 0; index < m_tracks.size(); ++index) {
++        bool selected = m_tracks[index].ptr() == selectedTrack;
++        m_tracks[index]->setSelectedFlag(selected);
++        if (selected)
++            m_selectedIndex = static_cast<int>(index);
++    }
++}
++
++void WebCodecsImageTrackList::clear()
++{
++    m_tracks.clear();
++    m_selectedIndex = -1;
++}
++
++} // namespace WebCore
++
++#endif // ENABLE(WEB_CODECS)
+--- /dev/null
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageTrackList.h
+@@ -0,0 +1,41 @@
++#pragma once
++
++#if ENABLE(WEB_CODECS)
++
++#include "JSDOMPromiseDeferredForward.h"
++#include "WebCodecsImageTrack.h"
++#include <wtf/RefPtr.h>
++#include <wtf/UniqueRef.h>
++#include <wtf/Vector.h>
++
++namespace WebCore {
++
++class WebCodecsImageTrackList : public RefCounted<WebCodecsImageTrackList> {
++public:
++    static Ref<WebCodecsImageTrackList> create() { return adoptRef(*new WebCodecsImageTrackList); }
++    ~WebCodecsImageTrackList();
++
++    using ReadyPromise = DOMPromiseProxy<IDLUndefined>;
++    ReadyPromise& ready() { return m_readyPromise.get(); }
++    unsigned length() const { return m_tracks.size(); }
++    RefPtr<WebCodecsImageTrack> item(unsigned index) const { return index < m_tracks.size() ? m_tracks[index].ptr() : nullptr; }
++    bool isSupportedPropertyIndex(unsigned index) const { return index < m_tracks.size(); }
++    int selectedIndex() const { return m_selectedIndex; }
++    RefPtr<WebCodecsImageTrack> selectedTrack() const { return m_selectedIndex < 0 ? nullptr : item(m_selectedIndex); }
++
++    void append(Ref<WebCodecsImageTrack>&& track) { m_tracks.append(WTF::move(track)); }
++    // Selects the given track, or none.
++    void select(WebCodecsImageTrack*);
++    void clear();
++
++private:
++    WebCodecsImageTrackList();
++
++    const UniqueRef<ReadyPromise> m_readyPromise;
++    Vector<Ref<WebCodecsImageTrack>> m_tracks;
++    int m_selectedIndex { -1 };
++};
++
++} // namespace WebCore
++
++#endif // ENABLE(WEB_CODECS)
+--- /dev/null
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsImageTrackList.idl
+@@ -0,0 +1,15 @@
++// https://w3c.github.io/webcodecs/#imagetracklist-interface
++[
++    Conditional=WEB_CODECS,
++    EnabledBySetting=WebCodecsVideoEnabled,
++    Exposed=(Window,DedicatedWorker),
++    InterfaceName=ImageTrackList,
++    SecureContext,
++] interface WebCodecsImageTrackList {
++    getter WebCodecsImageTrack (unsigned long index);
++
++    readonly attribute Promise<undefined> ready;
++    readonly attribute unsigned long length;
++    readonly attribute long selectedIndex;
++    readonly attribute WebCodecsImageTrack? selectedTrack;
++};
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoDecoder.cpp
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoDecoder.cpp
+@@ -148,7 +148,7 @@ ExceptionOr<void> WebCodecsVideoDecoder::configure(ScriptExecutionContext& conte
+     m_isKeyChunkRequired = true;
+ 
+     bool isSupportedCodec = isSupportedDecoderCodec(config.codec, context.settingsValues());
+-    queueControlMessageAndProcess({ *this, [this, codec = config.codec, config = createVideoDecoderConfig(config), isSupportedCodec]() mutable {
++    queueControlMessageAndProcess({ *this, [this, codec = config.codec, config = createVideoDecoderConfig(config), rotation = config.rotation, flip = config.flip, isSupportedCodec]() mutable {
+         RefPtr context = scriptExecutionContext();
+ 
+         auto identifier = context->identifier();
+@@ -162,8 +162,8 @@ ExceptionOr<void> WebCodecsVideoDecoder::configure(ScriptExecutionContext& conte
+             return WebCodecsControlMessageOutcome::Processed;
+         }
+ 
+-        Ref createDecoderPromise = VideoDecoder::create(codec, WTF::move(config), [identifier, weakThis = ThreadSafeWeakPtr { *this }, decoderCount = ++m_decoderCount] (auto&& result) {
+-            postTaskToCodec<WebCodecsVideoDecoder>(identifier, weakThis, [result = WTF::move(result), decoderCount] (auto& decoder) mutable {
++        Ref createDecoderPromise = VideoDecoder::create(codec, WTF::move(config), [identifier, weakThis = ThreadSafeWeakPtr { *this }, decoderCount = ++m_decoderCount, rotation, flip] (auto&& result) {
++            postTaskToCodec<WebCodecsVideoDecoder>(identifier, weakThis, [result = WTF::move(result), decoderCount, rotation, flip] (auto& decoder) mutable {
+                 if (decoder.state() != WebCodecsCodecState::Configured || decoder.m_decoderCount != decoderCount)
+                     return;
+ 
+@@ -179,6 +179,8 @@ ExceptionOr<void> WebCodecsVideoDecoder::configure(ScriptExecutionContext& conte
+                     .codedHeight = static_cast<size_t>(decodedResult.frame->presentationSize().height()),
+                     .timestamp = decodedResult.timestamp,
+                     .duration = decodedResult.duration,
++                    .rotation = rotation,
++                    .flip = flip,
+                     .colorSpace = decodedResult.frame->colorSpace()
+                 };
+ 
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoDecoderConfig.h
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoDecoderConfig.h
+@@ -44,9 +44,11 @@ struct WebCodecsVideoDecoderConfig {
+     std::optional<VideoColorSpaceInit> colorSpace;
+     HardwareAcceleration hardwareAcceleration { HardwareAcceleration::NoPreference };
+     std::optional<bool> optimizeForLatency;
++    double rotation { 0 };
++    bool flip { false };
+ 
+-    WebCodecsVideoDecoderConfig isolatedCopyWithoutDescription() && { return { WTF::move(codec).isolatedCopy(), { }, codedWidth, codedHeight, displayAspectWidth, displayAspectHeight, colorSpace, hardwareAcceleration, optimizeForLatency }; }
+-    WebCodecsVideoDecoderConfig isolatedCopyWithoutDescription() const & { return { codec.isolatedCopy(), { }, codedWidth, codedHeight, displayAspectWidth, displayAspectHeight, colorSpace, hardwareAcceleration, optimizeForLatency }; }
++    WebCodecsVideoDecoderConfig isolatedCopyWithoutDescription() && { return { WTF::move(codec).isolatedCopy(), { }, codedWidth, codedHeight, displayAspectWidth, displayAspectHeight, colorSpace, hardwareAcceleration, optimizeForLatency, rotation, flip }; }
++    WebCodecsVideoDecoderConfig isolatedCopyWithoutDescription() const & { return { codec.isolatedCopy(), { }, codedWidth, codedHeight, displayAspectWidth, displayAspectHeight, colorSpace, hardwareAcceleration, optimizeForLatency, rotation, flip }; }
+ };
+ 
+ }
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoDecoderConfig.idl
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoDecoderConfig.idl
+@@ -41,4 +41,6 @@ typedef [EnforceRange] unsigned long WebCodecsVideoDecoderConfigSize;
+     VideoColorSpaceInit colorSpace;
+     HardwareAcceleration hardwareAcceleration = "no-preference";
+     boolean optimizeForLatency;
++    double rotation = 0;
++    boolean flip = false;
+ };
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoEncoder.cpp
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoEncoder.cpp
+@@ -156,6 +156,7 @@ ExceptionOr<void> WebCodecsVideoEncoder::configure(ScriptExecutionContext& conte
+ 
+     setState(WebCodecsCodecState::Configured);
+     m_isKeyChunkRequired = true;
++    m_activeOrientation = std::nullopt;
+ 
+     if (m_internalEncoder) {
+         queueControlMessageAndProcess({ *this, [this, config]() mutable {
+@@ -265,7 +266,9 @@ WebCodecsEncodedVideoChunkMetadata WebCodecsVideoEncoder::createEncodedChunkMeta
+             m_activeConfiguration.displayHeight ? m_activeConfiguration.displayHeight : m_baseConfiguration.displayHeight,
+             m_activeConfiguration.colorSpace,
+             HardwareAcceleration::NoPreference,
+-            { }
++            { },
++            m_activeOrientation ? m_activeOrientation->first : 0,
++            m_activeOrientation && m_activeOrientation->second
+         };
+ 
+         if (m_activeConfiguration.description && m_activeConfiguration.description->size()) {
+@@ -297,6 +300,11 @@ ExceptionOr<void> WebCodecsVideoEncoder::encode(Ref<WebCodecsVideoFrame>&& frame
+     if (state() != WebCodecsCodecState::Configured)
+         return Exception { ExceptionCode::InvalidStateError, "VideoEncoder is not configured"_s };
+ 
++    std::pair orientation { frame->rotation(), frame->flip() };
++    if (m_activeOrientation && *m_activeOrientation != orientation)
++        return Exception { ExceptionCode::DataError, "VideoFrame orientation differs from the first frame's"_s };
++    m_activeOrientation = orientation;
++
+     queueCodecControlMessageAndProcess({ *this, [this, internalFrame = internalFrame.releaseNonNull(), timestamp = frame->timestamp(), duration = frame->duration(), options = WTF::move(options)]() mutable {
+         incrementCodecOperationCount();
+         protect(scriptExecutionContext())->enqueueTaskWhenSettled(protect(*m_internalEncoder)->encode({ WTF::move(internalFrame), timestamp, duration }, options.keyFrame), TaskSource::MediaElement, [weakThis = ThreadSafeWeakPtr { *this }, pendingActivity = makePendingActivity(*this)] (auto&& result) {
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoEncoder.h
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoEncoder.h
+@@ -96,6 +96,8 @@ private:
+     VideoEncoder::ActiveConfiguration m_activeConfiguration;
+     bool m_hasNewActiveConfiguration { false };
+     size_t m_encoderCount { 0 };
++    // The rotation and flip of the first frame since configure().
++    std::optional<std::pair<double, bool>> m_activeOrientation;
+ };
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrame.cpp
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrame.cpp
+@@ -33,6 +33,7 @@
+ #include "ContextDestructionObserverInlines.h"
+ #include "DOMRectReadOnly.h"
+ #include "ExceptionOr.h"
++#include "GraphicsContext.h"
+ #include "HTMLCanvasElement.h"
+ #include "HTMLImageElement.h"
+ #include "HTMLVideoElement.h"
+@@ -278,6 +279,38 @@ ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsVideoFrame::create(ScriptExecutio
+     return initializeFrameFromOtherFrame(context, WTF::move(initFrame), WTF::move(init), VideoFrame::ShouldCloneWithDifferentTimestamp::Yes);
+ }
+ 
++static bool NODELETE isBGRVideoPixelFormat(VideoPixelFormat format)
++{
++    return format == VideoPixelFormat::BGRA || format == VideoPixelFormat::BGRX;
++}
++
++static bool NODELETE isOpaqueVideoPixelFormat(VideoPixelFormat format)
++{
++    return format == VideoPixelFormat::RGBX || format == VideoPixelFormat::BGRX;
++}
++
++// Turns pixels copied in one RGB format into another, in place. The fourth
++// byte of RGBX and BGRX is opaque alpha.
++static void convertRGBPixels(std::span<uint8_t> destination, const ComputedPlaneLayout& layout, VideoPixelFormat sourceFormat, VideoPixelFormat format)
++{
++    bool swapsRedAndBlue = isBGRVideoPixelFormat(sourceFormat) != isBGRVideoPixelFormat(format);
++    bool isOpaque = isOpaqueVideoPixelFormat(sourceFormat) || isOpaqueVideoPixelFormat(format);
++    if (!swapsRedAndBlue && !isOpaque)
++        return;
++    for (size_t row = 0; row < layout.sourceHeight; ++row) {
++        size_t offset = layout.destinationOffset + row * layout.destinationStride;
++        if (offset > destination.size() || destination.size() - offset < layout.sourceWidthBytes)
++            return;
++        auto pixels = destination.subspan(offset, layout.sourceWidthBytes);
++        for (size_t i = 0; i + 3 < pixels.size(); i += 4) {
++            if (swapsRedAndBlue)
++                std::swap(pixels[i], pixels[i + 2]);
++            if (isOpaque)
++                pixels[i + 3] = 255;
++        }
++    }
++}
++
+ // https://w3c.github.io/webcodecs/#dom-videoframe-videoframe-data-init
+ ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsVideoFrame::create(ScriptExecutionContext& context, BufferSource&& data, BufferInit&& init)
+ {
+@@ -301,28 +334,52 @@ ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsVideoFrame::create(ScriptExecutio
+     if (data.byteLength() < layout.allocationSize)
+         return Exception { ExceptionCode::TypeError, makeString("Data is too small "_s, data.byteLength(), " / "_s, layout.allocationSize) };
+ 
++    auto span = data.span();
++    Vector<uint8_t> opaqueData;
++    if (isOpaqueVideoPixelFormat(pixelFormat)) {
++        // The fourth byte is padding: the internal frame gets opaque pixels.
++        opaqueData.append(span);
++        convertRGBPixels(opaqueData.mutableSpan(), layout.computedLayouts[0], pixelFormat, pixelFormat);
++        span = opaqueData.span();
++    }
++
++    // The internal frame holds the visible rect only.
++    if (parsedRect.x || parsedRect.y) {
++        auto visibleLayout = computeLayoutAndAllocationSize(parsedRect, std::nullopt, pixelFormat);
++        if (visibleLayout.hasException())
++            return visibleLayout.releaseException();
++        for (size_t i = 0; i < layout.computedLayouts.size(); ++i) {
++            auto& plane = visibleLayout.returnValue().computedLayouts[i];
++            layout.computedLayouts[i].destinationOffset += plane.sourceTop * layout.computedLayouts[i].destinationStride + plane.sourceLeftBytes;
++        }
++    }
++
+     auto colorSpace = videoFramePickColorSpace(init.colorSpace, pixelFormat);
+     RefPtr<VideoFrame> videoFrame;
+     switch (pixelFormat) {
+     case VideoPixelFormat::NV12:
+-        videoFrame = VideoFrame::createNV12(data.span(), parsedRect.width, parsedRect.height, layout.computedLayouts[0], layout.computedLayouts[1], WTF::move(colorSpace));
++        videoFrame = VideoFrame::createNV12(span, parsedRect.width, parsedRect.height, layout.computedLayouts[0], layout.computedLayouts[1], WTF::move(colorSpace));
+         break;
+     case VideoPixelFormat::RGBA:
+     case VideoPixelFormat::RGBX:
+-        videoFrame = VideoFrame::createRGBA(data.span(), parsedRect.width, parsedRect.height, layout.computedLayouts[0], WTF::move(colorSpace));
++        videoFrame = VideoFrame::createRGBA(span, parsedRect.width, parsedRect.height, layout.computedLayouts[0], WTF::move(colorSpace));
+         break;
+     case VideoPixelFormat::BGRA:
+     case VideoPixelFormat::BGRX:
+-        videoFrame = VideoFrame::createBGRA(data.span(), parsedRect.width, parsedRect.height, layout.computedLayouts[0], WTF::move(colorSpace));
++        videoFrame = VideoFrame::createBGRA(span, parsedRect.width, parsedRect.height, layout.computedLayouts[0], WTF::move(colorSpace));
+         break;
+     case VideoPixelFormat::I420:
+-        videoFrame = VideoFrame::createI420(data.span(), parsedRect.width, parsedRect.height, layout.computedLayouts[0], layout.computedLayouts[1], layout.computedLayouts[2], WTF::move(colorSpace));
++        videoFrame = VideoFrame::createI420(span, parsedRect.width, parsedRect.height, layout.computedLayouts[0], layout.computedLayouts[1], layout.computedLayouts[2], WTF::move(colorSpace));
+         break;
+     case VideoPixelFormat::I420A:
+-        videoFrame = VideoFrame::createI420A(data.span(), parsedRect.width, parsedRect.height, layout.computedLayouts[0], layout.computedLayouts[1], layout.computedLayouts[2], layout.computedLayouts[3], WTF::move(colorSpace));
++        videoFrame = VideoFrame::createI420A(span, parsedRect.width, parsedRect.height, layout.computedLayouts[0], layout.computedLayouts[1], layout.computedLayouts[2], layout.computedLayouts[3], WTF::move(colorSpace));
++        break;
++    case VideoPixelFormat::I422:
++        videoFrame = VideoFrame::createI422(span, parsedRect.width, parsedRect.height, layout.computedLayouts[0], layout.computedLayouts[1], layout.computedLayouts[2], WTF::move(colorSpace));
++        break;
++    case VideoPixelFormat::I444:
++        videoFrame = VideoFrame::createI444(span, parsedRect.width, parsedRect.height, layout.computedLayouts[0], layout.computedLayouts[1], layout.computedLayouts[2], WTF::move(colorSpace));
+         break;
+-    default:
+-        return Exception { ExceptionCode::NotSupportedError, "VideoPixelFormat is not supported"_s };
+     }
+ 
+     if (!videoFrame)
+@@ -333,7 +390,12 @@ ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsVideoFrame::create(ScriptExecutio
+ 
+ ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsVideoFrame::create(ScriptExecutionContext& context, Ref<NativeImage>&& image)
+ {
+-    return initializeFrameWithResourceAndSize(context, WTF::move(image), { });
++    return create(context, WTF::move(image), Init { });
++}
++
++ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsVideoFrame::create(ScriptExecutionContext& context, Ref<NativeImage>&& image, Init&& init)
++{
++    return initializeFrameWithResourceAndSize(context, WTF::move(image), WTF::move(init));
+ }
+ 
+ Ref<WebCodecsVideoFrame> WebCodecsVideoFrame::create(ScriptExecutionContext& context, Ref<VideoFrame>&& videoFrame, BufferInit&& init)
+@@ -358,8 +420,12 @@ Ref<WebCodecsVideoFrame> WebCodecsVideoFrame::create(ScriptExecutionContext& con
+         result->m_data.visibleHeight = result->m_data.codedHeight;
+     }
+ 
+-    result->m_data.displayWidth = init.displayWidth.value_or(result->m_data.visibleWidth);
+-    result->m_data.displayHeight = init.displayHeight.value_or(result->m_data.visibleHeight);
++    result->m_data.rotation = parseVideoFrameRotation(init.rotation);
++    result->m_data.flip = init.flip;
++
++    bool swapsSize = rotationSwapsWidthAndHeight(result->m_data.rotation);
++    result->m_data.displayWidth = init.displayWidth.value_or(swapsSize ? result->m_data.visibleHeight : result->m_data.visibleWidth);
++    result->m_data.displayHeight = init.displayHeight.value_or(swapsSize ? result->m_data.visibleWidth : result->m_data.visibleHeight);
+ 
+     result->m_data.duration = init.duration;
+     result->m_data.internalFrame = protect(result->m_data.internalFrame)->updateTimestamp(timestampToMediaTime(init.timestamp), VideoFrame::ShouldCloneWithDifferentTimestamp::No);
+@@ -407,7 +473,9 @@ ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsVideoFrame::initializeFrameFromOt
+     result->m_data.codedWidth = videoFrame->m_data.codedWidth;
+     result->m_data.codedHeight = videoFrame->m_data.codedHeight;
+ 
+-    initializeVisibleRectAndDisplaySize(result.get(), init, DOMRectInit { static_cast<double>(videoFrame->m_data.visibleLeft), static_cast<double>(videoFrame->m_data.visibleTop), static_cast<double>(videoFrame->m_data.visibleWidth), static_cast<double>(videoFrame->m_data.visibleHeight) }, videoFrame->m_data.displayWidth, videoFrame->m_data.displayHeight);
++    auto initialized = initializeVisibleRectOrientationAndDisplaySize(result.get(), init, DOMRectInit { static_cast<double>(videoFrame->m_data.visibleLeft), static_cast<double>(videoFrame->m_data.visibleTop), static_cast<double>(videoFrame->m_data.visibleWidth), static_cast<double>(videoFrame->m_data.visibleHeight) }, videoFrame->m_data.rotation, videoFrame->m_data.flip, videoFrame->m_data.displayWidth, videoFrame->m_data.displayHeight);
++    if (initialized.hasException())
++        return initialized.releaseException();
+ 
+     result->m_data.duration = init.duration ? init.duration : videoFrame->m_data.duration;
+     if (init.timestamp)
+@@ -431,7 +499,9 @@ ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsVideoFrame::initializeFrameFromOt
+     result->m_data.codedWidth = codedWidth;
+     result->m_data.codedHeight = codedHeight;
+ 
+-    initializeVisibleRectAndDisplaySize(result.get(), init, DOMRectInit { 0, 0 , static_cast<double>(result->m_data.codedWidth), static_cast<double>(result->m_data.codedHeight) }, result->m_data.codedWidth, result->m_data.codedHeight);
++    auto initialized = initializeVisibleRectOrientationAndDisplaySize(result.get(), init, DOMRectInit { 0, 0 , static_cast<double>(result->m_data.codedWidth), static_cast<double>(result->m_data.codedHeight) }, VideoFrameRotation::None, false, result->m_data.codedWidth, result->m_data.codedHeight);
++    if (initialized.hasException())
++        return initialized.releaseException();
+ 
+     result->m_data.duration = init.duration;
+     if (init.timestamp)
+@@ -460,7 +530,9 @@ ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsVideoFrame::initializeFrameWithRe
+     result->m_data.codedWidth = codedWidth;
+     result->m_data.codedHeight = codedHeight;
+ 
+-    initializeVisibleRectAndDisplaySize(result.get(), init, DOMRectInit { 0, 0 , static_cast<double>(result->m_data.codedWidth), static_cast<double>(result->m_data.codedHeight) }, result->m_data.codedWidth, result->m_data.codedHeight);
++    auto initialized = initializeVisibleRectOrientationAndDisplaySize(result.get(), init, DOMRectInit { 0, 0 , static_cast<double>(result->m_data.codedWidth), static_cast<double>(result->m_data.codedHeight) }, VideoFrameRotation::None, false, result->m_data.codedWidth, result->m_data.codedHeight);
++    if (initialized.hasException())
++        return initialized.releaseException();
+ 
+     result->m_data.duration = init.duration;
+     if (init.timestamp)
+@@ -471,12 +543,40 @@ ExceptionOr<Ref<WebCodecsVideoFrame>> WebCodecsVideoFrame::initializeFrameWithRe
+ }
+ 
+ 
++// https://w3c.github.io/webcodecs/#convert-to-rgb-frame
++// The frame's pixels in the layout's rect, as a canvas draws them.
++static bool drawRGBPixels(VideoFrame& frame, std::span<uint8_t> destination, const ComputedPlaneLayout& layout, VideoPixelFormat format, PredefinedColorSpace colorSpace, bool isOpaque)
++{
++    IntSize size { static_cast<int>(layout.sourceWidthBytes / 4), static_cast<int>(layout.sourceHeight) };
++    auto destinationColorSpace = toDestinationColorSpace(colorSpace);
++    RefPtr imageBuffer = ImageBuffer::create(size, RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, 1, destinationColorSpace, PixelFormat::BGRA8);
++    if (!imageBuffer)
++        return false;
++
++    auto frameSize = frame.presentationSize();
++    FloatRect frameRect(-static_cast<float>(layout.sourceLeftBytes / 4), -static_cast<float>(layout.sourceTop), frameSize.width(), frameSize.height());
++    imageBuffer->context().drawVideoFrame(frame, frameRect, ImageOrientation::Orientation::None, true);
++
++    PixelBufferFormat pixelFormat { AlphaPremultiplication::Unpremultiplied, isBGRVideoPixelFormat(format) ? PixelFormat::BGRA8 : PixelFormat::RGBA8, destinationColorSpace };
++    RefPtr pixels = imageBuffer->getPixelBuffer(pixelFormat, { { }, size });
++    if (!pixels)
++        return false;
++    auto bytes = pixels->bytes();
++    for (size_t row = 0; row < layout.sourceHeight; ++row) {
++        auto rowPixels = destination.subspan(layout.destinationOffset + row * layout.destinationStride, layout.sourceWidthBytes);
++        memcpySpan(rowPixels, bytes.subspan(row * layout.sourceWidthBytes, layout.sourceWidthBytes));
++        for (size_t i = 3; isOpaque && i < rowPixels.size(); i += 4)
++            rowPixels[i] = 255;
++    }
++    return true;
++}
++
+ ExceptionOr<size_t> WebCodecsVideoFrame::allocationSize(const CopyToOptions& options)
+ {
+     if (isDetached())
+         return Exception { ExceptionCode::InvalidStateError,  "VideoFrame is detached"_s };
+ 
+-    if (!m_data.format)
++    if (!m_data.format && !options.format)
+         return Exception { ExceptionCode::NotSupportedError,  "VideoFrame has no format"_s };
+ 
+     auto layoutOrException = parseVideoFrameCopyToOptions(*this, options);
+@@ -492,7 +592,7 @@ void WebCodecsVideoFrame::copyTo(BufferSource&& source, CopyToOptions&& options,
+         promise.reject(Exception { ExceptionCode::InvalidStateError,  "VideoFrame is detached"_s });
+         return;
+     }
+-    if (!m_data.format) {
++    if (!m_data.format && !options.format) {
+         promise.reject(Exception { ExceptionCode::NotSupportedError,  "VideoFrame has no format"_s });
+         return;
+     }
+@@ -509,12 +609,27 @@ void WebCodecsVideoFrame::copyTo(BufferSource&& source, CopyToOptions&& options,
+         return;
+     }
+ 
++    // Only a format option converts; RGB frames convert to sRGB by swizzling.
++    auto format = options.format ? *options.format : *m_data.format;
++    auto rgbLayout = combinedLayout.computedLayouts[0];
++    auto colorSpace = options.colorSpace.value_or(PredefinedColorSpace::SRGB);
++    if (options.format && (!m_data.format || !isRGBVideoPixelFormat(*m_data.format) || colorSpace != PredefinedColorSpace::SRGB)) {
++        if (!drawRGBPixels(*protect(m_data.internalFrame), source.mutableSpan(), rgbLayout, format, colorSpace, shoudlDiscardAlpha() || isOpaqueVideoPixelFormat(format))) {
++            promise.reject(Exception { ExceptionCode::TypeError,  "Unable to convert data"_s });
++            return;
++        }
++        promise.resolve(Vector<PlaneLayout> { { rgbLayout.destinationOffset, rgbLayout.destinationStride } });
++        return;
++    }
++
+     auto buffer = source.mutableSpan();
+-    protect(m_data.internalFrame)->copyTo(buffer, *m_data.format, WTF::move(combinedLayout.computedLayouts), [source = WTF::move(source), promise = WTF::move(promise)](auto planeLayouts) mutable {
++    protect(m_data.internalFrame)->copyTo(buffer, *m_data.format, WTF::move(combinedLayout.computedLayouts), [source = WTF::move(source), promise = WTF::move(promise), sourceFormat = *m_data.format, format, rgbLayout](auto planeLayouts) mutable {
+         if (!planeLayouts) {
+             promise.reject(Exception { ExceptionCode::TypeError,  "Unable to copy data"_s });
+             return;
+         }
++        if (isRGBVideoPixelFormat(format))
++            convertRGBPixels(source.mutableSpan(), rgbLayout, sourceFormat, format);
+         promise.resolve(WTF::move(*planeLayouts));
+     });
+ }
+@@ -551,6 +666,8 @@ void WebCodecsVideoFrame::close()
+     m_data.visibleHeight = 0;
+     m_data.visibleLeft = 0;
+     m_data.visibleTop = 0;
++    m_data.rotation = VideoFrameRotation::None;
++    m_data.flip = false;
+ 
+     m_codedRect = nullptr;
+     m_visibleRect = nullptr;
+@@ -590,6 +707,43 @@ void WebCodecsVideoFrame::setVisibleRect(const DOMRectInit& rect)
+     m_data.visibleHeight = rect.height;
+ }
+ 
++void WebCodecsVideoFrame::setOrientation(VideoFrameRotation rotation, bool flip)
++{
++    m_data.rotation = rotation;
++    m_data.flip = flip;
++}
++
++// A frame is rotated clockwise, then flipped horizontally.
++static constexpr std::tuple<VideoFrameRotation, bool, ImageOrientation::Orientation> frameOrientations[] = {
++    { VideoFrameRotation::None, false, ImageOrientation::Orientation::OriginTopLeft },
++    { VideoFrameRotation::None, true, ImageOrientation::Orientation::OriginTopRight },
++    { VideoFrameRotation::Right, false, ImageOrientation::Orientation::OriginRightTop },
++    { VideoFrameRotation::Right, true, ImageOrientation::Orientation::OriginLeftTop },
++    { VideoFrameRotation::UpsideDown, false, ImageOrientation::Orientation::OriginBottomRight },
++    { VideoFrameRotation::UpsideDown, true, ImageOrientation::Orientation::OriginBottomLeft },
++    { VideoFrameRotation::Left, false, ImageOrientation::Orientation::OriginLeftBottom },
++    { VideoFrameRotation::Left, true, ImageOrientation::Orientation::OriginRightBottom },
++};
++
++ImageOrientation WebCodecsVideoFrame::orientation() const
++{
++    for (auto [rotation, flip, orientation] : frameOrientations) {
++        if (rotation == m_data.rotation && flip == m_data.flip)
++            return orientation;
++    }
++    ASSERT_NOT_REACHED();
++    return ImageOrientation::Orientation::None;
++}
++
++std::pair<VideoFrameRotation, bool> WebCodecsVideoFrame::rotationAndFlip(ImageOrientation imageOrientation)
++{
++    for (auto [rotation, flip, orientation] : frameOrientations) {
++        if (orientation == imageOrientation.orientation())
++            return { rotation, flip };
++    }
++    return { VideoFrameRotation::None, false };
++}
++
+ VideoColorSpace& WebCodecsVideoFrame::colorSpace() const
+ {
+     if (!m_colorSpace)
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrame.h
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrame.h
+@@ -31,6 +31,7 @@
+ #include <WebCore/DOMRectReadOnly.h>
+ #include <WebCore/JSDOMPromiseDeferredForward.h>
+ #include <WebCore/PlaneLayout.h>
++#include <WebCore/PredefinedColorSpace.h>
+ #include <WebCore/VideoColorSpaceInit.h>
+ #include <WebCore/WebCodecsAlphaOption.h>
+ #include <WebCore/WebCodecsVideoFrameData.h>
+@@ -50,6 +51,8 @@ class OffscreenCanvas;
+ class SVGImageElement;
+ class VideoColorSpace;
+ 
++struct ImageOrientation;
++
+ template<typename> class ExceptionOr;
+ 
+ class WebCodecsVideoFrame : public RefCounted<WebCodecsVideoFrame>, public ContextDestructionObserver {
+@@ -82,6 +85,9 @@ public:
+ 
+         std::optional<DOMRectInit> visibleRect;
+ 
++        double rotation { 0 };
++        bool flip { false };
++
+         std::optional<size_t> displayWidth;
+         std::optional<size_t> displayHeight;
+     };
+@@ -96,6 +102,9 @@ public:
+ 
+         std::optional<DOMRectInit> visibleRect { };
+ 
++        double rotation { 0 };
++        bool flip { false };
++
+         std::optional<size_t> displayWidth { };
+         std::optional<size_t> displayHeight { };
+ 
+@@ -106,6 +115,7 @@ public:
+     static ExceptionOr<Ref<WebCodecsVideoFrame>> create(ScriptExecutionContext&, Ref<WebCodecsVideoFrame>&&, Init&&);
+     static ExceptionOr<Ref<WebCodecsVideoFrame>> create(ScriptExecutionContext&, BufferSource&&, BufferInit&&);
+     static ExceptionOr<Ref<WebCodecsVideoFrame>> create(ScriptExecutionContext&, ImageBuffer&, IntSize, Init&&);
++    static ExceptionOr<Ref<WebCodecsVideoFrame>> create(ScriptExecutionContext&, Ref<NativeImage>&&, Init&&);
+     WEBCORE_EXPORT static ExceptionOr<Ref<WebCodecsVideoFrame>> create(ScriptExecutionContext&, Ref<NativeImage>&&);
+     static Ref<WebCodecsVideoFrame> create(ScriptExecutionContext&, Ref<VideoFrame>&&, BufferInit&&);
+     static Ref<WebCodecsVideoFrame> create(ScriptExecutionContext& context, WebCodecsVideoFrameData&& data) { return adoptRef(*new WebCodecsVideoFrame(context, WTF::move(data))); }
+@@ -117,6 +127,12 @@ public:
+     DOMRectReadOnly* NODELETE codedRect() const;
+     DOMRectReadOnly* NODELETE visibleRect() const;
+ 
++    double rotation() const { return static_cast<uint16_t>(m_data.rotation); }
++    bool flip() const { return m_data.flip; }
++    // How drawing the frame orients its pixels, and the frame's orientation for an image's.
++    ImageOrientation orientation() const;
++    static std::pair<VideoFrameRotation, bool> rotationAndFlip(ImageOrientation);
++
+     size_t displayWidth() const { return m_data.displayWidth; }
+     size_t displayHeight() const { return m_data.displayHeight; }
+     std::optional<uint64_t> duration() const { return m_data.duration; }
+@@ -126,6 +142,8 @@ public:
+     struct CopyToOptions {
+         std::optional<DOMRectInit> rect;
+         std::optional<Vector<PlaneLayout>> layout;
++        std::optional<VideoPixelFormat> format;
++        std::optional<PredefinedColorSpace> colorSpace;
+     };
+     ExceptionOr<size_t> allocationSize(const CopyToOptions&);
+ 
+@@ -139,6 +157,7 @@ public:
+ 
+     void NODELETE setDisplaySize(size_t, size_t);
+     void NODELETE setVisibleRect(const DOMRectInit&);
++    void NODELETE setOrientation(VideoFrameRotation, bool flip);
+     bool shoudlDiscardAlpha() const { return m_data.format && (*m_data.format == VideoPixelFormat::RGBX || *m_data.format == VideoPixelFormat::BGRX); }
+ 
+     const WebCodecsVideoFrameData& data() const LIFETIME_BOUND { return m_data; }
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrame.idl
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrame.idl
+@@ -54,6 +54,8 @@ typedef (HTMLImageElement
+     readonly attribute unsigned long codedHeight;
+     readonly attribute DOMRectReadOnly? codedRect;
+     readonly attribute DOMRectReadOnly? visibleRect;
++    readonly attribute double rotation;
++    readonly attribute boolean flip;
+     readonly attribute unsigned long displayWidth;
+     readonly attribute unsigned long displayHeight;
+     readonly attribute unsigned long long? duration;
+@@ -75,6 +77,9 @@ typedef (HTMLImageElement
+ 
+     DOMRectInit visibleRect;
+ 
++    double rotation = 0;
++    boolean flip = false;
++
+     [EnforceRange] unsigned long displayWidth;
+     [EnforceRange] unsigned long displayHeight;
+ };
+@@ -92,6 +97,9 @@ typedef (HTMLImageElement
+ 
+     DOMRectInit visibleRect;
+ 
++    double rotation = 0;
++    boolean flip = false;
++
+     [EnforceRange] unsigned long displayWidth;
+     [EnforceRange] unsigned long displayHeight;
+ 
+@@ -103,4 +111,6 @@ typedef (HTMLImageElement
+ ] dictionary VideoFrameCopyToOptions {
+   DOMRectInit rect;
+   sequence<PlaneLayout> layout;
++  VideoPixelFormat format;
++  PredefinedColorSpace colorSpace;
+ };
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrameAlgorithms.cpp
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrameAlgorithms.cpp
+@@ -66,23 +66,37 @@ static bool NODELETE isMultiple(double value, unsigned factor)
+      return !(static_cast<unsigned>(value) % factor);
+ }
+ 
+-// https://w3c.github.io/webcodecs/#videoframe-verify-rect-offset-alignment
+-bool verifyRectOffsetAlignment(VideoPixelFormat format, const DOMRectInit& rect)
++// The horizontal and vertical sub-sampling factors of a plane.
++static std::pair<unsigned, unsigned> NODELETE videoPixelFormatToSubSampling(VideoPixelFormat format, size_t planeNumber)
+ {
++    if (planeNumber != 1 && planeNumber != 2)
++        return { 1, 1 };
+     switch (format) {
+     case VideoPixelFormat::I420:
+     case VideoPixelFormat::I420A:
+-    case VideoPixelFormat::I422:
+     case VideoPixelFormat::NV12:
+-        return isMultiple(rect.x, 2) && isMultiple(rect.y, 2);
++        return { 2, 2 };
++    case VideoPixelFormat::I422:
++        return { 2, 1 };
+     case VideoPixelFormat::I444:
+     case VideoPixelFormat::RGBA:
+     case VideoPixelFormat::RGBX:
+     case VideoPixelFormat::BGRA:
+     case VideoPixelFormat::BGRX:
+-        return true;
++        break;
+     }
+-    return false;
++    return { 1, 1 };
++}
++
++// https://w3c.github.io/webcodecs/#videoframe-verify-rect-offset-alignment
++bool verifyRectOffsetAlignment(VideoPixelFormat format, const DOMRectInit& rect)
++{
++    for (size_t i = 0; i < videoPixelFormatToPlaneCount(format); ++i) {
++        auto [sampleWidth, sampleHeight] = videoPixelFormatToSubSampling(format, i);
++        if (!isMultiple(rect.x, sampleWidth) || !isMultiple(rect.y, sampleHeight))
++            return false;
++    }
++    return true;
+ }
+ 
+ // https://w3c.github.io/webcodecs/#videoframe-parse-visible-rect
+@@ -149,25 +163,6 @@ static inline size_t NODELETE sampleCountPerPixel(VideoPixelFormat format, size_
+     return 1;
+ }
+ 
+-size_t videoPixelFormatToSubSampling(VideoPixelFormat format, size_t planeNumber)
+-{
+-    switch (format) {
+-    case VideoPixelFormat::I420:
+-    case VideoPixelFormat::I444:
+-    case VideoPixelFormat::I422:
+-    case VideoPixelFormat::NV12:
+-        return planeNumber ? 2 : 1;
+-    case VideoPixelFormat::I420A:
+-        return (planeNumber == 1 || planeNumber == 2) ? 2 : 1;
+-    case VideoPixelFormat::RGBA:
+-    case VideoPixelFormat::RGBX:
+-    case VideoPixelFormat::BGRA:
+-    case VideoPixelFormat::BGRX:
+-        return 1;
+-    }
+-    return 1;
+-}
+-
+ static size_t divideAndRoundUpToNearestInteger(double value, size_t sampleHeight)
+ {
+     return std::ceil(value / sampleHeight);
+@@ -189,8 +184,7 @@ ExceptionOr<CombinedPlaneLayout> computeLayoutAndAllocationSize(const DOMRectIni
+         size_t pixelSampleCount = sampleCountPerPixel(format, i);
+ 
+         auto sampleBytes = videoPixelFormatToSampleByteSizePerPlane();
+-        auto sampleWidth = videoPixelFormatToSubSampling(format, i);
+-        auto sampleHeight = videoPixelFormatToSubSampling(format, i);
++        auto [sampleWidth, sampleHeight] = videoPixelFormatToSubSampling(format, i);
+         auto sampleWidthBytes = sampleWidth * sampleBytes;
+ 
+         ComputedPlaneLayout computedLayout;
+@@ -236,29 +230,64 @@ ExceptionOr<CombinedPlaneLayout> computeLayoutAndAllocationSize(const DOMRectIni
+ ExceptionOr<CombinedPlaneLayout> parseVideoFrameCopyToOptions(const WebCodecsVideoFrame& frame, const WebCodecsVideoFrame::CopyToOptions& options)
+ {
+     ASSERT(!frame.isDetached());
+-    ASSERT(frame.format());
++    auto format = options.format ? options.format : frame.format();
++    ASSERT(format);
+ 
+     Ref visibleRect = *frame.visibleRect();
+-    auto parsedRect = parseVisibleRect({ visibleRect->x(), visibleRect->y(), visibleRect->width(), visibleRect->height() }, options.rect, frame.codedWidth(), frame.codedHeight(), *frame.format());
++    auto parsedRect = parseVisibleRect({ visibleRect->x(), visibleRect->y(), visibleRect->width(), visibleRect->height() }, options.rect, frame.codedWidth(), frame.codedHeight(), frame.format().value_or(*format));
+ 
+     if (parsedRect.hasException())
+         return parsedRect.releaseException();
+ 
+-    return computeLayoutAndAllocationSize(parsedRect.returnValue(), options.layout, *frame.format());
++    // A frame converts only to RGB formats.
++    if (options.format && !isRGBVideoPixelFormat(*options.format))
++        return Exception { ExceptionCode::NotSupportedError, "VideoPixelFormat is not supported"_s };
++
++    return computeLayoutAndAllocationSize(parsedRect.returnValue(), options.layout, *format);
+ }
+ 
+-// https://w3c.github.io/webcodecs/#videoframe-initialize-visible-rect-and-display-size
+-void initializeVisibleRectAndDisplaySize(WebCodecsVideoFrame& frame, const WebCodecsVideoFrame::Init& init, const DOMRectInit& defaultVisibleRect, size_t defaultDisplayWidth, size_t defaultDisplayHeight)
++// https://w3c.github.io/webcodecs/#videoframe-parse-rotation
++VideoFrameRotation parseVideoFrameRotation(double rotation)
++{
++    // The nearest multiple of 90, ties towards positive infinity, in [0, 360).
++    auto angle = std::fmod(rotation, 360);
++    if (angle < 0)
++        angle += 360;
++    return static_cast<VideoFrameRotation>(static_cast<unsigned>(std::floor(angle / 90 + 0.5)) % 4 * 90);
++}
++
++bool rotationSwapsWidthAndHeight(VideoFrameRotation rotation)
++{
++    return rotation == VideoFrameRotation::Right || rotation == VideoFrameRotation::Left;
++}
++
++// https://w3c.github.io/webcodecs/#videoframe-initialize-visible-rect-orientation-and-display-size
++ExceptionOr<void> initializeVisibleRectOrientationAndDisplaySize(WebCodecsVideoFrame& frame, const WebCodecsVideoFrame::Init& init, const DOMRectInit& defaultVisibleRect, VideoFrameRotation baseRotation, bool baseFlip, size_t defaultDisplayWidth, size_t defaultDisplayHeight)
+ {
+     auto visibleRect = init.visibleRect.value_or(defaultVisibleRect);
+     frame.setVisibleRect(visibleRect);
+-    if (init.displayWidth && init.displayHeight)
++
++    // The rotation of the init is applied before the flip of the base frame.
++    int angle = static_cast<int>(baseRotation) + (baseFlip ? -1 : 1) * static_cast<int>(parseVideoFrameRotation(init.rotation));
++    auto rotation = static_cast<VideoFrameRotation>((angle + 360) % 360);
++    frame.setOrientation(rotation, baseFlip != init.flip);
++
++    if (init.displayWidth && init.displayHeight) {
+         frame.setDisplaySize(*init.displayWidth, *init.displayHeight);
+-    else {
+-        auto widthScale = defaultDisplayWidth / defaultVisibleRect.width;
+-        auto heightScale = defaultDisplayHeight / defaultVisibleRect.height;
+-        frame.setDisplaySize(visibleRect.width * widthScale, visibleRect.height * heightScale);
++        return { };
+     }
++    if (rotationSwapsWidthAndHeight(baseRotation))
++        std::swap(defaultDisplayWidth, defaultDisplayHeight);
++    auto widthScale = defaultDisplayWidth / defaultVisibleRect.width;
++    auto heightScale = defaultDisplayHeight / defaultVisibleRect.height;
++    auto displayWidth = static_cast<size_t>(std::round(visibleRect.width * widthScale));
++    auto displayHeight = static_cast<size_t>(std::round(visibleRect.height * heightScale));
++    if (!displayWidth || !displayHeight)
++        return Exception { ExceptionCode::TypeError, "Display size rounds to zero"_s };
++    if (rotationSwapsWidthAndHeight(rotation))
++        std::swap(displayWidth, displayHeight);
++    frame.setDisplaySize(displayWidth, displayHeight);
++    return { };
+ }
+ 
+ // https://w3c.github.io/webcodecs/#videoframe-pick-color-space
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrameAlgorithms.h
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrameAlgorithms.h
+@@ -36,7 +36,6 @@ bool NODELETE verifyRectOffsetAlignment(VideoPixelFormat, const DOMRectInit&);
+ ExceptionOr<DOMRectInit> parseVisibleRect(const DOMRectInit&, const std::optional<DOMRectInit>&, size_t codedWidth, size_t codedHeight, VideoPixelFormat);
+ size_t NODELETE videoPixelFormatToPlaneCount(VideoPixelFormat);
+ size_t NODELETE videoPixelFormatToSampleByteSizePerPlane();
+-size_t NODELETE videoPixelFormatToSubSampling(VideoPixelFormat, size_t);
+ 
+ struct CombinedPlaneLayout {
+     size_t allocationSize { 0 };
+@@ -47,7 +46,9 @@ ExceptionOr<CombinedPlaneLayout> computeLayoutAndAllocationSize(const DOMRectIni
+ 
+ ExceptionOr<CombinedPlaneLayout> parseVideoFrameCopyToOptions(const WebCodecsVideoFrame&, const WebCodecsVideoFrame::CopyToOptions&);
+ 
+-void NODELETE initializeVisibleRectAndDisplaySize(WebCodecsVideoFrame&, const WebCodecsVideoFrame::Init&, const DOMRectInit&, size_t defaultDisplayWidth, size_t defaultDisplayHeight);
++VideoFrameRotation NODELETE parseVideoFrameRotation(double);
++bool NODELETE rotationSwapsWidthAndHeight(VideoFrameRotation);
++ExceptionOr<void> initializeVisibleRectOrientationAndDisplaySize(WebCodecsVideoFrame&, const WebCodecsVideoFrame::Init&, const DOMRectInit&, VideoFrameRotation baseRotation, bool baseFlip, size_t defaultDisplayWidth, size_t defaultDisplayHeight);
+ 
+ VideoColorSpaceInit NODELETE videoFramePickColorSpace(const std::optional<VideoColorSpaceInit>&, VideoPixelFormat);
+ 
+--- a/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrameData.h
++++ b/Source/WebCore/Modules/webcodecs/WebCodecsVideoFrameData.h
+@@ -46,6 +46,9 @@ struct WebCodecsVideoFrameData {
+     size_t visibleHeight { 0 };
+     size_t visibleLeft { 0 };
+     size_t visibleTop { 0 };
++    // Clockwise, then flipped horizontally if flip is set.
++    VideoFrameRotation rotation { VideoFrameRotation::None };
++    bool flip { false };
+     std::optional<uint64_t> duration { 0 };
+     int64_t timestamp { 0 };
+ };
+--- a/Source/WebCore/accessibility/AXCoreObject.h
++++ b/Source/WebCore/accessibility/AXCoreObject.h
+@@ -81,7 +81,7 @@ class AccessibilityObjectAtspi;
+ 
+ typedef WebCore::AccessibilityObjectAtspi AccessibilityObjectWrapper;
+ 
+-#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU)
++#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU) || OS(SOS2)
+ class AccessibilityObjectWrapper : public RefCounted<AccessibilityObjectWrapper> { };
+ #else
+ class AccessibilityObjectWrapper;
+@@ -1505,7 +1505,7 @@ private:
+     RetainPtr<WebAccessibilityObjectWrapper> m_wrapper;
+ #elif PLATFORM(WIN)
+     COMPtr<AccessibilityObjectWrapper> m_wrapper;
+-#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU)
++#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU) || OS(SOS2)
+     RefPtr<AccessibilityObjectWrapper> m_wrapper;
+ #elif USE(ATSPI)
+     RefPtr<AccessibilityObjectAtspi> m_wrapper;
+--- a/Source/WebCore/bindings/scripts/generate-bindings-all.pl
++++ b/Source/WebCore/bindings/scripts/generate-bindings-all.pl
+@@ -123,9 +123,10 @@ buildDirectoryCache();
+ 
+ my @idlFilesToUpdate = grep &{sub {
+     my $absPath = Cwd::abs_path($_) || $_;
+-    my $oldSupplement = $oldSupplements{$absPath};
+-    if (defined($oldSupplement)
+-        && join("\0", @$oldSupplement) ne join("\0", @{$newSupplements{$absPath} || []})) {
++    # Mixins' own partials count too: they are merged into the includer.
++    my @newSupplement = allSupplements(\%newSupplements, $absPath, {});
++    if (defined($oldSupplements{$absPath})
++        && join("\0", allSupplements(\%oldSupplements, $absPath, {})) ne join("\0", @newSupplement)) {
+         # Re-process the IDL file if its supplemental dependencies were added, removed, or changed.
+         return 1;
+     }
+@@ -137,7 +138,7 @@ my @idlFilesToUpdate = grep &{sub {
+     my @deps = ($_,
+                 $idlAttributesFile,
+                 @generatorDependency,
+-                @{$newSupplements{$absPath} or []},
++                @newSupplement,
+                 implicitDependencies($depFile));
+     needsUpdate(\@output, \@deps);
+ }}, @idlFiles;
+@@ -294,6 +295,18 @@ sub CygwinPathIfNeeded
+     return $path;
+ }
+ 
++sub allSupplements
++{
++    my ($supplements, $path, $seen) = @_;
++    my @result;
++    foreach my $file (@{$supplements->{$path} || []}) {
++        my $absFile = Cwd::abs_path($file) || $file;
++        next if $seen->{$absFile}++;
++        push(@result, $file, allSupplements($supplements, $absFile, $seen));
++    }
++    return @result;
++}
++
+ sub readSupplementalDependencyFile
+ {
+     my $filename = shift;
+--- a/Source/WebCore/crypto/algorithms/CryptoAlgorithmEd25519.cpp
++++ b/Source/WebCore/crypto/algorithms/CryptoAlgorithmEd25519.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ #include "CryptoAlgorithmEd25519.h"
+ 
++#include "CryptoAlgorithmModernParams.h"
+ #include "CryptoKeyOKP.h"
+ #include "ExceptionOr.h"
+ #include "NotImplemented.h"
+@@ -35,15 +36,15 @@
+ 
+ namespace WebCore {
+ 
+-#if !PLATFORM(COCOA) && !USE(GCRYPT)
+-ExceptionOr<Vector<uint8_t>> CryptoAlgorithmEd25519::platformSign(const CryptoKeyOKP&, const Vector<uint8_t>&)
++#if !PLATFORM(COCOA) && !USE(GCRYPT) && !OS(SOS2)
++ExceptionOr<Vector<uint8_t>> CryptoAlgorithmEd25519::platformSign(const CryptoKeyOKP&, const Vector<uint8_t>&, const Vector<uint8_t>&)
+ {
+     ASSERT_NOT_REACHED();
+     notImplemented();
+     return Exception { ExceptionCode::NotSupportedError };
+ }
+ 
+-ExceptionOr<bool> CryptoAlgorithmEd25519::platformVerify(const CryptoKeyOKP&, const Vector<uint8_t>&, const Vector<uint8_t>&)
++ExceptionOr<bool> CryptoAlgorithmEd25519::platformVerify(const CryptoKeyOKP&, const Vector<uint8_t>&, const Vector<uint8_t>&, const Vector<uint8_t>&)
+ {
+     ASSERT_NOT_REACHED();
+     notImplemented();
+@@ -53,7 +54,28 @@ ExceptionOr<bool> CryptoAlgorithmEd25519::platformVerify(const CryptoKeyOKP&, co
+ 
+ Ref<CryptoAlgorithm> CryptoAlgorithmEd25519::create()
+ {
+-    return adoptRef(*new CryptoAlgorithmEd25519);
++    return adoptRef(*new CryptoAlgorithmEd25519(CryptoAlgorithmIdentifier::Ed25519));
++}
++
++Ref<CryptoAlgorithm> CryptoAlgorithmEd25519::createEd448()
++{
++    return adoptRef(*new CryptoAlgorithmEd25519(CryptoAlgorithmIdentifier::Ed448));
++}
++
++static CryptoKeyOKP::NamedCurve namedCurve(CryptoAlgorithmIdentifier identifier)
++{
++    return identifier == CryptoAlgorithmIdentifier::Ed448 ? CryptoKeyOKP::NamedCurve::Ed448 : CryptoKeyOKP::NamedCurve::Ed25519;
++}
++
++// Ed448's context (Ed448Params, the modern algorithms' ContextParams); Ed25519 has none.
++static ExceptionOr<Vector<uint8_t>> signatureContext(const CryptoAlgorithmParameters& parameters)
++{
++    auto* contextParameters = dynamicDowncast<CryptoAlgorithmContextParams>(parameters);
++    if (!contextParameters)
++        return Vector<uint8_t> { };
++    if (contextParameters->context.size() > 255)
++        return Exception { ExceptionCode::OperationError };
++    return Vector<uint8_t> { contextParameters->context };
+ }
+ 
+ void CryptoAlgorithmEd25519::generateKey(const CryptoAlgorithmParameters&, bool extractable, CryptoKeyUsageBitmap usages, KeyOrKeyPairCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext&)
+@@ -63,7 +85,7 @@ void CryptoAlgorithmEd25519::generateKey(const CryptoAlgorithmParameters&, bool
+         return;
+     }
+ 
+-    auto result = CryptoKeyOKP::generatePair(CryptoAlgorithmIdentifier::Ed25519, CryptoKeyOKP::NamedCurve::Ed25519, extractable, usages);
++    auto result = CryptoKeyOKP::generatePair(m_identifier, namedCurve(m_identifier), extractable, usages);
+     if (result.hasException()) {
+         exceptionCallback(result.releaseException().code());
+         return;
+@@ -75,27 +97,37 @@ void CryptoAlgorithmEd25519::generateKey(const CryptoAlgorithmParameters&, bool
+     callback(WTF::move(pair));
+ }
+ 
+-void CryptoAlgorithmEd25519::sign(const CryptoAlgorithmParameters&, Ref<CryptoKey>&& key, Vector<uint8_t>&& data, VectorCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext& context, WorkQueue& workQueue)
++void CryptoAlgorithmEd25519::sign(const CryptoAlgorithmParameters& parameters, Ref<CryptoKey>&& key, Vector<uint8_t>&& data, VectorCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext& context, WorkQueue& workQueue)
+ {
+     if (key->type() != CryptoKeyType::Private) {
+         exceptionCallback(ExceptionCode::InvalidAccessError);
+         return;
+     }
++    auto signatureContextOrException = signatureContext(parameters);
++    if (signatureContextOrException.hasException()) {
++        exceptionCallback(signatureContextOrException.releaseException().code());
++        return;
++    }
+     dispatchOperationInWorkQueue(workQueue, context, WTF::move(callback), WTF::move(exceptionCallback),
+-        [key = WTF::move(key), data = WTF::move(data)] {
+-            return platformSign(downcast<CryptoKeyOKP>(key.get()), data);
++        [key = WTF::move(key), data = WTF::move(data), signatureContext = signatureContextOrException.releaseReturnValue()] {
++            return platformSign(downcast<CryptoKeyOKP>(key.get()), data, signatureContext);
+     });
+ }
+ 
+-void CryptoAlgorithmEd25519::doVerify(const CryptoAlgorithmParameters&, Ref<CryptoKey>&& key, Vector<uint8_t>&& signature, Vector<uint8_t>&& data, BoolCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext& context, WorkQueue& workQueue)
++void CryptoAlgorithmEd25519::doVerify(const CryptoAlgorithmParameters& parameters, Ref<CryptoKey>&& key, Vector<uint8_t>&& signature, Vector<uint8_t>&& data, BoolCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext& context, WorkQueue& workQueue)
+ {
+     if (key->type() != CryptoKeyType::Public) {
+         exceptionCallback(ExceptionCode::InvalidAccessError);
+         return;
+     }
++    auto signatureContextOrException = signatureContext(parameters);
++    if (signatureContextOrException.hasException()) {
++        exceptionCallback(signatureContextOrException.releaseException().code());
++        return;
++    }
+     dispatchOperationInWorkQueue(workQueue, context, WTF::move(callback), WTF::move(exceptionCallback),
+-        [key = WTF::move(key), signature = WTF::move(signature), data = WTF::move(data)] {
+-            return platformVerify(downcast<CryptoKeyOKP>(key.get()), signature, data);
++        [key = WTF::move(key), signature = WTF::move(signature), data = WTF::move(data), signatureContext = signatureContextOrException.releaseReturnValue()] {
++            return platformVerify(downcast<CryptoKeyOKP>(key.get()), signature, data, signatureContext);
+         });
+ }
+ 
+@@ -113,7 +145,7 @@ void CryptoAlgorithmEd25519::importKey(CryptoKeyFormat format, KeyData&& data, c
+             exceptionCallback(ExceptionCode::DataError);
+             return;
+         }
+-        result = CryptoKeyOKP::importJwk(CryptoAlgorithmIdentifier::Ed25519, CryptoKeyOKP::NamedCurve::Ed25519, WTF::move(key), extractable, usages);
++        result = CryptoKeyOKP::importJwk(m_identifier, namedCurve(m_identifier), WTF::move(key), extractable, usages);
+         break;
+     }
+     case CryptoKeyFormat::Raw:
+@@ -121,21 +153,21 @@ void CryptoAlgorithmEd25519::importKey(CryptoKeyFormat format, KeyData&& data, c
+             exceptionCallback(ExceptionCode::SyntaxError);
+             return;
+         }
+-        result = CryptoKeyOKP::importRaw(CryptoAlgorithmIdentifier::Ed25519, CryptoKeyOKP::NamedCurve::Ed25519, WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages);
++        result = CryptoKeyOKP::importRaw(m_identifier, namedCurve(m_identifier), WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages);
+         break;
+     case CryptoKeyFormat::Spki:
+         if (usages && (usages ^ CryptoKeyUsageVerify)) {
+             exceptionCallback(ExceptionCode::SyntaxError);
+             return;
+         }
+-        result = CryptoKeyOKP::importSpki(CryptoAlgorithmIdentifier::Ed25519, CryptoKeyOKP::NamedCurve::Ed25519, WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages);
++        result = CryptoKeyOKP::importSpki(m_identifier, namedCurve(m_identifier), WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages);
+         break;
+     case CryptoKeyFormat::Pkcs8:
+         if (usages && (usages ^ CryptoKeyUsageSign)) {
+             exceptionCallback(ExceptionCode::SyntaxError);
+             return;
+         }
+-        result = CryptoKeyOKP::importPkcs8(CryptoAlgorithmIdentifier::Ed25519, CryptoKeyOKP::NamedCurve::Ed25519, WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages);
++        result = CryptoKeyOKP::importPkcs8(m_identifier, namedCurve(m_identifier), WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages);
+         break;
+     }
+     if (!result) {
+--- a/Source/WebCore/crypto/algorithms/CryptoAlgorithmRSA_PSS.cpp
++++ b/Source/WebCore/crypto/algorithms/CryptoAlgorithmRSA_PSS.cpp
+@@ -26,7 +26,7 @@
+ #include "config.h"
+ #include "CryptoAlgorithmRSA_PSS.h"
+ 
+-#if HAVE(RSA_PSS)
++#if HAVE(RSA_PSS) || OS(SOS2)
+ 
+ #include "CryptoAlgorithmRsaHashedImportParams.h"
+ #include "CryptoAlgorithmRsaHashedKeyGenParams.h"
+--- a/Source/WebCore/crypto/algorithms/CryptoAlgorithmRSA_PSS.h
++++ b/Source/WebCore/crypto/algorithms/CryptoAlgorithmRSA_PSS.h
+@@ -27,7 +27,7 @@
+ 
+ #include "CryptoAlgorithm.h"
+ 
+-#if HAVE(RSA_PSS)
++#if HAVE(RSA_PSS) || OS(SOS2)
+ 
+ namespace WebCore {
+ 
+--- a/Source/WebCore/crypto/algorithms/CryptoAlgorithmX25519.cpp
++++ b/Source/WebCore/crypto/algorithms/CryptoAlgorithmX25519.cpp
+@@ -31,12 +31,22 @@ namespace WebCore {
+ 
+ Ref<CryptoAlgorithm> CryptoAlgorithmX25519::create()
+ {
+-    return adoptRef(*new CryptoAlgorithmX25519);
++    return adoptRef(*new CryptoAlgorithmX25519(CryptoAlgorithmIdentifier::X25519));
++}
++
++Ref<CryptoAlgorithm> CryptoAlgorithmX25519::createX448()
++{
++    return adoptRef(*new CryptoAlgorithmX25519(CryptoAlgorithmIdentifier::X448));
+ }
+ 
+ CryptoAlgorithmIdentifier CryptoAlgorithmX25519::identifier() const
+ {
+-    return s_identifier;
++    return m_identifier;
++}
++
++static CryptoKeyOKP::NamedCurve namedCurve(CryptoAlgorithmIdentifier identifier)
++{
++    return identifier == CryptoAlgorithmIdentifier::X448 ? CryptoKeyOKP::NamedCurve::X448 : CryptoKeyOKP::NamedCurve::X25519;
+ }
+ 
+ void CryptoAlgorithmX25519::generateKey(const CryptoAlgorithmParameters&, bool extractable, CryptoKeyUsageBitmap usages, KeyOrKeyPairCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext&)
+@@ -46,7 +56,7 @@ void CryptoAlgorithmX25519::generateKey(const CryptoAlgorithmParameters&, bool e
+         return;
+     }
+ 
+-    auto result = CryptoKeyOKP::generatePair(CryptoAlgorithmIdentifier::X25519, CryptoKeyOKP::NamedCurve::X25519, extractable, usages);
++    auto result = CryptoKeyOKP::generatePair(m_identifier, namedCurve(m_identifier), extractable, usages);
+     if (result.hasException()) {
+         exceptionCallback(result.releaseException().code());
+         return;
+@@ -58,7 +68,7 @@ void CryptoAlgorithmX25519::generateKey(const CryptoAlgorithmParameters&, bool e
+     callback(WTF::move(pair));
+ }
+ 
+-#if !PLATFORM(COCOA) && !USE(GCRYPT)
++#if !PLATFORM(COCOA) && !USE(GCRYPT) && !OS(SOS2)
+ std::optional<Vector<uint8_t>> CryptoAlgorithmX25519::platformDeriveBits(const CryptoKeyOKP&, const CryptoKeyOKP&)
+ {
+     return std::nullopt;
+@@ -96,7 +106,7 @@ void CryptoAlgorithmX25519::deriveBits(const CryptoAlgorithmParameters& paramete
+         return;
+     }
+ 
+-    auto unifiedCallback = [callback = WTF::move(callback), exceptionCallback = WTF::move(exceptionCallback)](std::optional<Vector<uint8_t>>&& derivedKey, std::optional<size_t> length) mutable {
++    auto unifiedCallback = [callback = WTF::move(callback), exceptionCallback = WTF::move(exceptionCallback), expectedOutputSize = ecBaseKey.keySizeInBytes()](std::optional<Vector<uint8_t>>&& derivedKey, std::optional<size_t> length) mutable {
+         if (!derivedKey) {
+             exceptionCallback(ExceptionCode::OperationError);
+             return;
+@@ -107,9 +117,8 @@ void CryptoAlgorithmX25519::deriveBits(const CryptoAlgorithmParameters& paramete
+         }
+ #if !HAVE(X25519_ZERO_CHECKS)
+         // https://datatracker.ietf.org/doc/html/rfc7748#section-6.1
+-        constexpr auto expectedOutputSize = 32;
+-        constexpr std::array<uint8_t, expectedOutputSize> zeros { };
+-        if (derivedKey->size() != expectedOutputSize || !constantTimeMemcmp(derivedKey->span(), zeros)) {
++        constexpr std::array<uint8_t, 56> zeros { };
++        if (derivedKey->size() != expectedOutputSize || !constantTimeMemcmp(derivedKey->span(), std::span { zeros }.first(expectedOutputSize))) {
+             exceptionCallback(ExceptionCode::OperationError);
+             return;
+         }
+@@ -157,7 +166,7 @@ void CryptoAlgorithmX25519::importKey(CryptoKeyFormat format, KeyData&& data, co
+             return;
+         }
+ 
+-        result = CryptoKeyOKP::importJwk(CryptoAlgorithmIdentifier::X25519, CryptoKeyOKP::NamedCurve::X25519, WTF::move(key), extractable, usages);
++        result = CryptoKeyOKP::importJwk(m_identifier, namedCurve(m_identifier), WTF::move(key), extractable, usages);
+         break;
+     }
+     case CryptoKeyFormat::Raw:
+@@ -165,21 +174,21 @@ void CryptoAlgorithmX25519::importKey(CryptoKeyFormat format, KeyData&& data, co
+             exceptionCallback(ExceptionCode::SyntaxError);
+             return;
+         }
+-        result = CryptoKeyOKP::importRaw(CryptoAlgorithmIdentifier::X25519, CryptoKeyOKP::NamedCurve::X25519, WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages);
++        result = CryptoKeyOKP::importRaw(m_identifier, namedCurve(m_identifier), WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages);
+         break;
+     case CryptoKeyFormat::Spki:
+         if (usages) {
+             exceptionCallback(ExceptionCode::SyntaxError);
+             return;
+         }
+-        result = CryptoKeyOKP::importSpki(CryptoAlgorithmIdentifier::X25519, CryptoKeyOKP::NamedCurve::X25519, WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages);
++        result = CryptoKeyOKP::importSpki(m_identifier, namedCurve(m_identifier), WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages);
+         break;
+     case CryptoKeyFormat::Pkcs8:
+         if (usages && (usages ^ CryptoKeyUsageDeriveKey) && (usages ^ CryptoKeyUsageDeriveBits) && (usages ^ (CryptoKeyUsageDeriveKey | CryptoKeyUsageDeriveBits))) {
+             exceptionCallback(ExceptionCode::SyntaxError);
+             return;
+         }
+-        result = CryptoKeyOKP::importPkcs8(CryptoAlgorithmIdentifier::X25519, CryptoKeyOKP::NamedCurve::X25519, WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages);
++        result = CryptoKeyOKP::importPkcs8(m_identifier, namedCurve(m_identifier), WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages);
+         break;
+     }
+     if (!result) {
+--- a/Source/WebCore/crypto/keys/CryptoKeyEC.h
++++ b/Source/WebCore/crypto/keys/CryptoKeyEC.h
+@@ -57,6 +57,10 @@ using PlatformECKeyContainer = WebCore::EvpPKeyPtr;
+ namespace WebCore {
+ 
+ struct JsonWebKey;
++#if OS(SOS2)
++// The uncompressed public point (04 || X || Y), then the private scalar d for private keys.
++using PlatformECKeyContainer = Vector<uint8_t>;
++#endif
+ template<typename> class ExceptionOr;
+ 
+ class CryptoKeyEC final : public CryptoKey {
+--- a/Source/WebCore/crypto/keys/CryptoKeyOKP.cpp
++++ b/Source/WebCore/crypto/keys/CryptoKeyOKP.cpp
+@@ -35,20 +35,26 @@ namespace WebCore {
+ 
+ static const ASCIILiteral X25519 { "X25519"_s };
+ static const ASCIILiteral Ed25519 { "Ed25519"_s };
++static const ASCIILiteral X448 { "X448"_s };
++static const ASCIILiteral Ed448 { "Ed448"_s };
+ 
+-static constexpr size_t NODELETE keySizeInBytesFromNamedCurve(CryptoKeyOKP::NamedCurve curve)
++size_t CryptoKeyOKP::keySizeInBytes(NamedCurve curve)
+ {
+     switch (curve) {
+-    case CryptoKeyOKP::NamedCurve::X25519:
+-    case CryptoKeyOKP::NamedCurve::Ed25519:
++    case NamedCurve::X25519:
++    case NamedCurve::Ed25519:
+         return 32;
++    case NamedCurve::X448:
++        return 56;
++    case NamedCurve::Ed448:
++        return 57;
+     }
+     return 32;
+ }
+ 
+ RefPtr<CryptoKeyOKP> CryptoKeyOKP::create(CryptoAlgorithmIdentifier identifier, NamedCurve curve, CryptoKeyType type, KeyMaterial&& platformKey, bool extractable, CryptoKeyUsageBitmap usages)
+ {
+-    if (platformKey.size() != keySizeInBytesFromNamedCurve(curve))
++    if (platformKey.size() != keySizeInBytes(curve))
+         return nullptr;
+     return adoptRef(*new CryptoKeyOKP(identifier, curve, type, WTF::move(platformKey), extractable, usages));
+ }
+@@ -88,6 +94,8 @@ RefPtr<CryptoKeyOKP> CryptoKeyOKP::importJwk(CryptoAlgorithmIdentifier identifie
+ 
+     switch (namedCurve) {
+     case NamedCurve::Ed25519:
++    case NamedCurve::Ed448: {
++        auto curveName = namedCurve == NamedCurve::Ed448 ? Ed448 : Ed25519;
+         // FIXME: this is already done in the Algorithm's importKey method for each format, so it seems we can remoev this duplicated code.
+         if (!keyData.d.isEmpty()) {
+             if (usages & (CryptoKeyUsageEncrypt | CryptoKeyUsageDecrypt | CryptoKeyUsageVerify | CryptoKeyUsageDeriveKey | CryptoKeyUsageDeriveBits | CryptoKeyUsageWrapKey | CryptoKeyUsageUnwrapKey))
+@@ -96,9 +104,9 @@ RefPtr<CryptoKeyOKP> CryptoKeyOKP::importJwk(CryptoAlgorithmIdentifier identifie
+             if (usages & (CryptoKeyUsageEncrypt | CryptoKeyUsageDecrypt | CryptoKeyUsageSign | CryptoKeyUsageDeriveKey | CryptoKeyUsageDeriveBits | CryptoKeyUsageWrapKey | CryptoKeyUsageUnwrapKey))
+                 return nullptr;
+         }
+-        if (keyData.crv != "Ed25519"_s)
++        if (keyData.crv != curveName)
+             return nullptr;
+-        if (!keyData.alg.isEmpty() && (keyData.alg != "EdDSA"_s && keyData.alg != "Ed25519"_s))
++        if (!keyData.alg.isEmpty() && (keyData.alg != "EdDSA"_s && keyData.alg != curveName))
+             return nullptr;
+         if (usages && !keyData.use.isEmpty() && keyData.use != "sign"_s)
+             return nullptr;
+@@ -107,8 +115,10 @@ RefPtr<CryptoKeyOKP> CryptoKeyOKP::importJwk(CryptoAlgorithmIdentifier identifie
+         if (keyData.ext && !keyData.ext.value() && extractable)
+             return nullptr;
+         break;
++    }
+     case NamedCurve::X25519:
+-        if (keyData.crv != "X25519"_s)
++    case NamedCurve::X448:
++        if (keyData.crv != (namedCurve == NamedCurve::X448 ? X448 : X25519))
+             return nullptr;
+         if (keyData.key_ops && ((keyData.usages & usages) != usages))
+             return nullptr;
+@@ -160,6 +170,13 @@ ExceptionOr<JsonWebKey> CryptoKeyOKP::exportJwk() const
+         result.crv = Ed25519;
+         result.alg = "Ed25519"_s;
+         break;
++    case NamedCurve::X448:
++        result.crv = X448;
++        break;
++    case NamedCurve::Ed448:
++        result.crv = Ed448;
++        result.alg = "Ed448"_s;
++        break;
+     }
+ 
+     result.key_ops = usages();
+@@ -189,6 +206,12 @@ std::optional<CryptoKeyOKP::NamedCurve> CryptoKeyOKP::namedCurveFromString(const
+     if (curveString == Ed25519)
+         return NamedCurve::Ed25519;
+ 
++    if (curveString == X448)
++        return NamedCurve::X448;
++
++    if (curveString == Ed448)
++        return NamedCurve::Ed448;
++
+     return std::nullopt;
+ }
+ 
+@@ -199,6 +222,10 @@ String CryptoKeyOKP::namedCurveString() const
+         return X25519;
+     case NamedCurve::Ed25519:
+         return Ed25519;
++    case NamedCurve::X448:
++        return X448;
++    case NamedCurve::Ed448:
++        return Ed448;
+     }
+ 
+     ASSERT_NOT_REACHED();
+@@ -207,7 +234,8 @@ String CryptoKeyOKP::namedCurveString() const
+ 
+ bool CryptoKeyOKP::isValidOKPAlgorithm(CryptoAlgorithmIdentifier algorithm)
+ {
+-    return algorithm == CryptoAlgorithmIdentifier::Ed25519 || algorithm == CryptoAlgorithmIdentifier::X25519;
++    return algorithm == CryptoAlgorithmIdentifier::Ed25519 || algorithm == CryptoAlgorithmIdentifier::X25519
++        || algorithm == CryptoAlgorithmIdentifier::Ed448 || algorithm == CryptoAlgorithmIdentifier::X448;
+ }
+ 
+ auto CryptoKeyOKP::algorithm() const -> KeyAlgorithm
+@@ -232,7 +260,7 @@ CryptoKey::Data CryptoKeyOKP::data() const
+     };
+ }
+ 
+-#if !PLATFORM(COCOA) && !USE(GCRYPT)
++#if !PLATFORM(COCOA) && !USE(GCRYPT) && !OS(SOS2)
+ 
+ bool CryptoKeyOKP::supportsNamedCurve()
+ {
+--- a/Source/WebCore/crypto/keys/CryptoKeyRSA.h
++++ b/Source/WebCore/crypto/keys/CryptoKeyRSA.h
+@@ -28,6 +28,13 @@
+ #include "CryptoKey.h"
+ #include <wtf/Function.h>
+ 
++#if OS(SOS2)
++#include "CryptoKeyRSAComponents.h"
++// The key's numbers; each operation builds its own Mbed TLS context from them.
++using PlatformRSAKey = WebCore::CryptoKeyRSAComponents*;
++using PlatformRSAKeyContainer = std::unique_ptr<WebCore::CryptoKeyRSAComponents>;
++#endif
++
+ #if OS(DARWIN) && !PLATFORM(GTK)
+ #include "CommonCryptoUtilities.h"
+ 
+--- a/Source/WebCore/dom/ScriptDisallowedScope.h
++++ b/Source/WebCore/dom/ScriptDisallowedScope.h
+@@ -171,7 +171,9 @@ public:
+     };
+ 
+ private:
+-    WEBCORE_EXPORT static thread_local unsigned s_count;
++    // constinit: no thread-local init call, which x64's static engine,
++    // linked far above 4 GiB, cannot reach as an undefined weak symbol.
++    WEBCORE_EXPORT static constinit thread_local unsigned s_count;
+ };
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/html/HTMLCanvasElement.cpp
++++ b/Source/WebCore/html/HTMLCanvasElement.cpp
+@@ -100,6 +100,10 @@
+ #include "VideoFrameGStreamer.h"
+ #endif
+ 
++#if PLATFORM(SOS2) && (ENABLE(MEDIA_STREAM) || ENABLE(WEB_CODECS))
++#include "VideoFrame.h"
++#endif
++
+ #if PLATFORM(COCOA)
+ #include "VideoFrameCV.h"
+ #include <pal/cf/CoreMediaSoftLink.h>
+@@ -776,7 +780,7 @@ RefPtr<ImageData> HTMLCanvasElement::getImageData()
+ 
+ RefPtr<VideoFrame> HTMLCanvasElement::toVideoFrame()
+ {
+-#if PLATFORM(COCOA) || USE(GSTREAMER)
++#if PLATFORM(COCOA) || USE(GSTREAMER) || PLATFORM(SOS2)
+     Ref document = this->document();
+ #if ENABLE(WEBGL)
+     if (RefPtr context = dynamicDowncast<WebGLRenderingContextBase>(m_context.get())) {
+--- a/Source/WebCore/html/ImageBitmap.cpp
++++ b/Source/WebCore/html/ImageBitmap.cpp
+@@ -535,7 +535,7 @@ void ImageBitmap::createCompletionHandler(ScriptExecutionContext& scriptExecutio
+     }
+ 
+     FloatRect destRect(FloatPoint(), outputSize);
+-    bitmapData->context().drawVideoFrame(*internalFrame, destRect, ImageOrientation::Orientation::None, true);
++    bitmapData->context().drawVideoFrame(*internalFrame, destRect, videoFrame->orientation(), true);
+ 
+     auto imageBitmap = create(bitmapData.releaseNonNull(), originClean);
+     completionHandler(WTF::move(imageBitmap));
+--- a/Source/WebCore/html/canvas/CanvasRenderingContext2DBase.cpp
++++ b/Source/WebCore/html/canvas/CanvasRenderingContext2DBase.cpp
+@@ -1621,6 +1621,18 @@ static inline FloatSize NODELETE size(const WebCodecsVideoFrame& frame)
+ {
+     return FloatSize { static_cast<float>(frame.displayWidth()), static_cast<float>(frame.displayHeight()) };
+ }
++
++static ImageOrientation videoFrameOrientation(CanvasBase& canvas, const WebCodecsVideoFrame& frame)
++{
++    // A canvas element styled image-orientation: none draws frames without their rotation and flip.
++    if (RefPtr canvasElement = dynamicDowncast<HTMLCanvasElement>(canvas)) {
++        CheckedPtr renderer = canvasElement->renderer();
++        CheckedPtr style = renderer ? &renderer->style() : canvasElement->computedStyle();
++        if (style && Style::toPlatform(style->imageOrientation()).orientation() == ImageOrientation::Orientation::None)
++            return ImageOrientation::Orientation::None;
++    }
++    return frame.orientation();
++}
+ #endif
+ 
+ ExceptionOr<void> CanvasRenderingContext2DBase::drawImage(CanvasImageSource&& image, float dx, float dy)
+@@ -1636,6 +1648,15 @@ ExceptionOr<void> CanvasRenderingContext2DBase::drawImage(CanvasImageSource&& im
+             LayoutSize sourceRectSize = size(imageElement, ImageSizeType::BeforeDevicePixelRatio);
+             return this->drawImage(imageElement, FloatRect { 0, 0, sourceRectSize.width(), sourceRectSize.height() }, FloatRect { dx, dy, destRectSize.width(), destRectSize.height() });
+         },
++#if ENABLE(WEB_CODECS)
++        [&](Ref<WebCodecsVideoFrame>& frame) -> ExceptionOr<void> {
++            // A frame drawn without its rotation keeps its unrotated size.
++            FloatSize frameSize = size(frame);
++            if (frame->orientation().usesWidthAsHeight() && !videoFrameOrientation(canvasBase(), frame).usesWidthAsHeight())
++                frameSize = frameSize.transposedSize();
++            return this->drawImage(frame, FloatRect { { }, frameSize }, FloatRect { { dx, dy }, frameSize });
++        },
++#endif
+         [&](auto& element) -> ExceptionOr<void> {
+             FloatSize elementSize = size(element);
+             return this->drawImage(element, FloatRect { 0, 0, elementSize.width(), elementSize.height() }, FloatRect { dx, dy, elementSize.width(), elementSize.height() });
+@@ -1751,7 +1772,7 @@ ExceptionOr<void> CanvasRenderingContext2DBase::drawImage(WebCodecsVideoFrame& f
+         return { };
+ 
+     // FIXME: Add support for srcRect
+-    context->drawVideoFrame(*internalFrame, dstRect, ImageOrientation::Orientation::None, frame.shoudlDiscardAlpha());
++    context->drawVideoFrame(*internalFrame, dstRect, videoFrameOrientation(canvasBase(), frame), frame.shoudlDiscardAlpha());
+ 
+     auto normalizedDstRect = normalizeRect(dstRect);
+     bool repaintEntireCanvas = rectContainsCanvas(normalizedDstRect);
+--- a/Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp
++++ b/Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp
+@@ -3463,6 +3463,7 @@ ExceptionOr<void> WebGLRenderingContextBase::texImageSource(TexImageFunctionID f
+         return { };
+ 
+     auto internalFrame = source.internalFrame();
++    auto orientation = source.orientation();
+ 
+     // Go through the fast path doing a GPU-GPU textures copy without a readback to system memory if possible.
+     // Otherwise, it will fall back to the normal SW path.
+@@ -3470,13 +3471,25 @@ ExceptionOr<void> WebGLRenderingContextBase::texImageSource(TexImageFunctionID f
+     // type should be UNSIGNED_BYTE and level should be 0. It may be lifted in the future.
+     bool sourceImageRectIsDefault = inputSourceImageRect == sentinelEmptyRect() || inputSourceImageRect == IntRect(0, 0, static_cast<int>(internalFrame->presentationSize().width()), static_cast<int>(internalFrame->presentationSize().height()));
+     RefPtr context = m_context;
+-    if (isVideoFrameFormatEligibleToCopy(source) && functionID == TexImageFunctionID::TexImage2D && texture && (format == GraphicsContextGL::RGB || format == GraphicsContextGL::RGBA) && sourceImageRectIsDefault && type == GraphicsContextGL::UNSIGNED_BYTE && !level) {
++    if (orientation == ImageOrientation::Orientation::None && isVideoFrameFormatEligibleToCopy(source) && functionID == TexImageFunctionID::TexImage2D && texture && (format == GraphicsContextGL::RGB || format == GraphicsContextGL::RGBA) && sourceImageRectIsDefault && type == GraphicsContextGL::UNSIGNED_BYTE && !level) {
+         if (context->copyTextureFromVideoFrame(*internalFrame, texture->object(), target, level, internalformat, format, type, m_unpackPremultiplyAlpha, m_unpackFlipY))
+             return { };
+     }
+ 
+     // Fallback pure SW path.
+-    auto image = context->videoFrameToImage(*internalFrame);
++    RefPtr<Image> image;
++    if (orientation == ImageOrientation::Orientation::None)
++        image = context->videoFrameToImage(*internalFrame);
++    else {
++        // The frame's pixels rotated and flipped, as drawing shows them.
++        IntSize size = internalFrame->presentationSize();
++        if (orientation.usesWidthAsHeight())
++            size = size.transposedSize();
++        if (RefPtr imageBuffer = ImageBuffer::create(size, RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, 1, DestinationColorSpace::SRGB(), PixelFormat::BGRA8)) {
++            imageBuffer->context().drawVideoFrame(*internalFrame, { { }, size }, orientation, true);
++            image = BitmapImage::create(ImageBuffer::sinkIntoNativeImage(WTF::move(imageBuffer)));
++        }
++    }
+     if (!image)
+         return { };
+ 
+--- a/Source/WebCore/page/Page.cpp
++++ b/Source/WebCore/page/Page.cpp
+@@ -4909,7 +4909,7 @@ OptionSet<FilterRenderingMode> Page::preferredFilterRenderingModes(const Graphic
+         modes.add(FilterRenderingMode::Accelerated);
+ #endif
+ 
+-#if USE(SKIA) && !PLATFORM(WIN) && (!PLATFORM(WPE) || ENABLE(WPE_PLATFORM))
++#if USE(SKIA) && !OS(SOS2) && !PLATFORM(WIN) && (!PLATFORM(WPE) || ENABLE(WPE_PLATFORM))
+     if (settings().hardwareAccelerationEnabled())
+         modes.add(FilterRenderingMode::Accelerated);
+ #endif
+--- a/Source/WebCore/platform/AudioDecoder.cpp
++++ b/Source/WebCore/platform/AudioDecoder.cpp
+@@ -38,6 +38,10 @@
+ #include "GStreamerRegistryScanner.h"
+ #endif
+ 
++#if PLATFORM(SOS2)
++#include "WebCodecsSOS2.h"
++#endif
++
+ #include <wtf/UniqueRef.h>
+ #include <wtf/text/WTFString.h>
+ 
+@@ -60,6 +64,8 @@ bool AudioDecoder::isCodecSupported(const StringView& codec)
+     result = scanner.isCodecSupported(GStreamerRegistryScanner::Configuration::Decoding, codec.toString());
+ #elif USE(AVFOUNDATION)
+     result = !!AudioDecoderCocoa::isCodecSupported(codec);
++#elif PLATFORM(SOS2)
++    result = isAudioDecoderCodecSupportedSOS2(codec);
+ #endif
+ 
+     return result;
+@@ -77,12 +83,14 @@ Ref<AudioDecoder::CreatePromise> AudioDecoder::create(const String& codecName, c
+     return promise;
+ #elif USE(AVFOUNDATION)
+     return AudioDecoderCocoa::create(codecName, config, WTF::move(outputCallback));
++#elif PLATFORM(SOS2)
++    return createAudioDecoderSOS2(codecName, config, WTF::move(outputCallback));
+ #else
+     UNUSED_PARAM(codecName);
+     UNUSED_PARAM(config);
+     UNUSED_PARAM(outputCallback);
+ 
+-    return CreatePromise::createAndReject("Not supported"_s));
++    return CreatePromise::createAndReject("Not supported"_s);
+ #endif
+ }
+ 
+--- a/Source/WebCore/platform/AudioEncoder.cpp
++++ b/Source/WebCore/platform/AudioEncoder.cpp
+@@ -51,7 +51,7 @@ Ref<AudioEncoder::CreatePromise> AudioEncoder::create(const String& codecName, c
+     UNUSED_PARAM(descriptionCallback);
+     UNUSED_PARAM(outputCallback);
+ 
+-    return CreatePromise::createAndReject("Not supported"_s));
++    return CreatePromise::createAndReject("Not supported"_s);
+ #endif
+ }
+ 
+--- a/Source/WebCore/platform/Pasteboard.h
++++ b/Source/WebCore/platform/Pasteboard.h
+@@ -107,7 +107,7 @@ struct PasteboardWebContent {
+     bool canSmartCopyOrDelete;
+     String text;
+     String markup;
+-#elif USE(LIBWPE)
++#elif USE(LIBWPE) || PLATFORM(SOS2)
+     String text;
+     String markup;
+ #endif
+--- a/Source/WebCore/platform/SharedMemory.h
++++ b/Source/WebCore/platform/SharedMemory.h
+@@ -62,7 +62,9 @@ WEBCORE_EXPORT bool isMemoryAttributionDisabled();
+ class SharedMemoryHandle {
+ public:
+     using Type =
+-#if USE(UNIX_DOMAIN_SOCKETS)
++#if OS(SOS2)
++        uintptr_t; // Reserved representation; this port does not export or map handles.
++#elif USE(UNIX_DOMAIN_SOCKETS)
+         UnixFileDescriptor;
+ #elif OS(DARWIN)
+         MachSendRight;
+--- a/Source/WebCore/platform/VideoFrame.cpp
++++ b/Source/WebCore/platform/VideoFrame.cpp
+@@ -32,7 +32,7 @@
+ #include "VideoFrameGStreamer.h"
+ #endif
+ 
+-#if !PLATFORM(COCOA) && !USE(GSTREAMER)
++#if !PLATFORM(COCOA) && !USE(GSTREAMER) && !PLATFORM(SOS2)
+ #include "ImageOrientation.h"
+ #endif
+ 
+@@ -76,7 +76,21 @@ bool VideoFrame::is10bits() const
+ }
+ #endif
+ 
+-#if !PLATFORM(COCOA) && !USE(GSTREAMER)
++#if !PLATFORM(SOS2)
++RefPtr<VideoFrame> VideoFrame::createI422(std::span<const uint8_t>, size_t, size_t, const ComputedPlaneLayout&, const ComputedPlaneLayout&, const ComputedPlaneLayout&, PlatformVideoColorSpace&&)
++{
++    // FIXME: Add support.
++    return nullptr;
++}
++
++RefPtr<VideoFrame> VideoFrame::createI444(std::span<const uint8_t>, size_t, size_t, const ComputedPlaneLayout&, const ComputedPlaneLayout&, const ComputedPlaneLayout&, PlatformVideoColorSpace&&)
++{
++    // FIXME: Add support.
++    return nullptr;
++}
++#endif
++
++#if !PLATFORM(COCOA) && !USE(GSTREAMER) && !PLATFORM(SOS2)
+ RefPtr<VideoFrame> VideoFrame::fromNativeImage(NativeImage&)
+ {
+     // FIXME: Add support.
+@@ -137,7 +151,7 @@ bool VideoFrame::is10bits() const
+     return false;
+ }
+ 
+-#endif // !PLATFORM(COCOA) && !USE(GSTREAMER)
++#endif // !PLATFORM(COCOA) && !USE(GSTREAMER) && !PLATFORM(SOS2)
+ 
+ }
+ 
+--- a/Source/WebCore/platform/VideoFrame.h
++++ b/Source/WebCore/platform/VideoFrame.h
+@@ -83,6 +83,8 @@ public:
+     static RefPtr<VideoFrame> createBGRA(std::span<const uint8_t>, size_t width, size_t height, const ComputedPlaneLayout&, PlatformVideoColorSpace&&);
+     static RefPtr<VideoFrame> createI420(std::span<const uint8_t>, size_t width, size_t height, const ComputedPlaneLayout&, const ComputedPlaneLayout&, const ComputedPlaneLayout&, PlatformVideoColorSpace&&);
+     static RefPtr<VideoFrame> createI420A(std::span<const uint8_t>, size_t width, size_t height, const ComputedPlaneLayout&, const ComputedPlaneLayout&, const ComputedPlaneLayout&, const ComputedPlaneLayout&, PlatformVideoColorSpace&&);
++    static RefPtr<VideoFrame> createI422(std::span<const uint8_t>, size_t width, size_t height, const ComputedPlaneLayout&, const ComputedPlaneLayout&, const ComputedPlaneLayout&, PlatformVideoColorSpace&&);
++    static RefPtr<VideoFrame> createI444(std::span<const uint8_t>, size_t width, size_t height, const ComputedPlaneLayout&, const ComputedPlaneLayout&, const ComputedPlaneLayout&, PlatformVideoColorSpace&&);
+ 
+     using Rotation = VideoFrameRotation;
+ 
+--- a/Source/WebCore/platform/VideoPixelFormat.cpp
++++ b/Source/WebCore/platform/VideoPixelFormat.cpp
+@@ -74,6 +74,18 @@ std::optional<VideoPixelFormat> convertVideoFramePixelFormat(uint32_t format, bo
+     default:
+         break;
+     }
++#elif PLATFORM(SOS2)
++    // SOS2's frames (VideoFrameSOS2) give their VideoPixelFormat itself.
++    if (format <= static_cast<uint32_t>(VideoPixelFormat::BGRX)) {
++        auto pixelFormat = static_cast<VideoPixelFormat>(format);
++        if (shouldDiscardAlpha && pixelFormat == VideoPixelFormat::I420A)
++            return VideoPixelFormat::I420;
++        if (shouldDiscardAlpha && pixelFormat == VideoPixelFormat::RGBA)
++            return VideoPixelFormat::RGBX;
++        if (shouldDiscardAlpha && pixelFormat == VideoPixelFormat::BGRA)
++            return VideoPixelFormat::BGRX;
++        return pixelFormat;
++    }
+ #else
+     UNUSED_PARAM(format);
+     UNUSED_PARAM(shouldDiscardAlpha);
+--- a/Source/WebCore/platform/audio/PlatformRawAudioData.cpp
++++ b/Source/WebCore/platform/audio/PlatformRawAudioData.cpp
+@@ -29,7 +29,7 @@
+ 
+ namespace WebCore {
+ 
+-#if !USE(GSTREAMER) && !USE(AVFOUNDATION)
++#if !USE(GSTREAMER) && !USE(AVFOUNDATION) && !PLATFORM(SOS2)
+ RefPtr<PlatformRawAudioData> PlatformRawAudioData::create(std::span<const uint8_t>, AudioSampleFormat, float, int64_t, size_t, size_t)
+ {
+     notImplemented();
+--- a/Source/WebCore/platform/graphics/MediaPlayer.cpp
++++ b/Source/WebCore/platform/graphics/MediaPlayer.cpp
+@@ -84,6 +84,10 @@
+ #include "MediaPlayerPrivateMediaFoundation.h"
+ #endif
+ 
++#if OS(SOS2)
++#include "MediaPlayerPrivateSOS2.h"
++#endif
++
+ #if PLATFORM(COCOA)
+ 
+ #if USE(AVFOUNDATION)
+@@ -352,6 +356,10 @@ static void buildMediaEnginesVector() WTF_REQUIRES_LOCK(mediaEngineVectorLock)
+     MediaPlayerPrivateMediaFoundation::registerMediaEngine(addMediaEngine);
+ #endif
+ 
++#if OS(SOS2)
++    MediaPlayerPrivateSOS2::registerMediaEngine(addMediaEngine);
++#endif
++
+ #if USE(EXTERNAL_HOLEPUNCH)
+     MediaPlayerPrivateHolePunch::registerMediaEngine(addMediaEngine);
+ #endif
+--- a/Source/WebCore/platform/graphics/MediaPlayer.h
++++ b/Source/WebCore/platform/graphics/MediaPlayer.h
+@@ -162,7 +162,8 @@ enum class MediaPlatformType {
+     Mock,
+     AVFObjC,
+     GStreamer,
+-    Remote
++    Remote,
++    SOS2
+ };
+ 
+ enum class MediaPlayerType {
+@@ -178,7 +179,8 @@ enum class MediaPlayerType {
+     GStreamerMSE,
+     HolePunch,
+     WirelessPlayback,
+-    Remote
++    Remote,
++    SOS2
+ };
+ 
+ using TrackID = uint64_t;
+--- a/Source/WebCore/platform/graphics/MediaPlayerEnums.h
++++ b/Source/WebCore/platform/graphics/MediaPlayerEnums.h
+@@ -95,6 +95,7 @@ enum class MediaPlayerMediaEngineIdentifier : uint8_t {
+     MockMSE,
+     CocoaWebM,
+     WirelessPlayback,
++    SOS2,
+ };
+ 
+ enum class MediaPlayerWirelessPlaybackTargetType : uint8_t {
+--- a/Source/WebCore/platform/network/DNSResolveQueue.cpp
++++ b/Source/WebCore/platform/network/DNSResolveQueue.cpp
+@@ -27,7 +27,9 @@
+ #include "config.h"
+ #include "DNSResolveQueue.h"
+ 
+-#if USE(GLIB)
++#if OS(SOS2)
++#include "DNSResolveQueueSOS2.h"
++#elif USE(GLIB)
+ #include "DNSResolveQueueGLib.h"
+ #elif USE(CURL)
+ #include "DNSResolveQueueCurl.h"
+--- a/Source/WebCore/workers/WorkerRunLoop.cpp
++++ b/Source/WebCore/workers/WorkerRunLoop.cpp
+@@ -300,6 +300,15 @@ WorkerDedicatedRunLoop::RunInModeResult WorkerDedicatedRunLoop::runInMode(Worker
+     }
+ #endif
+ 
++#if OS(SOS2)
++    // The thread's generic RunLoop holds JavaScriptCore's timers (the
++    // deferred work that ends WebAssembly's asynchronous compilations, the
++    // GC's) and what is dispatched to it, as on Windows: they run here, and
++    // the wait lasts no longer than its next one.
++    RunLoop::cycle();
++    timeoutDelay = std::max(0_s, RunLoop::currentSingleton().nextWorkTime() - MonotonicTime::now());
++#endif
++
+     if (predicate.isDefaultMode() && m_sharedTimer->isActive())
+         timeoutDelay = std::min(timeoutDelay, m_sharedTimer->fireTimeDelay());
+ 
+--- a/Source/bmalloc/bmalloc/VMAllocate.h
++++ b/Source/bmalloc/bmalloc/VMAllocate.h
+@@ -303,7 +303,9 @@ inline void vmZeroAndPurge(void* p, size_t vmSize, VMTag usage)
+         return;
+ #endif // BENABLE(MTE) && BOS(DARWIN)
+ 
+-#if BOS(LINUX)
++#if BOS(LINUX) || defined(__sos2__)
++    // SOS2's mmap never replaces a mapping (MAP_FIXED); its MADV_DONTNEED
++    // zeroes the pages in place.
+     BUNUSED(flags);
+     BUNUSED(tag);
+     int result = madvise(p, vmSize, MADV_DONTNEED);
+--- a/Source/bmalloc/libpas/src/libpas/pas_utils.h
++++ b/Source/bmalloc/libpas/src/libpas/pas_utils.h
+@@ -463,6 +463,12 @@ static PAS_ALWAYS_INLINE void pas_assertion_failed_noreturn_silencer(
+ 
+ #else /* not (PAS_OS(DARWIN) || PAS_OS(LINUX)) && PAS_VA_OPT_SUPPORTED */
+ 
++#define PAS_ASSERT_IF(cond, exp, ...) \
++    do { \
++        if ((cond) && PAS_UNLIKELY(!(exp))) \
++            pas_assertion_failed_noreturn_silencer(__FILE__, __LINE__, __PRETTY_FUNCTION__, #exp); \
++    } while (0)
++
+ #define PAS_ASSERT(exp, ...) \
+     do { \
+         if (!PAS_ENABLE_ASSERT) \
+@@ -920,7 +926,7 @@ static PAS_ALWAYS_INLINE uintptr_t pas_opaque(uintptr_t value)
+     return value;
+ }
+ 
+-#if PAS_COMPILER(CLANG) || PAS_ARM32
++#if PAS_COMPILER(CLANG) || PAS_ARM32 || PAS_X86
+ 
+ struct pas_pair;
+ typedef struct pas_pair pas_pair;
+@@ -1011,7 +1017,7 @@ PAS_IGNORE_WARNINGS_BEGIN("atomic-alignment")
+ #endif
+     return __c11_atomic_compare_exchange_weak((_Atomic pas_pair*)raw_ptr, &old_value, new_value, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+ PAS_IGNORE_WARNINGS_END
+-#elif PAS_ARM32
++#elif PAS_ARM32 || PAS_X86
+     PAS_ASSERT_IF(true, !"Should not be reached");
+     PAS_UNUSED_PARAM(raw_ptr);
+     PAS_UNUSED_PARAM(old_value);
+@@ -1061,7 +1067,7 @@ PAS_IGNORE_WARNINGS_BEGIN("atomic-alignment")
+     __c11_atomic_compare_exchange_strong((_Atomic pas_pair*)raw_ptr, &old_value, new_value, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+ PAS_IGNORE_WARNINGS_END
+     return old_value;
+-#elif PAS_ARM32
++#elif PAS_ARM32 || PAS_X86
+     PAS_ASSERT_IF(true, !"Should not be reached");
+     PAS_UNUSED_PARAM(raw_ptr);
+     PAS_UNUSED_PARAM(new_value);
+@@ -1089,7 +1095,7 @@ static inline pas_pair pas_atomic_load_pair_relaxed(void* raw_ptr)
+ PAS_IGNORE_WARNINGS_BEGIN("atomic-alignment")
+     return __c11_atomic_load((_Atomic pas_pair*)raw_ptr, __ATOMIC_RELAXED);
+ PAS_IGNORE_WARNINGS_END
+-#elif PAS_ARM32
++#elif PAS_ARM32 || PAS_X86
+     PAS_ASSERT_IF(true, !"Should not be reached");
+     PAS_UNUSED_PARAM(raw_ptr);
+     return *(pas_pair*)raw_ptr;
+@@ -1118,7 +1124,7 @@ static inline void pas_atomic_store_pair(void* raw_ptr, pas_pair value)
+ PAS_IGNORE_WARNINGS_BEGIN("atomic-alignment")
+     __c11_atomic_store((_Atomic pas_pair*)raw_ptr, value, __ATOMIC_SEQ_CST);
+ PAS_IGNORE_WARNINGS_END
+-#elif PAS_ARM32
++#elif PAS_ARM32 || PAS_X86
+     PAS_ASSERT_IF(true, !"Should not be reached");
+     PAS_UNUSED_PARAM(raw_ptr);
+     PAS_UNUSED_PARAM(value);
+@@ -1134,7 +1140,7 @@ static inline void pas_atomic_store_pair_relaxed(void* raw_ptr, pas_pair value)
+ PAS_IGNORE_WARNINGS_BEGIN("atomic-alignment")
+     __c11_atomic_store((_Atomic pas_pair*)raw_ptr, value, __ATOMIC_RELAXED);
+ PAS_IGNORE_WARNINGS_END
+-#elif PAS_ARM32
++#elif PAS_ARM32 || PAS_X86
+     PAS_ASSERT_IF(true, !"Should not be reached");
+     PAS_UNUSED_PARAM(raw_ptr);
+     PAS_UNUSED_PARAM(value);
+--- a/Source/cmake/OptionsJSCOnly.cmake
++++ b/Source/cmake/OptionsJSCOnly.cmake
+@@ -1,4 +1,11 @@
+-find_package(Threads REQUIRED)
++if (SOS2_NATIVE_TARGET)
++    # The SDK links its tested native thread runtime into every executable.
++    # FindThreads' cancellation probe is not part of this platform contract.
++    add_library(Threads::Threads INTERFACE IMPORTED)
++    set(Threads_FOUND TRUE)
++else ()
++    find_package(Threads REQUIRED)
++endif ()
+ 
+ if (MSVC)
+     include(OptionsMSVC)
+@@ -43,13 +50,13 @@ set(ENABLE_WEBINSPECTORUI OFF)
+ set(ENABLE_WEBGL OFF)
+ set(ENABLE_WEBGPU OFF)
+ 
+-if (WIN32)
++if (WIN32 OR SOS2_NATIVE_TARGET)
+     set(ENABLE_API_TESTS OFF)
+ else ()
+     set(ENABLE_API_TESTS ON)
+ endif ()
+ 
+-if (WTF_CPU_ARM OR WTF_CPU_MIPS)
++if (ENABLE_JIT AND (WTF_CPU_ARM OR WTF_CPU_MIPS))
+     SET_AND_EXPOSE_TO_BUILD(USE_CAPSTONE TRUE)
+ endif ()
+ 
+--- a/Source/cmake/WebKitCommon.cmake
++++ b/Source/cmake/WebKitCommon.cmake
+@@ -76,6 +76,7 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
+         GTK
+         IOS
+         JSCOnly
++        SOS2
+         Mac
+         PlayStation
+         WPE
+@@ -197,7 +198,11 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
+     # -----------------------------------------------------------------------------
+     # Determine the operating system
+     # -----------------------------------------------------------------------------
+-    if (UNIX)
++    if (SOS2_NATIVE_TARGET)
++        set(WTF_OS_SOS2 1)
++        set(WTF_OS_UNIX 1)
++        set(UNIX TRUE)
++    elseif (UNIX)
+         if (APPLE)
+             set(WTF_OS_MACOS 1)
+         elseif (CMAKE_SYSTEM_NAME MATCHES "Linux")
+@@ -228,7 +233,13 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
+     set(WebKit_LIBRARY_TYPE SHARED)
+     set(WebCoreTestSupport_LIBRARY_TYPE STATIC)
+ 
+-    set(CMAKE_POSITION_INDEPENDENT_CODE True)
++    if (PORT STREQUAL "SOS2")
++        # A static program at a fixed address (sdk/runtime's linker scripts): no GOT,
++        # which costs ARM32 a register and a load at each use of a global.
++        set(CMAKE_POSITION_INDEPENDENT_CODE False)
++    else ()
++        set(CMAKE_POSITION_INDEPENDENT_CODE True)
++    endif ()
+ 
+     # -----------------------------------------------------------------------------
+     # Install JavaScript shell
