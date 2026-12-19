@@ -1,0 +1,24 @@
+{
+  "release": "2026-12-19 16:33 4ce1f3e",
+  "board": "x86",
+  "wifi_firmware": false,
+  "wifi_profile": false,
+  "files": {
+    "sos2-x86.bzimage": {
+      "bytes": 442288,
+      "sha256": "00c59a85489213aded6ed2a15fb51dd16d9b5fad523636956a7761eddea114e3"
+    },
+    "sos2-x86.initrd": {
+      "bytes": 31966456,
+      "sha256": "02648ecec3f7260c3b25e2290a91ebc5a6d36100cc17d836d576e0b2908d0bfa"
+    },
+    "sos2-x86-data.img.xz": {
+      "bytes": 30388,
+      "sha256": "095834e123c91428e76661b1f1d8fc9543210daf857327b59cb23cd0b44600ef"
+    }
+  },
+  "first_install": "it starts in a web browser: under Setup on https://copy.sh/v86/, give sos2-x86.bzimage as the kernel image (bzImage), sos2-x86.initrd as the initrd and, to keep apps and data, sos2-x86-data.img, uncompressed, as the hard disk image; set the memory to 2048 MB and turn ACPI on. Before leaving, save the disk with Get hard disk image and start from that file next time. Build apps in Shell. Replace the system with new files from here (docs/x86.md):",
+  "flash": [
+    "xz -dk sos2-x86-data.img.xz"
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "release": "2026-12-19 16:35 4ce1f3e",
+  "board": "lge-hammerhead",
+  "boot_cmdline": "sos2.storage=installed",
+  "wifi_firmware": true,
+  "wifi_profile": false,
+  "first_install": "a fresh installation replaces all existing userdata. Back up your files and verify the image hashes before flashing.",
+  "flash": [
+    "fastboot erase userdata",
+    "fastboot flash userdata userdata.img",
+    "fastboot flash boot flash-boot.img",
+    "fastboot reboot"
+  ],
+  "files": {
+    "flash-boot.img": {
+      "bytes": 21438464,
+      "sha256": "ff019cc25e2a3572aea2a41c65b0db4fc6fea261a4002698d26b9e40c4c19510"
+    },
+    "sos2-nexus5.update": {
+      "bytes": 21442560,
+      "sha256": "1ca6ba5bf443f0ea3ffa5564af1f59a3894c63407a0de4633d8e223338abc3b9"
+    },
+    "userdata.img": {
+      "bytes": 2097152,
+      "sha256": "9fda1fd259d9b37a619249d4f7b82f321b4ab24c8d58699326e53cd3e08e0a94"
+    }
+  }
+}

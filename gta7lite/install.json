@@ -1,0 +1,28 @@
+{
+  "release": "2026-12-19 16:36 4ce1f3e",
+  "board": "gta7litewifi",
+  "wifi_firmware": true,
+  "wifi_profile": false,
+  "first_install": "a fresh installation replaces all existing userdata. Back up your files and verify the image hashes before flashing.",
+  "flash": [
+    "heimdall flash --vbmeta vbmeta-disabled.img --userdata userdata.img --boot flash-boot.img"
+  ],
+  "files": {
+    "flash-boot.img": {
+      "bytes": 28456976,
+      "sha256": "c8d748217dc0dbcfc7707298ff5a93ee12ab5bd7fa867b0eebbc9b7062fc49c7"
+    },
+    "sos2-gta7lite.update": {
+      "bytes": 28463104,
+      "sha256": "94bf2c2f3297aa9435b5aa6a98bf22516cccd52c4a3158638c8bdd544981aefa"
+    },
+    "userdata.img": {
+      "bytes": 2097152,
+      "sha256": "9fda1fd259d9b37a619249d4f7b82f321b4ab24c8d58699326e53cd3e08e0a94"
+    },
+    "vbmeta-disabled.img": {
+      "bytes": 7424,
+      "sha256": "d18ca382818e56e17db429bbf27dfc057624b5c19c81d1259134cdccc49e8e06"
+    }
+  }
+}
