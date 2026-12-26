@@ -1,0 +1,6 @@
+// https://w3c.github.io/trusted-types/dist/spec/#trustedhtmlparseroptions
+[
+    EnabledBySetting=TrustedTypesEnabled,
+    Exposed=Window
+] interface TrustedHTMLParserOptions {
+};

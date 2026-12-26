@@ -1,0 +1,9 @@
+// https://github.com/whatwg/websockets/pull/48 (WebSocketStream, tentative)
+
+[
+    JSGenerateToJSObject,
+    JSGenerateToNativeObject
+] dictionary WebSocketCloseInfo {
+    [EnforceRange] unsigned short closeCode;
+    USVString reason = "";
+};

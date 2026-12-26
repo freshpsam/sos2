@@ -1,0 +1,42 @@
+// https://wicg.github.io/sanitizer-api/#configobject
+[
+    JSGenerateToJSObject,
+    JSGenerateToNativeObject,
+    ImplementedAs=SanitizerElementNamespace
+] dictionary SanitizerElementNamespace {
+    required DOMString name;
+    [ImplementedAs=namespaceURI] DOMString? _namespace; // Absent: HTML's.
+};
+
+[
+    JSGenerateToJSObject,
+    JSGenerateToNativeObject,
+    ImplementedAs=SanitizerElementNamespaceWithAttributes
+] dictionary SanitizerElementNamespaceWithAttributes {
+    required DOMString name;
+    [ImplementedAs=namespaceURI] DOMString? _namespace; // Absent: HTML's.
+    sequence<(DOMString or SanitizerAttributeNamespace)> attributes;
+    sequence<(DOMString or SanitizerAttributeNamespace)> removeAttributes;
+};
+
+[
+    JSGenerateToJSObject,
+    JSGenerateToNativeObject,
+    ImplementedAs=SanitizerAttributeNamespace
+] dictionary SanitizerAttributeNamespace {
+    required DOMString name;
+    [ImplementedAs=namespaceURI] DOMString? _namespace;
+};
+
+[
+    JSGenerateToJSObject,
+    JSGenerateToNativeObject
+] dictionary SanitizerConfig {
+    sequence<(DOMString or SanitizerElementNamespaceWithAttributes)> elements;
+    sequence<(DOMString or SanitizerElementNamespace)> removeElements;
+    sequence<(DOMString or SanitizerElementNamespace)> replaceWithChildrenElements;
+    sequence<(DOMString or SanitizerAttributeNamespace)> attributes;
+    sequence<(DOMString or SanitizerAttributeNamespace)> removeAttributes;
+    boolean comments;
+    boolean dataAttributes;
+};

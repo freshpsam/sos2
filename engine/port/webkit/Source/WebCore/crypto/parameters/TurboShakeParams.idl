@@ -1,0 +1,7 @@
+// https://wicg.github.io/webcrypto-modern-algos/#dfn-TurboShakeParams
+[
+    ImplementedAs=CryptoAlgorithmTurboShakeParamsInit
+] dictionary TurboShakeParams : CryptoAlgorithmParameters {
+    required [EnforceRange] unsigned long outputLength;
+    [EnforceRange] octet domainSeparation;
+};

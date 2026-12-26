@@ -1,0 +1,13 @@
+// https://w3c.github.io/webcodecs/#imagetrack-interface
+[
+    Conditional=WEB_CODECS,
+    EnabledBySetting=WebCodecsVideoEnabled,
+    Exposed=(Window,DedicatedWorker),
+    InterfaceName=ImageTrack,
+    SecureContext,
+] interface WebCodecsImageTrack {
+    readonly attribute boolean animated;
+    readonly attribute unsigned long frameCount;
+    readonly attribute unrestricted float repetitionCount;
+    attribute boolean selected;
+};

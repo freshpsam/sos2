@@ -1,0 +1,8 @@
+// https://html.spec.whatwg.org/multipage/system-state.html#custom-handlers
+[
+    SecureContext,
+    ImplementedBy=NavigatorContentUtils
+] partial interface Navigator {
+    undefined registerProtocolHandler(DOMString scheme, USVString url);
+    undefined unregisterProtocolHandler(DOMString scheme, USVString url);
+};

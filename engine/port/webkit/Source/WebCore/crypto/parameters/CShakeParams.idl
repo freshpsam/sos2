@@ -1,0 +1,10 @@
+// CShakeParams, KangarooTwelveParams and KmacParams of Web Crypto's modern
+// algorithms in one dictionary: the last two are the first without a
+// functionName. https://wicg.github.io/webcrypto-modern-algos/
+[
+    ImplementedAs=CryptoAlgorithmCShakeParamsInit
+] dictionary CShakeParams : CryptoAlgorithmParameters {
+    required [EnforceRange] unsigned long outputLength;
+    BufferSource functionName;
+    BufferSource customization;
+};

@@ -1,0 +1,8 @@
+// https://wicg.github.io/observable/#ref-for-dom-eventtarget-when
+[
+    EnabledBySetting=ObservableEnabled,
+    Exposed=(Window,Worker),
+    ImplementedBy=EventTargetObservable
+] partial interface EventTarget {
+    [CallWith=CurrentScriptExecutionContext] Observable when([AtomString] DOMString type, optional ObservableEventListenerOptions options = {});
+};

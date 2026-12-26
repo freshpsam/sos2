@@ -1,0 +1,7 @@
+// Ed448Params of Web Crypto's secure curves, ContextParams of its modern
+// algorithms. https://wicg.github.io/webcrypto-modern-algos/#dfn-ContextParams
+[
+    ImplementedAs=CryptoAlgorithmContextParamsInit
+] dictionary ContextParams : CryptoAlgorithmParameters {
+    BufferSource context;
+};

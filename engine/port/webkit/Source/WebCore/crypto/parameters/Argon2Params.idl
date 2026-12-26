@@ -1,0 +1,12 @@
+// https://wicg.github.io/webcrypto-modern-algos/#dfn-Argon2Params
+[
+    ImplementedAs=CryptoAlgorithmArgon2ParamsInit
+] dictionary Argon2Params : CryptoAlgorithmParameters {
+    required BufferSource nonce;
+    required [EnforceRange] unsigned long parallelism;
+    required [EnforceRange] unsigned long memory;
+    required [EnforceRange] unsigned long passes;
+    [EnforceRange] octet version;
+    BufferSource secretValue;
+    BufferSource associatedData;
+};

@@ -1,0 +1,1835 @@
+TinyCC 0.9.27 (Debian's 62c30a4a) as the compiler in Shell (programs/shell/cc.c).
+
+For SOS2:
+- The SDK's ARM32 enum layout and its object attribute, EABI call relocations
+  so that the linker can call Thumb code from ARM code, and the SDK's and
+  Newlib's definitions of the feature and integer guards. i386 calls are
+  aligned to 16 bytes for SDK code using SSE2.
+- Output errors are checked before the caller replaces an existing object.
+- Shell hears where expressions begin in the text section, so that a test can
+  report a source line without debugging sections in the installed program.
+- An error forgets the labels, clean-ups, switches and scopes of the unfinished
+  function: Shell compiles every program in the same process.
+
+Repairs for every target:
+- A negative floating constant converts as a signed integer: (int)-2.5 was 0 on
+  ARM. A signed char becomes an unsigned short through a 16-bit cut.
+- A condition keeps the type it is cast to, also between ? and : (it was false
+  that (unsigned)(a || b) - 2 > 0), and !, && and || give an int.
+- The parts of ?: that are not wanted are counted, and code is switched off
+  after a jump only where code is generated: after (a ? 0 : 0) ? 5 : 6 the rest
+  of the function could be missing.
+- switch promotes its value, converts the case values to its type and compares
+  in it. An empty range matches nothing.
+- An old-style function gets its parameters in the types of its prototype or,
+  without one, promoted, and converts them itself.
+- A structure returned in registers gets room for whole registers, and a long
+  long that was put aside keeps its whole place while it is loaded.
+- Start values: the bits next to a bit-field start as 0; values go on after a
+  name such as .in.x or [0][1], also where braces are left out; a second value
+  replaces the first; ranges repeat pointers and rows; and the size of an array
+  counts a structure's value as one.
+- A bit-field may lack a name in a structure, and one as wide as its type is a
+  plain member only once its place is known.
+
+ARM32:
+- CMP has no destination register, and BLX stores bit 1 of its displacement in
+  H, for halfword-aligned Thumb functions such as __aeabi_memset.
+- _Bool converts to floating types, and only x + -0.0 and x - 0.0 are left out.
+- Arguments: the padding after a structure that is partly in registers, no
+  splitting once others are on the stack, and empty structures, which take
+  neither a register nor stack.
+- vld1 and vst1 reach members of packed structures at any address.
+
+ARM64:
+- An absolute address has no symbol, and a comparison of long doubles is a
+  condition, not a value.
+- Arguments: a condition is loaded first, registers in use are saved before a
+  structure is loaded into them, empty structures pass nothing, and a char or
+  short on the stack is stored as an int.
+- va_arg takes structures aligned to 16 bytes, and what no longer fits into the
+  registers sends all later arguments of its kind to the stack.
+
+x64:
+- Widening to long double saves st0, not rax.
+- Stack arguments are aligned to at most 16 bytes on both sides, and empty
+  structures pass nothing.
+
+--- a/arm-gen.c
++++ b/arm-gen.c
+@@ -560,6 +560,16 @@ void load(int r, SValue *sv)
+     }
+     if(v == VT_LOCAL) {
+       if(is_float(ft)) {
++#ifdef TCC_ARM_VFP
++        if(base != 0xB || fc & 3) {
++          calcaddr(&base,&fc,&sign,0,0);
++          op=0xF420078F; /* vld1.32 {dr}, [base] */
++          if ((ft & VT_BTYPE) == VT_FLOAT)
++            op=0xF4A0080F; /* vld1.32 {dr[0]}, [base] */
++          o(op|(vfpr(r)<<12)|(base<<16));
++          return;
++        }
++#endif
+ 	calcaddr(&base,&fc,&sign,1020,2);
+ #ifdef TCC_ARM_VFP
+         op=0xED100A00; /* flds */
+@@ -693,6 +703,16 @@ void store(int r, SValue *sv)
+     }
+     if(v == VT_LOCAL) {
+        if(is_float(ft)) {
++#ifdef TCC_ARM_VFP
++        if(base != 0xB || fc & 3) {
++          calcaddr(&base,&fc,&sign,0,0);
++          op=0xF400078F; /* vst1.32 {dr}, [base] */
++          if ((ft & VT_BTYPE) == VT_FLOAT)
++            op=0xF480080F; /* vst1.32 {dr[0]}, [base] */
++          o(op|(vfpr(r)<<12)|(base<<16));
++          return;
++        }
++#endif
+ 	calcaddr(&base,&fc,&sign,1020,2);
+ #ifdef TCC_ARM_VFP
+         op=0xED000A00; /* fsts */
+@@ -754,7 +774,7 @@ static void gcall_or_jmp(int is_jmp)
+ 		x=encbranch(ind,ind+vtop->c.i,0);
+ 		if(x) {
+ 		/* relocation case */
+-		  greloc(cur_text_section, vtop->sym, ind, R_ARM_PC24);
++		  greloc(cur_text_section, vtop->sym, ind, is_jmp ? R_ARM_JUMP24 : R_ARM_CALL);
+ 		  o(x|(is_jmp?0xE0000000:0xE1000000));
+ 		} else {
+ 			if(!is_jmp)
+@@ -1000,6 +1020,7 @@ struct plan {
+     struct param_plan *pplans; /* array of all the param plans */
+     struct param_plan *clsplans[NB_CLASSES]; /* per class lists of param plans */
+     int nb_plans;
++    int split_end; /* stack space of the structure that is partly in registers */
+ };
+ 
+ static void add_param_plan(struct plan* plan, int cls, int start, int end, SValue *v)
+@@ -1042,7 +1063,7 @@ static int assign_regs(int nb_args, int
+     type.t &= ~VT_ARRAY;
+     size = type_size(&type, &align);
+     size = (size + 3) & ~3;
+-    align = (align + 3) & ~3;
++    align = align > 4 ? 8 : 4;
+     switch(vtop[-i].type.t & VT_BTYPE) {
+       case VT_STRUCT:
+       case VT_FLOAT:
+@@ -1066,7 +1087,7 @@ static int assign_regs(int nb_args, int
+         }
+       }
+       ncrn = (ncrn + (align-1)/4) & ~((align/4) - 1);
+-      if (ncrn + size/4 <= 4 || (ncrn < 4 && start_vfpreg != -1)) {
++      if (ncrn < 4 && (ncrn + size/4 <= 4 || !nsaa)) {
+         /* The parameter is allocated both in core register and on stack. As
+ 	 * such, it can be of either class: it would either be the last of
+ 	 * CORE_STRUCT_CLASS or the first of STACK_CLASS. */
+@@ -1075,7 +1096,7 @@ static int assign_regs(int nb_args, int
+         add_param_plan(plan, CORE_STRUCT_CLASS, ncrn, j, &vtop[-i]);
+         ncrn += size/4;
+         if (ncrn > 4)
+-          nsaa = (ncrn - 4) * 4;
++          plan->split_end = nsaa = (ncrn - 4) * 4;
+       } else {
+         ncrn = 4;
+         break;
+@@ -1134,6 +1155,9 @@ static int copy_params(int nb_args, stru
+ again:
+   for(i = 0; i < NB_CLASSES; i++) {
+     for(pplan = plan->clsplans[i]; pplan; pplan = pplan->prev) {
++      int padding = 0;
++      if (i == STACK_CLASS)
++        padding = pplan->start - (pplan->prev ? pplan->prev->end : plan->split_end);
+ 
+       if (pass
+           && (i != CORE_CLASS || pplan->sval->r < VT_CONST))
+@@ -1146,12 +1170,9 @@ again:
+         case CORE_STRUCT_CLASS:
+         case VFP_STRUCT_CLASS:
+           if ((pplan->sval->type.t & VT_BTYPE) == VT_STRUCT) {
+-            int padding = 0;
+             size = type_size(&pplan->sval->type, &align);
+             /* align to stack align size */
+             size = (size + 3) & ~3;
+-            if (i == STACK_CLASS && pplan->prev)
+-              padding = pplan->start - pplan->prev->end;
+             size += padding; /* Add padding if any */
+             /* allocate the necessary size on stack */
+             gadd_sp(-size);
+@@ -1214,8 +1235,8 @@ again:
+               r = gv(RC_INT);
+               o(0xE52D0004|(intr(r)<<12)); /* push r */
+             }
+-            if (i == STACK_CLASS && pplan->prev)
+-              gadd_sp(pplan->prev->end - pplan->start); /* Add padding if any */
++            if (padding)
++              gadd_sp(-padding);
+           }
+           break;
+ 
+@@ -1375,8 +1396,11 @@ void gfunc_prolog(Sym *func_sym)
+       nf = (tmpnf > nf) ? tmpnf : nf;
+     } else
+ #endif
+-    if (n < 4)
++    if (n < 4) {
++      if (align > 4)
++        n = (n + 1) & -2;
+       n += (size + 3) / 4;
++    }
+   }
+   o(0xE1A0C00D); /* mov ip,sp */
+   if (func_var)
+@@ -1412,7 +1436,7 @@ void gfunc_prolog(Sym *func_sym)
+     type = &sym->type;
+     size = type_size(type, &align);
+     size = (size + 3) >> 2;
+-    align = (align + 3) & ~3;
++    align = align > 4 ? 8 : 4;
+ #ifdef TCC_ARM_EABI
+     if (float_abi == ARM_HARD_FLOAT && !func_var && (is_float(sym->type.t)
+         || is_hgen_float_aggr(&sym->type))) {
+@@ -1423,15 +1447,13 @@ void gfunc_prolog(Sym *func_sym)
+         goto from_stack;
+     } else
+ #endif
+-    if (pn < 4) {
+-#ifdef TCC_ARM_EABI
+-        pn = (pn + (align-1)/4) & -(align/4);
+-#endif
++    if ((pn = (pn + (align-1)/4) & -(align/4)) < 4 && (pn + size <= 4 || !sn)) {
+       addr = (nf + pn) * 4;
+       pn += size;
+-      if (!sn && pn > 4)
++      if (pn > 4)
+         sn = (pn - 4);
+     } else {
++      pn = 4;
+ #ifdef TCC_ARM_EABI
+ from_stack:
+         sn = (sn + (align-1)/4) & -(align/4);
+@@ -1555,6 +1577,7 @@ ST_FUNC int gjmp_append(int n, int t)
+ void gen_opi(int op)
+ {
+   int c, func = 0;
++  int compare = op >= TOK_ULT && op <= TOK_GT;
+   uint32_t opc = 0, r, fr;
+   unsigned short retreg = REG_IRET;
+ 
+@@ -1674,7 +1697,7 @@ void gen_opi(int op)
+ 	uint32_t x;
+ 	x=stuff_const(opc|0x2000000|(c<<16),vtop->c.i);
+ 	if(x) {
+-	  r=intr(vtop[-1].r=get_reg_ex(RC_INT,regmask(vtop[-1].r)));
++	  r=compare ? 0 : intr(vtop[-1].r=get_reg_ex(RC_INT,regmask(vtop[-1].r)));
+ 	  o(x|(r<<12));
+ 	  goto done;
+ 	}
+@@ -1685,11 +1708,11 @@ void gen_opi(int op)
+         c=intr(gv(RC_INT));
+         vswap();
+       }
+-      r=intr(vtop[-1].r=get_reg_ex(RC_INT,two2mask(vtop->r,vtop[-1].r)));
++      r=compare ? 0 : intr(vtop[-1].r=get_reg_ex(RC_INT,two2mask(vtop->r,vtop[-1].r)));
+       o(opc|(c<<16)|(r<<12)|fr);
+ done:
+       vtop--;
+-      if (op >= TOK_ULT && op <= TOK_GT)
++      if (compare)
+         vset_VT_CMP(op);
+       break;
+     case 2:
+@@ -1729,15 +1752,19 @@ done:
+ }
+ 
+ #ifdef TCC_ARM_VFP
++/* 1 for the constant 0.0, -1 for -0.0, 0 for anything else */
+ static int is_zero(int i)
+ {
++  long double f;
+   if((vtop[i].r & (VT_VALMASK | VT_LVAL | VT_SYM)) != VT_CONST)
+     return 0;
+   if (vtop[i].type.t == VT_FLOAT)
+-    return (vtop[i].c.f == 0.f);
++    f = vtop[i].c.f;
+   else if (vtop[i].type.t == VT_DOUBLE)
+-    return (vtop[i].c.d == 0.0);
+-  return (vtop[i].c.ld == 0.l);
++    f = vtop[i].c.d;
++  else
++    f = vtop[i].c.ld;
++  return f != 0 ? 0 : 1 / f < 0 ? -1 : 1;
+ }
+ 
+ /* generate a floating point operation 'v = t1 op t2' instruction. The
+@@ -1749,9 +1776,9 @@ void gen_opf(int op)
+   x=0xEE000A00|T2CPR(vtop->type.t);
+   switch(op) {
+     case '+':
+-      if(is_zero(-1))
++      if(is_zero(-1) < 0)
+         vswap();
+-      if(is_zero(0)) {
++      if(is_zero(0) < 0) { /* x + 0.0 is not x for -0.0 */
+         vtop--;
+         return;
+       }
+@@ -1759,11 +1786,11 @@ void gen_opf(int op)
+       break;
+     case '-':
+       x|=0x300040;
+-      if(is_zero(0)) {
++      if(is_zero(0) > 0) {
+         vtop--;
+         return;
+       }
+-      if(is_zero(-1)) {
++      if(is_zero(-1) < 0) { /* 0.0 - x is not -x for 0.0 */
+         x|=0x810000; /* fsubX -> fnegX */
+         vswap();
+         vtop--;
+@@ -2073,7 +2100,7 @@ ST_FUNC void gen_cvt_itof(int t)
+   uint32_t r, r2;
+   int bt;
+   bt=vtop->type.t & VT_BTYPE;
+-  if(bt == VT_INT || bt == VT_SHORT || bt == VT_BYTE) {
++  if(bt == VT_INT || bt == VT_SHORT || bt == VT_BYTE || bt == VT_BOOL) {
+ #ifndef TCC_ARM_VFP
+     uint32_t dsize = 0;
+ #endif
+--- a/arm-link.c
++++ b/arm-link.c
+@@ -192,7 +192,7 @@ void relocate(TCCState *s1, ElfW_Rel *re
+ 		printf (" newx=0x%x name=%s\n", x,
+ 			(char *) symtab_section->link->data + sym->st_name);
+ #endif
+-                h = x & 2;
++                h = (x & 2) >> 1;
+                 th_ko = (x & 3) && (!blx_avail || !is_call);
+                 if (th_ko || x >= 0x2000000 || x < -0x2000000)
+                     tcc_error("can't relocate value at %x,%d",addr, type);
+--- a/arm64-gen.c
++++ b/arm64-gen.c
+@@ -493,14 +493,11 @@ ST_FUNC void load(int r, SValue *sv)
+     }
+ 
+     if (svr == (VT_CONST | VT_LVAL)) {
+-        arm64_sym(30, sv->sym, // use x30 for address
+-	          arm64_check_offset(0, arm64_type_size(svtt), sv->c.i));
++        arm64_movimm(30, sv->c.i);
+         if (IS_FREG(r))
+-            arm64_ldrv(arm64_type_size(svtt), fltr(r), 30,
+-		       arm64_check_offset(1, arm64_type_size(svtt), sv->c.i));
++            arm64_ldrv(arm64_type_size(svtt), fltr(r), 30, 0);
+         else
+-            arm64_ldrx(!(svtt&VT_UNSIGNED), arm64_type_size(svtt), intr(r), 30,
+-		       arm64_check_offset(1, arm64_type_size(svtt), sv->c.i));
++            arm64_ldrx(!(svtt&VT_UNSIGNED), arm64_type_size(svtt), intr(r), 30, 0);
+         return;
+     }
+ 
+@@ -608,14 +605,11 @@ ST_FUNC void store(int r, SValue *sv)
+     }
+ 
+     if (svr == (VT_CONST | VT_LVAL)) {
+-        arm64_sym(30, sv->sym, // use x30 for address
+-		  arm64_check_offset(0, arm64_type_size(svtt), sv->c.i));
++        arm64_movimm(30, sv->c.i);
+         if (IS_FREG(r))
+-            arm64_strv(arm64_type_size(svtt), fltr(r), 30,
+-		       arm64_check_offset(1, arm64_type_size(svtt), sv->c.i));
++            arm64_strv(arm64_type_size(svtt), fltr(r), 30, 0);
+         else
+-            arm64_strx(arm64_type_size(svtt), intr(r), 30,
+-		       arm64_check_offset(1, arm64_type_size(svtt), sv->c.i));
++            arm64_strx(arm64_type_size(svtt), intr(r), 30, 0);
+         return;
+     }
+ 
+@@ -811,6 +805,14 @@ static unsigned long arm64_pcs_aux(int n
+             size = align = 8;
+         else
+             size = type_size(type[i], &align);
++        if (align > 16)
++            align = 16;
++
++        if (!size) {
++            // An empty structure takes no register and no space.
++            a[i] = nx < 8 ? nx << 1 : ns;
++            continue;
++        }
+ 
+         if (hfa)
+             // B.2
+@@ -968,6 +970,9 @@ ST_FUNC void gfunc_call(int nb_args)
+         gbound_args(nb_args);
+ #endif
+ 
++    if (vtop->r == VT_CMP)
++        gv(RC_INT);
++
+     return_type = &vtop[-nb_args].type.ref->type;
+     if ((return_type->t & VT_BTYPE) == VT_STRUCT)
+         --nb_args;
+@@ -1035,9 +1040,9 @@ ST_FUNC void gfunc_call(int nb_args)
+                            fltr(vtop[0].r), 31, a[i] - 32);
+             }
+             else {
++                int sz = arm64_type_size(vtop[0].type.t);
+                 gv(RC_INT);
+-                arm64_strx(arm64_type_size(vtop[0].type.t),
+-                           intr(vtop[0].r), 31, a[i] - 32);
++                arm64_strx(sz < 2 ? 2 : sz, intr(vtop[0].r), 31, a[i] - 32);
+             }
+         }
+ 
+@@ -1050,21 +1055,30 @@ ST_FUNC void gfunc_call(int nb_args)
+             // value in general-purpose registers
+             if ((vtop->type.t & VT_BTYPE) == VT_STRUCT) {
+                 int align, size = type_size(&vtop->type, &align);
++                if (!size)
++                    continue;
+                 vtop->type.t = VT_PTR;
+                 gaddrof();
+                 gv(RC_R(a[i] / 2));
++                if (size > 8)
++                    save_reg(TREG_R(a[i] / 2 + 1));
+                 arm64_ldrs(a[i] / 2, size);
+             }
+             else
+                 gv(RC_R(a[i] / 2));
+         }
+-        else if (a[i] < 16)
++        else if (a[i] < 16) {
+             // struct replaced by pointer in register
++            save_reg_upstack(TREG_R(a[i] / 2), 1);
+             arm64_spoff(a[i] / 2, a1[i]);
++        }
+         else if (a[i] < 32) {
+             // value in floating-point registers
+             if ((vtop->type.t & VT_BTYPE) == VT_STRUCT) {
+                 uint32_t j, sz, n = arm64_hfa(&vtop->type, &sz);
++                // This can use x30, so it comes first.
++                for (j = 0; j < n; j++)
++                    save_reg(TREG_F(a[i] / 2 - 8 + j));
+                 vtop->type.t = VT_PTR;
+                 gaddrof();
+                 gv(RC_R30);
+@@ -1180,14 +1194,19 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
+ 
+         if (a[i] < 16) {
+             int align, size = type_size(&sym->type, &align);
+-            arm64_func_va_list_gr_offs = (a[i] / 2 - 7 +
+-                                          (!(a[i] & 1) && size > 8)) * 8;
++            arm64_func_va_list_gr_offs = (a[i] / 2 - 8 +
++                                          (a[i] & 1 ? 1 : (size + 7) / 8)) * 8;
+         }
+         else if (a[i] < 32) {
+             uint32_t hfa = arm64_hfa(&sym->type, 0);
+             arm64_func_va_list_vr_offs = (a[i] / 2 - 16 +
+                                           (hfa ? hfa : 1)) * 16;
+         }
++        // On the stack: there are no more registers of its kind.
++        else if (is_float(sym->type.t) || arm64_hfa(&sym->type, 0))
++            arm64_func_va_list_vr_offs = 0;
++        else
++            arm64_func_va_list_gr_offs = 0;
+ 
+         // HFAs of float and double need to be written differently:
+         if (16 <= a[i] && a[i] < 32 && (sym->type.t & VT_BTYPE) == VT_STRUCT) {
+@@ -1271,19 +1290,23 @@ ST_FUNC void gen_va_arg(CType *t)
+ 
+     if (!hfa) {
+         uint32_t n = size > 16 ? 8 : (size + 7) & -8;
++        int round = size && size <= 16 && align >= 16;
+         o(0xb940181e | r0 << 5); // ldr w30,[x(r0),#24] // __gr_offs
+-        if (align == 16) {
+-            assert(0); // this path untested but needed for __uint128_t
++        if (round) {
+             o(0x11003fde); // add w30,w30,#15
+             o(0x121c6fde); // and w30,w30,#-16
+         }
+         o(0x310003c0 | r1 | n << 10); // adds w(r1),w30,#(n)
+-        o(0x540000ad); // b.le .+20
++        o(0xb9001800 | r1 | r0 << 5); // str w(r1),[x(r0),#24] // __gr_offs
++        o(round ? 0x540000ed : 0x540000ad); // b.le .+(round ? 28 : 20)
+         o(0xf9400000 | r1 | r0 << 5); // ldr x(r1),[x(r0)] // __stack
++        if (round) {
++            o(0x91003c00 | r1 | r1 << 5); // add x(r1),x(r1),#15
++            o(0x927cec00 | r1 | r1 << 5); // and x(r1),x(r1),#-16
++        }
+         o(0x9100001e | r1 << 5 | n << 10); // add x30,x(r1),#(n)
+         o(0xf900001e | r0 << 5); // str x30,[x(r0)] // __stack
+-        o(0x14000004); // b .+16
+-        o(0xb9001800 | r1 | r0 << 5); // str w(r1),[x(r0),#24] // __gr_offs
++        o(0x14000003); // b .+12
+         o(0xf9400400 | r1 | r0 << 5); // ldr x(r1),[x(r0),#8] // __gr_top
+         o(0x8b3ec000 | r1 | r1 << 5); // add x(r1),x(r1),w30,sxtw
+         if (size > 16)
+@@ -1295,9 +1318,10 @@ ST_FUNC void gen_va_arg(CType *t)
+         uint32_t b1, b2;
+         o(0xb9401c1e | r0 << 5); // ldr w30,[x(r0),#28] // __vr_offs
+         o(0x310003c0 | r1 | rsz << 10); // adds w(r1),w30,#(rsz)
++        o(0xb9001c00 | r1 | r0 << 5); // str w(r1),[x(r0),#28] // __vr_offs
+         b1 = ind; o(0x5400000d); // b.le lab1
+         o(0xf9400000 | r1 | r0 << 5); // ldr x(r1),[x(r0)] // __stack
+-        if (fsize == 16) {
++        if (align >= 16) {
+             o(0x91003c00 | r1 | r1 << 5); // add x(r1),x(r1),#15
+             o(0x927cec00 | r1 | r1 << 5); // and x(r1),x(r1),#-16
+         }
+@@ -1306,7 +1330,6 @@ ST_FUNC void gen_va_arg(CType *t)
+         b2 = ind; o(0x14000000); // b lab2
+         // lab1:
+         write32le(cur_text_section->data + b1, 0x5400000d | (ind - b1) << 3);
+-        o(0xb9001c00 | r1 | r0 << 5); // str w(r1),[x(r0),#28] // __vr_offs
+         o(0xf9400800 | r1 | r0 << 5); // ldr x(r1),[x(r0),#16] // __vr_top
+         if (hfa == 1 || fsize == 16)
+             o(0x8b3ec000 | r1 | r1 << 5); // add x(r1),x(r1),w30,sxtw
+@@ -1790,6 +1813,7 @@ ST_FUNC void gen_opf(int op)
+         else {
+             o(0x7100001f); // cmp w0,#0
+             o(0x1a9f07e0 | (uint32_t)cond << 12); // cset w0,(cond)
++            arm64_vset_VT_CMP(op);
+         }
+         return;
+     }
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -400,9 +400,10 @@ ST_FUNC int gfunc_sret(CType *vt, int va
+ /* Generate function call. The function address is pushed first, then
+    all the parameters in call order. This functions pops all the
+    parameters and the function address. */
++static int outer_args;
+ ST_FUNC void gfunc_call(int nb_args)
+ {
+-    int size, align, r, args_size, i, func_call;
++    int size, align, r, args_size, i, func_call, padding, bytes;
+     Sym *func_sym;
+     
+ #ifdef CONFIG_TCC_BCHECK
+@@ -410,6 +411,32 @@ ST_FUNC void gfunc_call(int nb_args)
+         gbound_args(nb_args);
+ #endif
+ 
++    /* The i386 SDK needs a 16-byte-aligned stack at every call. Reserve
++       padding before the first push, including any hidden result pointer
++       in the byte count. Load a pending condition before that, as its
++       jumps would skip the padding. */
++    if (vtop->r == VT_CMP)
++        gv(RC_INT);
++    func_call = vtop[-nb_args].type.ref->f.func_call;
++    bytes = 0;
++    for (i = 0; i < nb_args; ++i) {
++        CType *t = &vtop[-i].type;
++        switch (t->t & VT_BTYPE) {
++        case VT_STRUCT: bytes += (type_size(t, &align) + 3) & ~3; break;
++        case VT_LDOUBLE: bytes += 12; break;
++        case VT_DOUBLE: case VT_LLONG: bytes += 8; break;
++        default: bytes += 4; break;
++        }
++    }
++    if (func_call >= FUNC_FASTCALL1 && func_call <= FUNC_FASTCALL3)
++        bytes -= 4 * (func_call - FUNC_FASTCALL1 + 1);
++    else if (func_call == FUNC_FASTCALLW)
++        bytes -= 8;
++    padding = -(outer_args + (bytes > 0 ? bytes : 0)) & 15;
++    if (padding) {
++        o(0x24648d);
++        g(-padding);
++    }
+     args_size = 0;
+     for(i = 0;i < nb_args; i++) {
+         if ((vtop->type.t & VT_BTYPE) == VT_STRUCT) {
+@@ -440,7 +467,10 @@ ST_FUNC void gfunc_call(int nb_args)
+             o(0xe0 + r);
+             vset(&vtop->type, r | VT_LVAL, 0);
+             vswap();
++            /* vstore may make a nested call to memcpy. */
++            outer_args += padding + args_size + size;
+             vstore();
++            outer_args -= padding + args_size + size;
+             args_size += size;
+         } else if (is_float(vtop->type.t)) {
+             gv(RC_FLOAT); /* only one float register */
+@@ -503,8 +533,10 @@ ST_FUNC void gfunc_call(int nb_args)
+ 
+     gcall_or_jmp(0);
+ 
+-    if (args_size && func_call != FUNC_STDCALL && func_call != FUNC_FASTCALLW)
+-        gadd_sp(args_size);
++    if (func_call == FUNC_STDCALL || func_call == FUNC_FASTCALLW)
++        args_size = 0;
++    if (args_size + padding)
++        gadd_sp(args_size + padding);
+     vtop--;
+ }
+ 
+@@ -529,6 +561,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
+     addr = 8;
+     loc = 0;
+     func_vc = 0;
++    outer_args = 0;
+ 
+     if (func_call >= FUNC_FASTCALL1 && func_call <= FUNC_FASTCALL3) {
+         fastcall_nb_regs = func_call - FUNC_FASTCALL1 + 1;
+@@ -608,8 +641,8 @@ ST_FUNC void gfunc_epilog(void)
+         gen_bounds_epilog();
+ #endif
+ 
+-    /* align local size to word & save local variables */
+-    v = (-loc + 3) & -4;
++    /* The return address and saved EBP already occupy eight bytes. */
++    v = ((-loc + 7) & -16) + 8;
+ 
+ #if USE_EBX
+     o(0x8b);
+--- a/include/stddef.h
++++ b/include/stddef.h
+@@ -13,7 +13,7 @@ typedef union { long long __ll; long dou
+ #endif
+ 
+ #ifndef __int8_t_defined
+-#define __int8_t_defined
++#define __int8_t_defined 1
+ typedef signed char int8_t;
+ typedef signed short int int16_t;
+ typedef signed int int32_t;
+--- a/tcc.h
++++ b/tcc.h
+@@ -21,7 +21,9 @@
+ #ifndef _TCC_H
+ #define _TCC_H
+ 
++#ifndef _GNU_SOURCE
+ #define _GNU_SOURCE
++#endif
+ #define _DARWIN_C_SOURCE
+ #include "config.h"
+ 
+@@ -990,12 +992,12 @@ struct filespec {
+ #define VT_STATIC  0x00002000  /* static variable */
+ #define VT_TYPEDEF 0x00004000  /* typedef definition */
+ #define VT_INLINE  0x00008000  /* inline definition */
+-/* currently unused: 0x000[1248]0000  */
++/* currently unused: 0x000[124]0000  */
+ 
+-#define VT_STRUCT_SHIFT 20     /* shift for bitfield shift values (32 - 2*6) */
+-#define VT_STRUCT_MASK (((1U << (6+6)) - 1) << VT_STRUCT_SHIFT | VT_BITFIELD)
++#define VT_STRUCT_SHIFT 19     /* shift for bitfield shift values (32 - 6 - 7) */
++#define VT_STRUCT_MASK (((1U << (6+7)) - 1) << VT_STRUCT_SHIFT | VT_BITFIELD)
+ #define BIT_POS(t) (((t) >> VT_STRUCT_SHIFT) & 0x3f)
+-#define BIT_SIZE(t) (((t) >> (VT_STRUCT_SHIFT + 6)) & 0x3f)
++#define BIT_SIZE(t) (((t) >> (VT_STRUCT_SHIFT + 6)) & 0x7f)
+ 
+ #define VT_UNION    (1 << VT_STRUCT_SHIFT | VT_STRUCT)
+ #define VT_ENUM     (2 << VT_STRUCT_SHIFT) /* integral type is an enum really */
+@@ -1406,6 +1408,7 @@ ST_DATA int rsym, anon_sym, ind, loc;
+ 
+ ST_DATA int const_wanted; /* true if constant wanted */
+ ST_DATA int nocode_wanted; /* true if no code generation wanted for an expression */
++#define TYPE_ONLY 0x10000000 /* bit in it: a value is parsed for its type, and again later */
+ ST_DATA int global_expr;  /* true if compound literals must be allocated globally (used during initializers parsing */
+ ST_DATA CType func_vt; /* current function return type (used by return instruction) */
+ ST_DATA int func_var; /* true if current function is variadic */
+@@ -1543,7 +1546,6 @@ ST_FUNC void add_array(TCCState *s1, con
+ ST_FUNC void build_got_entries(TCCState *s1);
+ #endif
+ ST_FUNC struct sym_attr *get_sym_attr(TCCState *s1, int index, int alloc);
+-ST_FUNC void squeeze_multi_relocs(Section *sec, size_t oldrelocoffset);
+ 
+ ST_FUNC addr_t get_sym_addr(TCCState *s, const char *name, int err, int forc);
+ ST_FUNC void list_elf_symbols(TCCState *s, void *ctx,
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -756,43 +756,6 @@ ST_FUNC void put_elf_reloc(Section *symt
+     put_elf_reloca(symtab, s, offset, type, symbol, 0);
+ }
+ 
+-/* Remove relocations for section S->reloc starting at oldrelocoffset
+-   that are to the same place, retaining the last of them.  As side effect
+-   the relocations are sorted.  Possibly reduces the number of relocs.  */
+-ST_FUNC void squeeze_multi_relocs(Section *s, size_t oldrelocoffset)
+-{
+-    Section *sr = s->reloc;
+-    ElfW_Rel *r, *dest;
+-    ssize_t a;
+-    ElfW(Addr) addr;
+-
+-    if (oldrelocoffset + sizeof(*r) >= sr->data_offset)
+-      return;
+-    /* The relocs we're dealing with are the result of initializer parsing.
+-       So they will be mostly in order and there aren't many of them.
+-       Secondly we need a stable sort (which qsort isn't).  We use
+-       a simple insertion sort.  */
+-    for (a = oldrelocoffset + sizeof(*r); a < sr->data_offset; a += sizeof(*r)) {
+-	ssize_t i = a - sizeof(*r);
+-	addr = ((ElfW_Rel*)(sr->data + a))->r_offset;
+-	for (; i >= (ssize_t)oldrelocoffset &&
+-	       ((ElfW_Rel*)(sr->data + i))->r_offset > addr; i -= sizeof(*r)) {
+-	    ElfW_Rel tmp = *(ElfW_Rel*)(sr->data + a);
+-	    *(ElfW_Rel*)(sr->data + a) = *(ElfW_Rel*)(sr->data + i);
+-	    *(ElfW_Rel*)(sr->data + i) = tmp;
+-	}
+-    }
+-
+-    r = (ElfW_Rel*)(sr->data + oldrelocoffset);
+-    dest = r;
+-    for (; r < (ElfW_Rel*)(sr->data + sr->data_offset); r++) {
+-	if (dest->r_offset != r->r_offset)
+-	  dest++;
+-	*dest = *r;
+-    }
+-    sr->data_offset = (unsigned char*)dest - sr->data + sizeof(*r);
+-}
+-
+ /* put stab debug information */
+ 
+ ST_FUNC void put_stabs(TCCState *s1, const char *str, int type, int other, int desc,
+@@ -1223,6 +1186,11 @@ ST_FUNC void build_got_entries(TCCState
+ 	       probably created by tcc_add_symbol, and thus on 64-bit
+ 	       targets might be too far from application code.  */
+             if (gotplt_entry == AUTO_GOTPLT_ENTRY) {
++                /* SOS2 links the SDK at fixed addresses within branch
++                   range. An ARM static executable has no dynamic loader
++                   to populate a PLT for tcc_add_symbol's absolute calls. */
++                if (s1->static_link && sym->st_shndx == SHN_ABS)
++                    continue;
+                 if (sym->st_shndx == SHN_UNDEF) {
+                     ElfW(Sym) *esym;
+ 		    int dynindex;
+@@ -2292,6 +2260,10 @@ static int tcc_write_elf_file(TCCState *
+         return -1;
+     }
+     f = fdopen(fd, "wb");
++    if (!f) {
++        close(fd);
++        return -1;
++    }
+     if (s1->verbose)
+         printf("<- %s\n", filename);
+ 
+@@ -2304,9 +2276,11 @@ static int tcc_write_elf_file(TCCState *
+         tcc_output_elf(s1, f, phnum, phdr, file_offset, sec_order);
+     else
+         tcc_output_binary(s1, f, sec_order);
+-    fclose(f);
+-
+-    return 0;
++    if (ferror(f)) {
++        fclose(f);
++        return -1;
++    }
++    return fclose(f) ? -1 : 0;
+ }
+ 
+ #ifndef ELF_OBJ_ONLY
+@@ -2377,7 +2351,7 @@ static void create_arm_attribute_section
+         0x17, 0x03,                      // 'ABI_FP_number_model', 'IEEE 754'
+         0x18, 0x01,                      // 'ABI_align_needed', '8-byte'
+         0x19, 0x01,                      // 'ABI_align_preserved', '8-byte, except leaf SP'
+-        0x1a, 0x02,                      // 'ABI_enum_size', 'int'
++        0x1a, 0x01,                      // 'ABI_enum_size', 'small'
+         0x1c, 0x01,                      // 'ABI_VFP_args', 'VFP registers'
+         0x22, 0x01                       // 'CPU_unaligned_access', 'v6'
+     };
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -58,7 +58,7 @@ ST_DATA int nocode_wanted; /* no code ge
+ #define STATIC_DATA_WANTED (nocode_wanted & 0xC0000000) /* only static data output */
+ 
+ /* Automagical code suppression ----> */
+-#define CODE_OFF() (nocode_wanted |= 0x20000000)
++#define CODE_OFF() if (!nocode_wanted) (nocode_wanted |= 0x20000000)
+ #define CODE_ON() (nocode_wanted &= ~0x20000000)
+ 
+ /* Clear 'nocode_wanted' at label if it was used */
+@@ -219,7 +219,7 @@ static int parse_btype(CType *type, Attr
+ static CType *type_decl(CType *type, AttributeDef *ad, int *v, int td);
+ static void parse_expr_type(CType *type);
+ static void init_putv(CType *type, Section *sec, unsigned long c);
+-static void decl_initializer(CType *type, Section *sec, unsigned long c, int flags);
++static void decl_initializer(CType *type, Section *sec, unsigned long c, int flags, int al);
+ static void block(int is_expr);
+ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r, int has_init, int v, int scope);
+ static void decl(int l);
+@@ -828,6 +828,12 @@ ST_FUNC void tccgen_finish(TCCState *s1)
+     /* free sym_pools */
+     dynarray_reset(&sym_pools, &nb_sym_pools);
+     sym_free_first = NULL;
++    /* left over after an error */
++    global_label_stack = local_label_stack = NULL;
++    all_cleanups = pending_gotos = NULL;
++    cur_switch = NULL;
++    cur_scope = loop_scope = root_scope = NULL;
++    global_expr = in_sizeof = in_generic = 0;
+ }
+ 
+ /* ------------------------------------------------------------------------- */
+@@ -1184,9 +1190,12 @@ static void vcheck_cmp(void)
+        as their value might still be used for real.  All values
+        we push under nocode_wanted will eventually be popped
+        again, so that the VT_CMP/VT_JMP value will be in vtop
+-       when code is unsuppressed again. */
++       when code is unsuppressed again.
+ 
+-    if (vtop->r == VT_CMP && !nocode_wanted)
++       After a mere CODE_OFF() the jumps of the condition lead here,
++       and gv() switches code on again. */
++
++    if (vtop->r == VT_CMP && !(nocode_wanted & ~0x20000000))
+         gv(RC_INT);
+ }
+ 
+@@ -1353,7 +1362,9 @@ static void vset_VT_JMP(void)
+     if (vtop->jtrue || vtop->jfalse) {
+         /* we need to jump to 'mov $0,%R' or 'mov $1,%R' */
+         int inv = op & (op < 2); /* small optimization */
++        CType type = vtop->type;
+         vseti(VT_JMP+inv, gvtst(inv, 0));
++        vtop->type = type;
+     } else {
+         /* otherwise convert flags (rsp. 0/1) to register */
+         vtop->c.i = op;
+@@ -1414,6 +1425,7 @@ static void gen_test_zero(int op)
+             vtop->jtrue = j;
+             vtop->cmp_op ^= 1;
+         }
++        vtop->type.t = VT_INT;
+     } else {
+         vpushi(0);
+         gen_op(op);
+@@ -1814,7 +1826,7 @@ static int get_temp_local_var(int size,i
+ 		for(p=vstack;p<=vtop;p++) {
+ 			r=p->r&VT_VALMASK;
+ 			if(r==VT_LOCAL||r==VT_LLOCAL){
+-				if(p->c.i==temp_var->location){
++				if((unsigned)p->c.i-temp_var->location<(unsigned)temp_var->size){
+ 					free=0;
+ 					break;
+ 				}
+@@ -3480,7 +3492,7 @@ again:
+                 vtop->c.i = (vtop->c.ld != 0);
+             } else {
+                 if(sf)
+-                    vtop->c.i = vtop->c.ld;
++                    vtop->c.i = vtop->c.ld < 0 ? (int64_t)vtop->c.ld : (uint64_t)vtop->c.ld;
+                 else if (sbt_bt == VT_LLONG || (PTR_SIZE == 8 && sbt == VT_PTR))
+                     ;
+                 else if (sbt & VT_UNSIGNED)
+@@ -3571,7 +3583,7 @@ again:
+             if (ds <= ss)
+                 goto done;
+             /* ss <= 4 here */
+-            if (ds <= 4) {
++            if (ds <= 4 && !(sbt == VT_BYTE && dbt == (VT_SHORT | VT_UNSIGNED))) {
+                 gv(RC_INT);
+                 goto done; /* no 64bit envolved */
+             }
+@@ -4400,14 +4412,6 @@ static void struct_layout(CType *type, A
+                     c += align, bit_pos -= align * 8;
+                 offset = c;
+ 
+-		/* In PCC layout named bit-fields influence the alignment
+-		   of the containing struct using the base types alignment,
+-		   except for packed fields (which here have correct align).  */
+-		if (f->v & SYM_FIRST_ANOM
+-                    // && bit_size // ??? gcc on ARM/rpi does that
+-                    )
+-		    align = 1;
+-
+ 	    } else {
+ 		bt = f->type.t & VT_BTYPE;
+ 		if ((bit_pos + bit_size > size * 8)
+@@ -4437,6 +4441,25 @@ static void struct_layout(CType *type, A
+ 		        | (bit_pos << VT_STRUCT_SHIFT);
+ 	    bit_pos += bit_size;
+ 	}
++        if (bit_size >= 0) {
++            if (!(f->v & SYM_FIRST_ANOM)) {
++                /* One that fills its type is a plain member, unless it
++                   begins inside of a byte.  */
++                if (bit_size == type_size(&f->type, &a) * 8
++                    && (BIT_POS(f->type.t) & 7) == 0) {
++                    offset += BIT_POS(f->type.t) >> 3;
++                    f->type.t &= ~VT_STRUCT_MASK;
++                }
++#if !defined TCC_TARGET_ARM && !defined TCC_TARGET_ARM64
++            } else if (pcc) {
++                /* In PCC layout named bit-fields influence the alignment
++                   of the containing struct using the base types alignment,
++                   except for packed fields (which here have correct align).
++                   On ARM, those without a name do so as well.  */
++                align = 1;
++#endif
++            }
++        }
+ 	if (align > maxalign)
+ 	    maxalign = align;
+ 
+@@ -4633,6 +4656,19 @@ do_decl:
+                 t.t |= VT_UNSIGNED;
+             } else if (pl != (int)pl || nl != (int)nl)
+                 t.t = (LONG_SIZE==8 ? VT_LLONG|VT_LONG : VT_LLONG);
++#ifdef TCC_TARGET_ARM
++            /* The SOS2 ARM EABI SDK uses the smallest fitting enum type. */
++            if (nl >= 0) {
++                if (pl <= 255)
++                    t.t = VT_BYTE | VT_UNSIGNED;
++                else if (pl <= 65535)
++                    t.t = VT_SHORT | VT_UNSIGNED;
++            } else if (nl >= -128 && pl <= 127) {
++                t.t = VT_BYTE;
++            } else if (nl >= -32768 && pl <= 32767) {
++                t.t = VT_SHORT;
++            }
++#endif
+             s->type.t = type->t = t.t | VT_ENUM;
+             s->c = 0;
+             /* set type for enum members */
+@@ -4652,7 +4688,10 @@ do_decl:
+             c = 0;
+             flexible = 0;
+             while (tok != '}') {
+-                if (!parse_btype(&btype, &ad1)) {
++                in_generic++; /* here, too, a type before ':' is not a label */
++                bt = parse_btype(&btype, &ad1);
++                in_generic--;
++                if (!bt) {
+ 		    skip(';');
+ 		    continue;
+ 		}
+@@ -4715,16 +4754,10 @@ do_decl:
+                         if (bit_size > bsize) {
+                             tcc_error("width of '%s' exceeds its type",
+                                   get_tok_str(v, NULL));
+-                        } else if (bit_size == bsize
+-                                    && !ad.a.packed && !ad1.a.packed) {
+-                            /* no need for bit fields */
+-                            ;
+-                        } else if (bit_size == 64) {
+-                            tcc_error("field width 64 not implemented");
+                         } else {
+                             type1.t = (type1.t & ~VT_STRUCT_MASK)
+                                 | VT_BITFIELD
+-                                | (bit_size << (VT_STRUCT_SHIFT + 6));
++                                | ((unsigned)bit_size << (VT_STRUCT_SHIFT + 6));
+                         }
+                     }
+                     if (v != 0 || (type1.t & VT_BTYPE) == VT_STRUCT) {
+@@ -5177,8 +5210,9 @@ static int post_type(CType *type, Attrib
+ 		/* VLAs (which can only happen with local_stack && !VT_STATIC)
+ 		   length must always be evaluated, even under nocode_wanted,
+ 		   so that its size slot is initialized (e.g. under sizeof
+-		   or typeof).  */
+-		nocode_wanted = 0;
++		   or typeof), but only once.  */
++		if (!(nocode_wanted & TYPE_ONLY))
++		    nocode_wanted = 0;
+ 		gexpr();
+ 	    }
+             if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST) {
+@@ -5447,6 +5481,8 @@ static void parse_builtin_params(int nc,
+         nocode_wanted--;
+ }
+ 
++extern void shell_tcc_line(void *, const char *, const char *, int, int);
++
+ ST_FUNC void unary(void)
+ {
+     int n, t, align, size, r, sizeof_caller;
+@@ -5455,6 +5491,8 @@ ST_FUNC void unary(void)
+     AttributeDef ad;
+ 
+     /* generate line number info */
++    if (!nocode_wanted && cur_text_section == text_section && file && *funcname)
++        shell_tcc_line(tcc_state->error_opaque, file->filename, funcname, file->line_num, ind);
+     if (tcc_state->do_debug)
+         tcc_debug_line(tcc_state);
+ 
+@@ -6168,6 +6206,7 @@ special_math_val:
+                        space.  Assume register size is power of 2.  */
+                     if (regsize > align)
+                       align = regsize;
++                    size = (size + regsize - 1) & -regsize;
+                     loc = (loc - size) & -align;
+                     addr = loc;
+                     offset = 0;
+@@ -6408,6 +6447,7 @@ static void expr_landor(int op)
+         nocode_wanted -= f;
+     } else {
+         gvtst_set(i, t);
++        vtop->type.t = VT_INT;
+     }
+ }
+ 
+@@ -6426,7 +6466,6 @@ static void expr_cond(void)
+     int tt, u, r1, r2, rc, t1, t2, islv, c, g;
+     SValue sv;
+     CType type;
+-    int ncw_prev;
+ 
+     expr_lor();
+     if (tok == '?') {
+@@ -6449,16 +6488,17 @@ static void expr_cond(void)
+             tt = gvtst(0, 0);
+         }
+ 
+-        ncw_prev = nocode_wanted;
+         if (c == 0)
+           nocode_wanted++;
+         if (!g)
+           gexpr();
+ 
+         if (c < 0 && vtop->r == VT_CMP) {
++            type = vtop->type;
+             t1 = gvtst(0, 0);
+             vpushi(0);
+             gvtst_set(0, t1);
++            vtop->type = type;
+             gv(RC_INT);
+         }
+ 
+@@ -6475,13 +6515,15 @@ static void expr_cond(void)
+         } else
+           u = 0;
+ 
+-        nocode_wanted = ncw_prev;
++        if (c == 0)
++          nocode_wanted--;
+         if (c == 1)
+           nocode_wanted++;
+         skip(':');
+         expr_cond();
+ 
+         if (c < 0 && is_cond_bool(vtop) && is_cond_bool(&sv)) {
++            combine_types(&type, &sv, vtop, '?');
+             if (sv.r == VT_CMP) {
+                 t1 = sv.jtrue;
+                 t2 = u;
+@@ -6493,7 +6535,7 @@ static void expr_cond(void)
+             }
+             gvtst_set(0, t1);
+             gvtst_set(1, t2);
+-            nocode_wanted = ncw_prev;
++            vtop->type = type;
+             //  tcc_warning("two conditions expr_cond");
+             return;
+         }
+@@ -6531,7 +6573,8 @@ static void expr_cond(void)
+             tt = gjmp(0);
+         }
+         gsym(u);
+-        nocode_wanted = ncw_prev;
++        if (c == 1)
++          nocode_wanted--;
+ 
+         /* this is horrible, but we must also convert first
+            operand */
+@@ -6706,13 +6749,30 @@ static void check_func_return(void)
+ /* ------------------------------------------------------------------------- */
+ /* switch/case */
+ 
+-static int case_cmp(const void *pa, const void *pb)
++/* compare two case values in the type of the switch value */
++static int case_cmp(int64_t a, int64_t b)
+ {
+-    int64_t a = (*(struct case_t**) pa)->v1;
+-    int64_t b = (*(struct case_t**) pb)->v1;
++    if (cur_switch->sv.type.t & VT_UNSIGNED)
++        return (uint64_t)a < (uint64_t)b ? -1 : (uint64_t)a > (uint64_t)b;
+     return a < b ? -1 : a > b;
+ }
+ 
++static int case_cmp_qs(const void *pa, const void *pb)
++{
++    return case_cmp((*(struct case_t**) pa)->v1, (*(struct case_t**) pb)->v1);
++}
++
++/* parse a case value and convert it to the type of the switch value */
++static int64_t case_value(void)
++{
++    int64_t v = expr_const64();
++    int t = cur_switch->sv.type.t;
++
++    if ((t & VT_BTYPE) == VT_LLONG)
++        return v;
++    return t & VT_UNSIGNED ? (int64_t)(uint32_t)v : (int64_t)(int32_t)v;
++}
++
+ static void gtst_addr(int t, int a)
+ {
+     gsym_addr(gvtst(0, t), a);
+@@ -7109,6 +7169,9 @@ again:
+         skip('(');
+         gexpr();
+         skip(')');
++        /* adding zero promotes it */
++        vpushi(0);
++        gen_op('+');
+         sw->sv = *vtop--; /* save switch value */
+ 
+         a = 0;
+@@ -7118,16 +7181,12 @@ again:
+         /* case lookup */
+         gsym(b);
+ 
+-        qsort(sw->p, sw->n, sizeof(void*), case_cmp);
++        qsort(sw->p, sw->n, sizeof(void*), case_cmp_qs);
+         for (b = 1; b < sw->n; b++)
+-            if (sw->p[b - 1]->v2 >= sw->p[b]->v1)
++            if (case_cmp(sw->p[b - 1]->v2, sw->p[b]->v1) >= 0)
+                 tcc_error("duplicate case value");
+ 
+-        /* Our switch table sorting is signed, so the compared
+-           value needs to be as well when it's 64bit.  */
+         vpushv(&sw->sv);
+-        if ((vtop->type.t & VT_BTYPE) == VT_LLONG)
+-            vtop->type.t &= ~VT_UNSIGNED;
+         gv(RC_INT);
+         d = 0, gcase(sw->p, sw->n, &d);
+         vpop();
+@@ -7146,15 +7205,17 @@ again:
+         struct case_t *cr = tcc_malloc(sizeof(struct case_t));
+         if (!cur_switch)
+             expect("switch");
+-        cr->v1 = cr->v2 = expr_const64();
++        cr->v1 = cr->v2 = case_value();
+         if (gnu_ext && tok == TOK_DOTS) {
+             next();
+-            cr->v2 = expr_const64();
+-            if (cr->v2 < cr->v1)
+-                tcc_warning("empty case range");
++            cr->v2 = case_value();
+         }
+         cr->sym = gind();
+-        dynarray_add(&cur_switch->p, &cur_switch->n, cr);
++        if (case_cmp(cr->v2, cr->v1) < 0) {
++            tcc_warning("empty case range");
++            tcc_free(cr);
++        } else
++            dynarray_add(&cur_switch->p, &cur_switch->n, cr);
+         skip(':');
+         is_expr = 0;
+         goto block_after_label;
+@@ -7214,6 +7275,8 @@ again:
+         if (tok == ':' && t >= TOK_UIDENT) {
+             /* label case */
+ 	    next();
++            if (nocode_wanted & TYPE_ONLY)
++                goto block_after_label;
+             s = label_find(t);
+             if (s) {
+                 if (s->r == LABEL_DEFINED)
+@@ -7345,9 +7408,86 @@ static void init_putz(Section *sec, unsi
+     }
+ }
+ 
++/* what is static at 'c' gets another value: forget the one that is there,
++   also its relocations */
++static void init_clear(Section *sec, unsigned long c, int size)
++{
++    ElfW_Rel *rel, *to;
++    size_t n;
++
++    if (!sec || NODATA_WANTED || size <= 0)
++        return;
++    memset(sec->data + c, 0, size);
++    if (!sec->reloc)
++        return;
++    to = rel = (ElfW_Rel*)sec->reloc->data;
++    for (n = sec->reloc->data_offset / sizeof(*rel); n; n--, rel++)
++        if (rel->r_offset < c || rel->r_offset >= c + size)
++            *to++ = *rel;
++    sec->reloc->data_offset = (unsigned char*)to - sec->reloc->data;
++}
++
++/* Copy static data with its relocations to 'n' places, the first one at 'c'.
++   The search for relocations starts with the newest and ends at the first
++   that is for a place before 'from'. */
++static void init_copy(Section *sec, unsigned long c, int n, int size,
++                      Section *ssec, unsigned long src, unsigned long from)
++{
++    ElfW_Rel rel;
++    size_t k;
++    int i;
++
++    section_reserve(sec, c + n * size);
++    for (i = 0; i < n; i++)
++        memmove(sec->data + c + i * size, ssec->data + src, size);
++    if (!ssec->reloc)
++        return;
++    for (k = ssec->reloc->data_offset / sizeof(rel); k--; ) {
++        rel = ((ElfW_Rel*)ssec->reloc->data)[k];
++        if (rel.r_offset < from)
++            break;
++        for (i = 0; i < n && rel.r_offset - src < size; i++)
++            put_elf_reloca(symtab_section, sec,
++                           c + i * size + rel.r_offset - src,
++                           ELFW(R_TYPE)(rel.r_info), ELFW(R_SYM)(rel.r_info),
++#if PTR_SIZE == 8
++                           rel.r_addend
++#else
++                           0
++#endif
++                           );
++    }
++}
++
+ #define DIF_FIRST     1
+ #define DIF_SIZE_ONLY 2
+ #define DIF_HAVE_ELEM 4
++#define DIF_DESIG     8
++
++/* the first member from 'f' on that takes a value: no unnamed bit-field */
++static Sym *init_field(Sym *f)
++{
++    while (f && (f->v & SYM_FIRST_ANOM) && (f->type.t & VT_BITFIELD))
++        f = f->next;
++    return f;
++}
++
++/* Does a designator come next? The old GNU style 'name:' becomes '.name'. */
++static int is_designator(void)
++{
++    int l;
++
++    if (gnu_ext && tok >= TOK_UIDENT) {
++        l = tok, next();
++        if (tok == ':') {
++            next();
++            unget_tok(l);
++            l = '.';
++        }
++        unget_tok(l);
++    }
++    return tok == '.' || tok == '[';
++}
+ 
+ /* t is the array or struct type. c is the array or struct
+    address. cur_field is the pointer to the current
+@@ -7358,25 +7498,15 @@ static void init_putz(Section *sec, unsi
+ static int decl_designator(CType *type, Section *sec, unsigned long c,
+                            Sym **cur_field, int flags, int al)
+ {
+-    Sym *s, *f;
+-    int index, index_last, align, l, nb_elems, elem_size;
++    Sym *f;
++    int index, index_last, align, nb_elems, elem_size, word, used, ofs;
+     unsigned long corig = c;
+ 
+     elem_size = 0;
+     nb_elems = 1;
+ 
+-    if (flags & DIF_HAVE_ELEM)
+-        goto no_designator;
+-
+-    if (gnu_ext && tok >= TOK_UIDENT) {
+-        l = tok, next();
+-        if (tok == ':')
+-            goto struct_field;
+-        unget_tok(l);
+-    }
+-
+-    /* NOTE: we only support ranges for last designator */
+-    while (nb_elems == 1 && (tok == '[' || tok == '.')) {
++    if (!(flags & DIF_HAVE_ELEM) && is_designator()) {
++        flags &= ~DIF_DESIG;
+         if (tok == '[') {
+             if (!(type->t & VT_ARRAY))
+                 expect("array type");
+@@ -7387,93 +7517,105 @@ static int decl_designator(CType *type,
+                 index_last = expr_const();
+             }
+             skip(']');
+-            s = type->ref;
+-	    if (index < 0 || (s->c >= 0 && index_last >= s->c) ||
++	    if (index < 0 || (type->ref->c >= 0 && index_last >= type->ref->c) ||
+ 		index_last < index)
+ 	        tcc_error("invalid index");
+-            if (cur_field)
+-		(*cur_field)->c = index_last;
+-            type = pointed_type(type);
+-            elem_size = type_size(type, &align);
+-            c += index * elem_size;
++            (*cur_field)->c = index;
+             nb_elems = index_last - index + 1;
+         } else {
+-            int cumofs;
+-            next();
+-            l = tok;
+-        struct_field:
+-            next();
+             if ((type->t & VT_BTYPE) != VT_STRUCT)
+                 expect("struct/union type");
+-            cumofs = 0;
+-	    f = find_field(type, l, &cumofs);
++            next();
++            /* the name may belong to an anonymous struct or union */
++            for (f = type->ref->next, ofs = 0; f; f = f->next)
++                if (f->v == (tok | SYM_FIELD) ||
++                    ((f->type.t & VT_BTYPE) == VT_STRUCT &&
++                     (f->v & ~SYM_FIELD) >= SYM_FIRST_ANOM &&
++                     find_field(&f->type, tok, &ofs)))
++                    break;
+             if (!f)
+                 expect("field");
+-            if (cur_field)
+-                *cur_field = f;
+-	    type = &f->type;
+-            c += cumofs + f->c;
++            *cur_field = f;
++            if (f->v == (tok | SYM_FIELD))
++                next();
++            else
++                unget_tok('.');
+         }
+-        cur_field = NULL;
+-    }
+-    if (!cur_field) {
+-        if (tok == '=') {
++        if (tok == '.' || tok == '[') {
++            /* What follows is for the element: it is entered like one
++               without braces, so that later values go on in there.
++               NOTE: we only support ranges for last designator */
++            if (nb_elems > 1)
++                expect("'='");
++            flags |= DIF_DESIG;
++        } else if (tok == '=') {
+             next();
+         } else if (!gnu_ext) {
+ 	    expect("=");
+         }
+-    } else {
+-    no_designator:
+-        if (type->t & VT_ARRAY) {
+-	    index = (*cur_field)->c;
+-	    if (type->ref->c >= 0 && index >= type->ref->c)
+-	        tcc_error("index too large");
+-            type = pointed_type(type);
+-            c += index * type_size(type, &align);
+-        } else {
+-            f = *cur_field;
+-	    while (f && (f->v & SYM_FIRST_ANOM) && (f->type.t & VT_BITFIELD))
+-	        *cur_field = f = f->next;
+-            if (!f)
+-                tcc_error("too many field init");
+-	    type = &f->type;
+-            c += f->c;
+-        }
+     }
++    if (type->t & VT_ARRAY) {
++	index = (*cur_field)->c;
++	if (type->ref->c >= 0 && index >= type->ref->c)
++	    tcc_error("index too large");
++        (*cur_field)->c += nb_elems - 1;
++        type = pointed_type(type);
++        elem_size = type_size(type, &align);
++        c += index * elem_size;
++    } else {
++        *cur_field = f = init_field(*cur_field);
++        if (!f)
++            tcc_error("too many field init");
++	type = &f->type;
++        c += f->c;
++    }
++    if ((flags & DIF_DESIG) && !(type->t & VT_ARRAY) &&
++        (type->t & VT_BTYPE) != VT_STRUCT)
++        expect(tok == '[' ? "array type" : "struct/union type");
++    /* storing a bit-field sets nothing but its bits: what else is in
++       its word, bits or whole members, is a hole as well */
++    word = 0;
++    if (type->t & VT_BITFIELD)
++        word = type->ref->auxtype == -1 ? type_size(type, &align)
++             : (BIT_POS(type->t) + BIT_SIZE(type->t) + 7) >> 3;
+     /* must put zero in holes (note that doing it that way
+        ensures that it even works with designators) */
+-    if (!(flags & DIF_SIZE_ONLY) && c - corig > al)
+-	init_putz(sec, corig + al, c - corig - al);
+-    decl_initializer(type, sec, c, flags & ~DIF_FIRST);
++    if (!(flags & DIF_SIZE_ONLY) && c + word - corig > al)
++	init_putz(sec, corig + al, c + word - corig - al);
++    /* what earlier values have filled of it; a bit-field shares its place */
++    used = word || (flags & DIF_SIZE_ONLY) ? 0 : al - (int)(c - corig);
++    decl_initializer(type, sec, c, flags & ~DIF_FIRST, used > 0 ? used : 0);
+ 
+     /* XXX: make it more general */
+     if (!(flags & DIF_SIZE_ONLY) && nb_elems > 1) {
+-        unsigned long c_end;
+-        uint8_t *src, *dst;
++        CType dtype = *type;
++        Sym row;
+         int i;
+ 
+         if (!sec) {
+-	    vset(type, VT_LOCAL|VT_LVAL, c);
++            dtype.t &= ~VT_CONSTANT;
++            if (type->t & VT_ARRAY) {
++                /* a row is copied like a struct of that size */
++                memset(&row, 0, sizeof row);
++                row.c = elem_size, row.r = align;
++                dtype.t = VT_STRUCT, dtype.ref = &row;
++            }
++	    vset(&dtype, VT_LOCAL|VT_LVAL, c);
+ 	    for (i = 1; i < nb_elems; i++) {
+-		vset(type, VT_LOCAL|VT_LVAL, c + elem_size * i);
++		vset(&dtype, VT_LOCAL|VT_LVAL, c + elem_size * i);
+ 		vswap();
+ 		vstore();
+ 	    }
+ 	    vpop();
+         } else if (!NODATA_WANTED) {
+-	    c_end = c + nb_elems * elem_size;
+-	    if (c_end > sec->data_allocated)
+-	        section_realloc(sec, c_end);
+-	    src = sec->data + c;
+-	    dst = src;
+-	    for(i = 1; i < nb_elems; i++) {
+-		dst += elem_size;
+-		memcpy(dst, src, elem_size);
+-	    }
++            if (used > elem_size)
++                init_clear(sec, c + elem_size, (nb_elems - 1) * elem_size);
++            init_copy(sec, c + elem_size, nb_elems - 1, elem_size,
++                      sec, c, used > 0 ? 0 : c);
+ 	}
+     }
+-    c += nb_elems * type_size(type, &align);
+-    if (c - corig > al)
++    c += word ? word : nb_elems * type_size(type, &align);
++    if ((int)(c - corig) > al)
+       al = c - corig;
+     return al;
+ }
+@@ -7528,43 +7670,9 @@ static void init_putv(CType *type, Secti
+ 	       will ever use compound literals with scalar type.  */
+ 	    (vtop->type.t & VT_BTYPE) != VT_PTR) {
+ 	    /* These come from compound literals, memcpy stuff over.  */
+-	    Section *ssec;
+-	    ElfSym *esym;
+-	    ElfW_Rel *rel;
+-	    esym = elfsym(vtop->sym);
+-	    ssec = tcc_state->sections[esym->st_shndx];
+-	    memmove (ptr, ssec->data + esym->st_value + (int)vtop->c.i, size);
+-	    if (ssec->reloc) {
+-		/* We need to copy over all memory contents, and that
+-		   includes relocations.  Use the fact that relocs are
+-		   created it order, so look from the end of relocs
+-		   until we hit one before the copied region.  */
+-		int num_relocs = ssec->reloc->data_offset / sizeof(*rel);
+-		rel = (ElfW_Rel*)(ssec->reloc->data + ssec->reloc->data_offset);
+-		while (num_relocs--) {
+-		    rel--;
+-		    if (rel->r_offset >= esym->st_value + size)
+-		      continue;
+-		    if (rel->r_offset < esym->st_value)
+-		      break;
+-		    /* Note: if the same fields are initialized multiple
+-		       times (possible with designators) then we possibly
+-		       add multiple relocations for the same offset here.
+-		       That would lead to wrong code, the last reloc needs
+-		       to win.  We clean this up later after the whole
+-		       initializer is parsed.  */
+-		    put_elf_reloca(symtab_section, sec,
+-				   c + rel->r_offset - esym->st_value,
+-				   ELFW(R_TYPE)(rel->r_info),
+-				   ELFW(R_SYM)(rel->r_info),
+-#if PTR_SIZE == 8
+-				   rel->r_addend
+-#else
+-				   0
+-#endif
+-				  );
+-		}
+-	    }
++	    ElfSym *esym = elfsym(vtop->sym);
++	    init_copy(sec, c, 1, size, tcc_state->sections[esym->st_shndx],
++	              esym->st_value + (int)vtop->c.i, esym->st_value);
+ 	} else {
+             if (type->t & VT_BITFIELD) {
+                 int bit_pos, bit_size, bits, n;
+@@ -7596,10 +7704,10 @@ static void init_putv(CType *type, Secti
+ 		*(short *)ptr |= vtop->c.i;
+ 		break;
+ 	    case VT_FLOAT:
+-		*(float*)ptr = vtop->c.f;
++		memcpy(ptr, &vtop->c.f, sizeof(float));
+ 		break;
+ 	    case VT_DOUBLE:
+-		*(double *)ptr = vtop->c.d;
++		memcpy(ptr, &vtop->c.d, sizeof(double));
+ 		break;
+ 	    case VT_LDOUBLE:
+ #if defined TCC_IS_NATIVE_387
+@@ -7614,7 +7722,7 @@ static void init_putv(CType *type, Secti
+                 else
+ #endif
+                 if (sizeof(long double) == LDOUBLE_SIZE)
+-		    *(long double*)ptr = vtop->c.ld;
++		    memcpy(ptr, &vtop->c.ld, sizeof(long double));
+                 else if (sizeof(double) == LDOUBLE_SIZE)
+ 		    *(double *)ptr = (double)vtop->c.ld;
+                 else
+@@ -7622,7 +7730,7 @@ static void init_putv(CType *type, Secti
+ 		break;
+ #if PTR_SIZE != 8
+ 	    case VT_LLONG:
+-		*(long long *)ptr |= vtop->c.i;
++		write64le(ptr, read64le(ptr) | vtop->c.i);
+ 		break;
+ #else
+ 	    case VT_LLONG:
+@@ -7672,9 +7780,11 @@ static void init_putv(CType *type, Secti
+    object in section 'sec'. If 'sec' is NULL, it means stack based
+    allocation. 'flags & DIF_FIRST' is true if array '{' must be read (multi
+    dimension implicit array init handling). 'flags & DIF_SIZE_ONLY' is true if
+-   size only evaluation is wanted (only for arrays). */
++   size only evaluation is wanted (only for arrays). 'flags & DIF_DESIG' is
++   true if a designator goes on in the object. 'al' is the length that earlier
++   values have filled: without braces, only what gets a new one changes. */
+ static void decl_initializer(CType *type, Section *sec, unsigned long c, 
+-                             int flags)
++                             int flags, int al)
+ {
+     int len, n, no_oblock, i;
+     int size1, align1;
+@@ -7682,23 +7792,35 @@ static void decl_initializer(CType *type
+     Sym indexsym;
+     CType *t1;
+ 
+-    if (!(flags & DIF_HAVE_ELEM) && tok != '{' &&
++    if (!(flags & (DIF_HAVE_ELEM | DIF_DESIG)) && tok != '{' &&
+ 	/* In case of strings we have special handling for arrays, so
+ 	   don't consume them as initializer value (which would commit them
+ 	   to some anonymous symbol).  */
+ 	tok != TOK_LSTR && tok != TOK_STR &&
+-	!(flags & DIF_SIZE_ONLY)) {
++	/* For the size, the type of a value tells whether it is a whole
++	   struct or only the first member of one.  */
++	(!(flags & DIF_SIZE_ONLY) || (type->t & VT_BTYPE) == VT_STRUCT)) {
+ 	parse_init_elem(!sec ? EXPR_ANY : EXPR_CONST);
+         flags |= DIF_HAVE_ELEM;
+     }
+ 
++    if (al && tok == '{') {
++        init_clear(sec, c, type_size(type, &align1));
++        al = 0;
++    }
++
+     if ((flags & DIF_HAVE_ELEM) &&
+ 	!(type->t & VT_ARRAY) &&
+ 	/* Use i_c_parameter_t, to strip toplevel qualifiers.
+ 	   The source type might have VT_CONSTANT set, which is
+ 	   of course assignable to non-const elements.  */
+ 	is_compatible_unqualified_types(type, &vtop->type)) {
+-        init_putv(type, sec, c);
++        if (al)
++            init_clear(sec, c, type_size(type, &align1));
++        if (flags & DIF_SIZE_ONLY)
++            vpop();
++        else
++            init_putv(type, sec, c);
+     } else if (type->t & VT_ARRAY) {
+         s = type->ref;
+         n = s->c;
+@@ -7754,6 +7876,8 @@ static void decl_initializer(CType *type
+             if (n >= 0 && len > n)
+               nb = n;
+             if (!(flags & DIF_SIZE_ONLY)) {
++                if (al)
++                    init_clear(sec, c, n * size1);
+                 if (sec && !NODATA_WANTED &&
+                     (c + nb > sec->data_allocated))
+                   nb = sec->data_allocated - c;
+@@ -7791,22 +7915,21 @@ static void decl_initializer(CType *type
+ 	    f = &indexsym;
+ 
+           do_init_list:
+-	    len = 0;
++            if (no_oblock && (flags & DIF_FIRST))
++                skip('{'); /* a string, but not one for this type */
++	    len = no_oblock ? al : 0;
+ 	    while (tok != '}' || (flags & DIF_HAVE_ELEM)) {
+ 		len = decl_designator(type, sec, c, &f, flags, len);
+-		flags &= ~DIF_HAVE_ELEM;
++		flags &= ~(DIF_HAVE_ELEM | DIF_DESIG);
+ 		if (type->t & VT_ARRAY) {
+ 		    ++indexsym.c;
+-		    /* special test for multi dimensional arrays (may not
+-		       be strictly correct if designators are used at the
+-		       same time) */
+-		    if (no_oblock && len >= n*size1)
++		    if (no_oblock && n >= 0 && indexsym.c >= n)
+ 		        break;
+ 		} else {
+ 		    if (s->type.t == VT_UNION)
+ 		        f = NULL;
+ 		    else
+-		        f = f->next;
++		        f = init_field(f->next);
+ 		    if (no_oblock && f == NULL)
+ 		        break;
+ 		}
+@@ -7814,6 +7937,11 @@ static void decl_initializer(CType *type
+ 		if (tok == '}')
+ 		    break;
+ 		skip(',');
++		/* a designator is for the object that has the braces */
++		if (no_oblock && is_designator()) {
++		    unget_tok(',');
++		    break;
++		}
+ 	    }
+         }
+         /* put zeros at the end */
+@@ -7821,9 +7949,16 @@ static void decl_initializer(CType *type
+ 	    init_putz(sec, c + len, n*size1 - len);
+         if (!no_oblock)
+             skip('}');
+-        /* patch type size if needed, which happens only for array types */
+-        if (n < 0)
+-            s->c = size1 == 1 ? len : ((len + size1 - 1)/size1);
++        /* patch type size if needed, which happens only for array types.
++           A flexible array member can get more values later: it stays open,
++           and c is -1 - the size that it needs so far. */
++        if (n < 0) {
++            i = size1 == 1 ? len : ((len + size1 - 1)/size1);
++            if (flags & DIF_FIRST)
++                s->c = i;
++            else if (-1 - i < n)
++                s->c = -1 - i;
++        }
+     } else if ((type->t & VT_BTYPE) == VT_STRUCT) {
+ 	size1 = 1;
+         no_oblock = 1;
+@@ -7839,7 +7974,7 @@ static void decl_initializer(CType *type
+         if (flags & DIF_HAVE_ELEM)
+           skip(';');
+         next();
+-        decl_initializer(type, sec, c, flags & ~DIF_HAVE_ELEM);
++        decl_initializer(type, sec, c, flags & ~DIF_HAVE_ELEM, al);
+         skip('}');
+     } else if ((flags & DIF_SIZE_ONLY)) {
+ 	/* If we supported only ISO C we wouldn't have to accept calling
+@@ -7849,7 +7984,10 @@ static void decl_initializer(CType *type
+ 	   But GNU C supports it, so we need to recurse even into
+ 	   subfields of structs and arrays when DIF_SIZE_ONLY is set.  */
+         /* just skip expression */
+-        skip_or_save_block(NULL);
++        if (flags & DIF_HAVE_ELEM)
++            vpop();
++        else
++            skip_or_save_block(NULL);
+     } else {
+ 	if (!(flags & DIF_HAVE_ELEM)) {
+ 	    /* This should happen only when we haven't parsed
+@@ -7859,6 +7997,8 @@ static void decl_initializer(CType *type
+ 	      expect("string constant");
+ 	    parse_init_elem(!sec ? EXPR_ANY : EXPR_CONST);
+ 	}
++        if (al)
++            init_clear(sec, c, type_size(type, &align1));
+         init_putv(type, sec, c);
+     }
+ }
+@@ -7907,6 +8047,9 @@ static void decl_initializer_alloc(CType
+        literals). It also simplifies local
+        initializers handling */
+     if (size < 0 || (flexible_array && has_init)) {
++        Sym **ps = local_stack ? &local_stack : &global_stack, *names = *ps, *s;
++        int i = nocode_wanted;
++
+         if (!has_init) 
+             tcc_error("unknown type size");
+         /* get all init string */
+@@ -7924,10 +8067,17 @@ static void decl_initializer_alloc(CType
+         }
+         unget_tok(0);
+ 
+-        /* compute size */
++        /* compute size, where a section only tells that values are constant */
+         begin_macro(init_str, 1);
+         next();
+-        decl_initializer(type, NULL, 0, DIF_FIRST | DIF_SIZE_ONLY);
++        nocode_wanted = (i & unevalmask) | TYPE_ONLY;
++        /* the values may refer to the object itself */
++        if (v && !((s = sym_find(v)) && s->sym_scope == local_scope))
++            sym_push(v, type, (r & VT_VALMASK) == VT_LOCAL ? r : r | VT_SYM, 0);
++        decl_initializer(type, (r & VT_VALMASK) == VT_LOCAL ? NULL : data_section,
++                         0, DIF_FIRST | DIF_SIZE_ONLY, 0);
++        nocode_wanted = i;
++        sym_pop(ps, names, 1); /* this name and those in values come again */
+         /* prepare second initializer parsing */
+         macro_ptr = init_str->str;
+         next();
+@@ -7939,10 +8089,11 @@ static void decl_initializer_alloc(CType
+     }
+     /* If there's a flex member and it was used in the initializer
+        adjust size.  */
+-    if (flexible_array &&
+-	flexible_array->type.ref->c > 0)
++    if (flexible_array && has_init) {
++        flexible_array->type.ref->c = -1 - flexible_array->type.ref->c;
+         size += flexible_array->type.ref->c
+ 	        * pointed_size(&flexible_array->type);
++    }
+     /* take into account specified alignment if bigger */
+     if (ad->a.aligned) {
+ 	int speca = 1 << (ad->a.aligned - 1);
+@@ -8081,12 +8232,7 @@ static void decl_initializer_alloc(CType
+         cur_scope->vla.loc = addr;
+         cur_scope->vla.num++;
+     } else if (has_init) {
+-	size_t oldreloc_offset = 0;
+-	if (sec && sec->reloc)
+-	  oldreloc_offset = sec->reloc->data_offset;
+-        decl_initializer(type, sec, addr, DIF_FIRST);
+-	if (sec && sec->reloc)
+-	  squeeze_multi_relocs(sec, oldreloc_offset);
++        decl_initializer(type, sec, addr, DIF_FIRST, 0);
+         /* patch flexible array member size back to -1, */
+         /* for possible subsequent similar declarations */
+         if (flexible_array)
+@@ -8103,6 +8249,51 @@ static void decl_initializer_alloc(CType
+     nocode_wanted = saved_nocode_wanted;
+ }
+ 
++/* An old-style function gets its parameters in the types of an earlier
++   prototype or, without one, a float as double. Where that is not the type
++   it declares, keep the declared one in r. */
++static void old_func_params(Sym *func, Sym *proto)
++{
++    Sym *s;
++    int t;
++
++    if (proto)
++        proto = (proto->type.t & VT_BTYPE) == VT_FUNC ? proto->type.ref : NULL;
++    if (proto && proto->f.func_type == FUNC_OLD)
++        proto = NULL;
++    if (proto && func->next)
++        func->f.func_type = proto->f.func_type;
++    for (s = func->next; s; s = s->next) {
++        if (proto)
++            proto = proto->next;
++        t = s->type.t & VT_BTYPE;
++        t = t == VT_FLOAT ? VT_DOUBLE :
++            t == VT_BYTE || t == VT_SHORT || t == VT_BOOL ? VT_INT : 0;
++        if (t && (proto ? (proto->type.t & VT_BTYPE) == t : t == VT_DOUBLE)) {
++            s->r = s->type.t;
++            s->type.t = t;
++        }
++    }
++}
++
++/* convert the parameters that came in another type than the declared one */
++static void gen_old_func_params(Sym *func)
++{
++    Sym *s, *p;
++
++    for (s = func->next; s; s = s->next) {
++        if (!s->r)
++            continue;
++        p = sym_find(s->v & ~SYM_FIELD);
++        vset(&p->type, p->r, p->c);
++        p->type.t = s->r;
++        vset(&p->type, p->r, p->c);
++        vswap();
++        vstore();
++        vpop();
++    }
++}
++
+ /* parse a function defined by symbol 'sym' and generate its code in
+    'cur_text_section' */
+ static void gen_function(Sym *sym)
+@@ -8144,12 +8335,15 @@ static void gen_function(Sym *sym)
+     local_scope = 0;
+     rsym = 0;
+     clear_temp_local_var_list();
++    gen_old_func_params(sym->type.ref);
+     block(0);
+     gsym(rsym);
+     nocode_wanted = 0;
+     /* reset local stack */
+     pop_local_syms(&local_stack, NULL, 0, func_var);
+     gfunc_epilog();
++    if (cur_text_section == text_section)
++        shell_tcc_line(tcc_state->error_opaque, "", "", 0, ind);
+     cur_text_section->data_offset = ind;
+     local_scope = 0;
+     label_pop(&global_label_stack, NULL, 0);
+@@ -8376,6 +8570,8 @@ static int decl0(int l, int is_for_loop_
+                     if (sym->type.t == VT_VOID)
+                         sym->type = int_type;
+                 }
++                if (type.ref->f.func_type == FUNC_OLD)
++                    old_func_params(type.ref, sym_find(v));
+ 
+                 /* apply post-declaraton attributes */
+                 merge_funcattr(&type.ref->f, &ad.f);
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -1401,6 +1401,8 @@ ST_FUNC void label_pop(Sym **ptop, Sym *
+     Sym *s, *s1;
+     for(s = *ptop; s != slast; s = s1) {
+         s1 = s->prev;
++        if ((nocode_wanted & TYPE_ONLY) && s->r != LABEL_GONE)
++            s->r = LABEL_DEFINED; /* it will be when parsed again */
+         if (s->r == LABEL_DECLARED) {
+             tcc_warning("label '%s' declared but not used", get_tok_str(s->v, NULL));
+         } else if (s->r == LABEL_FORWARD) {
+@@ -3651,7 +3653,7 @@ static void tcc_predefs(CString *cstr)
+ #elif defined TCC_TARGET_ARM
+     "typedef char*__builtin_va_list;\n"
+     "#define _tcc_alignof(type) ((int)&((struct{char c;type x;}*)0)->x)\n"
+-    "#define _tcc_align(addr,type) (((unsigned)addr+_tcc_alignof(type)-1)&~(_tcc_alignof(type)-1))\n"
++    "#define _tcc_align(addr,type) (((unsigned)addr+7*(_tcc_alignof(type)>4))&~(7*(_tcc_alignof(type)>4)))\n"
+     "#define __builtin_va_start(ap,last) (ap=((char*)&(last))+((sizeof(last)+3)&~3))\n"
+     "#define __builtin_va_arg(ap,type) (ap=(void*)((_tcc_align(ap,type)+sizeof(type)+3)&~3),*(type*)(ap-((sizeof(type)+3)&~3)))\n"
+ #elif defined TCC_TARGET_ARM64
+--- a/x86_64-gen.c
++++ b/x86_64-gen.c
+@@ -1128,10 +1128,12 @@ static X86_64_Mode classify_x86_64_arg(C
+     } else {
+         size = type_size(ty, &align);
+         *psize = (size + 7) & ~7;
+-        *palign = (align + 7) & ~7;
++        *palign = align > 8 ? 16 : 8;
+     
+         if (size > 16) {
+             mode = x86_64_mode_memory;
++        } else if (!size) {
++            mode = x86_64_mode_none;
+         } else {
+             mode = classify_x86_64_inner(ty);
+             switch (mode) {
+@@ -1458,6 +1460,9 @@ void gfunc_prolog(Sym *func_sym)
+             stack_arg:
+                 seen_stack_size = ((seen_stack_size + align - 1) & -align) + size;
+                 break;
++
++            case x86_64_mode_none:
++                break;
+                 
+             case x86_64_mode_integer:
+                 if (seen_reg_num + reg_count > REGN)
+@@ -2068,7 +2073,7 @@ void gen_cvt_ftof(int t)
+             o(0x5a0f); /* cvtps2pd */
+             o(0xc0 + REG_VALUE(vtop->r)*9);
+         } else if (tbt == VT_LDOUBLE) {
+-            save_reg(RC_ST0);
++            save_reg(TREG_ST0);
+             /* movss %xmm0,-0x10(%rsp) */
+             o(0x110ff3);
+             o(0x44 + REG_VALUE(vtop->r)*8);
+@@ -2084,7 +2089,7 @@ void gen_cvt_ftof(int t)
+             o(0x5a0f66); /* cvtpd2ps */
+             o(0xc0 + REG_VALUE(vtop->r)*9);
+         } else if (tbt == VT_LDOUBLE) {
+-            save_reg(RC_ST0);
++            save_reg(TREG_ST0);
+             /* movsd %xmm0,-0x10(%rsp) */
+             o(0x110ff2);
+             o(0x44 + REG_VALUE(vtop->r)*8);
