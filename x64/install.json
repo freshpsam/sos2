@@ -1,0 +1,30 @@
+{
+  "release": "2026-12-26 16:38 e5cfc5e",
+  "board": "x64",
+  "wifi_firmware": false,
+  "wifi_profile": false,
+  "first_install": "a first install requires a new empty SOS2 partition on a GPT SATA disk and its existing EFI system partition. Back up the disk and follow docs/x64.md for preparation and boot setup. Verify both downloads and put them in the same directory. Never write the image to a whole disk or an existing installation.",
+  "flash": [
+    "xz -dk sos2-partition.img.xz",
+    "make build/host/install-pc",
+    "sudo build/host/install-pc IMAGE_DIR NEW_PARTITION MOUNTED_ESP  # check only"
+  ],
+  "files": {
+    "sos2-partition.img.xz": {
+      "bytes": 36468784,
+      "sha256": "72f99c9cba325f77960b8cd25489cb974ba58ae2e5981143eb8b9cc8cf623206"
+    },
+    "SOS2X64.EFI": {
+      "bytes": 13312,
+      "sha256": "9a91647f3bd4a2509f42320ddb0e57a216a29ca2a6418b8a85c41ac354a979da"
+    },
+    "rtwn-notices.txt": {
+      "bytes": 3009,
+      "sha256": "235ce3f95f522afe9a0e160b0c9160347d6a9ead249ff21cff5e0801ca318d64"
+    },
+    "sos2-x64.update": {
+      "bytes": 38813696,
+      "sha256": "7cb171f9e05a53f5636e446ed2f337555134bca8db20d375a039d76a996bbe33"
+    }
+  }
+}
