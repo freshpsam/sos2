@@ -1,0 +1,27 @@
+{
+  "release": "2026-12-28 10:55 2ea8d32 jit",
+  "board": "lge-hammerhead",
+  "wifi_firmware": true,
+  "wifi_profile": false,
+  "first_install": "a fresh installation replaces all existing userdata. Back up your files and verify the image hashes before flashing.",
+  "flash": [
+    "fastboot erase userdata",
+    "fastboot flash userdata userdata.img",
+    "fastboot flash boot flash-boot.img",
+    "fastboot reboot"
+  ],
+  "files": {
+    "flash-boot.img": {
+      "bytes": 22790144,
+      "sha256": "438161ef7b7315cedf1e2d0159d889e176ced62151e503bcc72c365303c67f0b"
+    },
+    "sos2-nexus5.update": {
+      "bytes": 22794240,
+      "sha256": "8306a7ad5b686c2a9db61b82d7ff78fe7f7824b5a36a1e3732c4f1d5ae30f1ce"
+    },
+    "userdata.img": {
+      "bytes": 2097152,
+      "sha256": "1f6cf46c356100edf3e7b4060f57cff48d5a639f694a14d5cae0c9e8ed6d80a0"
+    }
+  }
+}

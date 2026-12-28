@@ -1,0 +1,27 @@
+{
+  "release": "2026-12-28 10:55 2ea8d32 jit",
+  "board": "redmi2-wt88047",
+  "wifi_firmware": true,
+  "wifi_profile": false,
+  "first_install": "a fresh installation replaces all existing userdata. Back up your files and verify the image hashes before flashing.",
+  "flash": [
+    "fastboot erase userdata",
+    "fastboot flash userdata userdata.img",
+    "fastboot flash boot flash-boot.img",
+    "fastboot reboot"
+  ],
+  "files": {
+    "flash-boot.img": {
+      "bytes": 23842816,
+      "sha256": "174d367bac62c0f501a741fbfe39a780112eaf0533db68f6ce27429332381061"
+    },
+    "sos2-redmi2.update": {
+      "bytes": 23846912,
+      "sha256": "952fa816eca2e051a6f7c9ed2eef1cd2e77ee6ec5116608c4a41e4beefadf2e4"
+    },
+    "userdata.img": {
+      "bytes": 2097152,
+      "sha256": "1f6cf46c356100edf3e7b4060f57cff48d5a639f694a14d5cae0c9e8ed6d80a0"
+    }
+  }
+}

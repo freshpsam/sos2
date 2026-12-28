@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SOS2</title>
+<h1>SOS2 for the Redmi 2</h1>
+<p>Release 2026-12-28 10:55 2ea8d32 jit. Use Update to install <a href="redmi2/sos2-redmi2.update">sos2-redmi2.update</a>.</p>
+<p>A fresh installation replaces all existing userdata. Back up your files and verify the image hashes before flashing.</p>
+<pre>fastboot erase userdata
+fastboot flash userdata userdata.img
+fastboot flash boot flash-boot.img
+fastboot reboot</pre>
+<table>
+<tr><th>File</th><th>Bytes</th><th>SHA-256</th></tr>
+<tr><td><a href="redmi2/flash-boot.img">flash-boot.img</a></td><td>23,842,816</td><td><code>174d367bac62c0f501a741fbfe39a780112eaf0533db68f6ce27429332381061</code></td></tr>
+<tr><td><a href="redmi2/sos2-redmi2.update">sos2-redmi2.update</a></td><td>23,846,912</td><td><code>952fa816eca2e051a6f7c9ed2eef1cd2e77ee6ec5116608c4a41e4beefadf2e4</code></td></tr>
+<tr><td><a href="redmi2/userdata.img">userdata.img</a></td><td>2,097,152</td><td><code>1f6cf46c356100edf3e7b4060f57cff48d5a639f694a14d5cae0c9e8ed6d80a0</code></td></tr>
+</table>
+<p><a href="redmi2/install.json">install.json</a> lists the same.</p>
+<h1>SOS2 for the Galaxy Tab A7 Lite</h1>
+<p>Release 2026-12-28 10:56 2ea8d32. Use Update to install <a href="gta7lite/sos2-gta7lite.update">sos2-gta7lite.update</a>.</p>
+<p>A fresh installation replaces all existing userdata. Back up your files and verify the image hashes before flashing.</p>
+<pre>heimdall flash --vbmeta vbmeta-disabled.img --userdata userdata.img --boot flash-boot.img</pre>
+<table>
+<tr><th>File</th><th>Bytes</th><th>SHA-256</th></tr>
+<tr><td><a href="gta7lite/flash-boot.img">flash-boot.img</a></td><td>28,690,448</td><td><code>b42ea9982b122bf8ec33128c6b88e44300564e54137dc2367a077e1eaf3f7f9c</code></td></tr>
+<tr><td><a href="gta7lite/sos2-gta7lite.update">sos2-gta7lite.update</a></td><td>28,696,576</td><td><code>e79513af7763b6c13c1ac7a3a9e31c48004c8d13fbb362c094e2529d3a35c05e</code></td></tr>
+<tr><td><a href="gta7lite/userdata.img">userdata.img</a></td><td>2,097,152</td><td><code>1f6cf46c356100edf3e7b4060f57cff48d5a639f694a14d5cae0c9e8ed6d80a0</code></td></tr>
+<tr><td><a href="gta7lite/vbmeta-disabled.img">vbmeta-disabled.img</a></td><td>7,424</td><td><code>d18ca382818e56e17db429bbf27dfc057624b5c19c81d1259134cdccc49e8e06</code></td></tr>
+</table>
+<p><a href="gta7lite/install.json">install.json</a> lists the same.</p>
+<h1>SOS2 for the Nexus 5</h1>
+<p>Release 2026-12-28 10:55 2ea8d32 jit. Use Update to install <a href="nexus5/sos2-nexus5.update">sos2-nexus5.update</a>.</p>
+<p>A fresh installation replaces all existing userdata. Back up your files and verify the image hashes before flashing.</p>
+<pre>fastboot erase userdata
+fastboot flash userdata userdata.img
+fastboot flash boot flash-boot.img
+fastboot reboot</pre>
+<table>
+<tr><th>File</th><th>Bytes</th><th>SHA-256</th></tr>
+<tr><td><a href="nexus5/flash-boot.img">flash-boot.img</a></td><td>22,790,144</td><td><code>438161ef7b7315cedf1e2d0159d889e176ced62151e503bcc72c365303c67f0b</code></td></tr>
+<tr><td><a href="nexus5/sos2-nexus5.update">sos2-nexus5.update</a></td><td>22,794,240</td><td><code>8306a7ad5b686c2a9db61b82d7ff78fe7f7824b5a36a1e3732c4f1d5ae30f1ce</code></td></tr>
+<tr><td><a href="nexus5/userdata.img">userdata.img</a></td><td>2,097,152</td><td><code>1f6cf46c356100edf3e7b4060f57cff48d5a639f694a14d5cae0c9e8ed6d80a0</code></td></tr>
+</table>
+<p><a href="nexus5/install.json">install.json</a> lists the same.</p>
+<h1>SOS2 for the PC</h1>
+<p>Release 2026-12-28 10:58 2ea8d32. Use Update to install <a href="x64/sos2-x64.update">sos2-x64.update</a>.</p>
+<p>A first install requires a new empty SOS2 partition on a GPT SATA disk and its existing EFI system partition. Back up the disk and follow docs/x64.md for preparation and boot setup. Verify both downloads and put them in the same directory. Never write the image to a whole disk or an existing installation.</p>
+<pre>xz -dk sos2-partition.img.xz
+make build/host/install-pc
+sudo build/host/install-pc IMAGE_DIR NEW_PARTITION MOUNTED_ESP  # check only</pre>
+<table>
+<tr><th>File</th><th>Bytes</th><th>SHA-256</th></tr>
+<tr><td><a href="x64/sos2-partition.img.xz">sos2-partition.img.xz</a></td><td>36,506,428</td><td><code>f0d81fda195bfb10d2371f02f19c4e762f4f3204541e2dc8ca08b1ccca576cfc</code></td></tr>
+<tr><td><a href="x64/SOS2X64.EFI">SOS2X64.EFI</a></td><td>13,312</td><td><code>9a91647f3bd4a2509f42320ddb0e57a216a29ca2a6418b8a85c41ac354a979da</code></td></tr>
+<tr><td><a href="x64/rtwn-notices.txt">rtwn-notices.txt</a></td><td>3,009</td><td><code>235ce3f95f522afe9a0e160b0c9160347d6a9ead249ff21cff5e0801ca318d64</code></td></tr>
+<tr><td><a href="x64/sos2-x64.update">sos2-x64.update</a></td><td>38,850,560</td><td><code>7b902b2fcd55a90c4ec9baea07bdf7fc938c3bfe9d4cd0627762a1b2d3737b42</code></td></tr>
+</table>
+<p><a href="x64/install.json">install.json</a> lists the same.</p>
+<h1>SOS2 for the v86 emulator</h1>
+<p>Release 2026-12-28 10:59 2ea8d32.</p>
+<p>It starts in a web browser: under Setup on https://copy.sh/v86/, give sos2-x86.bzimage as the kernel image (bzImage), sos2-x86.initrd as the initrd and, to keep apps and data, sos2-x86-data.img, uncompressed, as the hard disk image; set the memory to 2048 MB and turn ACPI on. Before leaving, save the disk with Get hard disk image and start from that file next time. Build apps in Shell. Replace the system with new files from here (docs/x86.md):</p>
+<pre>xz -dk sos2-x86-data.img.xz</pre>
+<table>
+<tr><th>File</th><th>Bytes</th><th>SHA-256</th></tr>
+<tr><td><a href="x86/sos2-x86.bzimage">sos2-x86.bzimage</a></td><td>376,656</td><td><code>be17e6dccfe5cb11ad4ae628f1c2e8a471be67e676373247670b6a4960bbded8</code></td></tr>
+<tr><td><a href="x86/sos2-x86.initrd">sos2-x86.initrd</a></td><td>32,021,370</td><td><code>d9879fc340818b98d6ca4284400ae8543aa04dbdc29f30acfe11d7ff817b55f9</code></td></tr>
+<tr><td><a href="x86/sos2-x86-data.img.xz">sos2-x86-data.img.xz</a></td><td>30,344</td><td><code>aa1b7f1fbccb5141390d752013410b8a1b8d26ab9ef23f62718af7905726f898</code></td></tr>
+</table>
+<p><a href="x86/install.json">install.json</a> lists the same.</p>
+</html>
