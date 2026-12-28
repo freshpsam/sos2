@@ -1,0 +1,7 @@
+// KmacKeyGenParams and KmacImportParams of Web Crypto's modern algorithms.
+// https://wicg.github.io/webcrypto-modern-algos/#dfn-KmacKeyGenParams
+[
+    ImplementedAs=CryptoAlgorithmKmacKeyParamsInit
+] dictionary KmacKeyParams : CryptoAlgorithmParameters {
+    [EnforceRange] unsigned long length;
+};

@@ -1,0 +1,2 @@
+// https://wicg.github.io/observable/#callbackdef-catchcallback
+callback CatchCallback = any (any value);

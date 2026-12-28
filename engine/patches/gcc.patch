@@ -1,0 +1,48 @@
+libstdc++ for SOS2, whose cross compiler reports no threads.
+
+- Threads are the SDK's pthreads.
+- TLS: Newlib's branch declares it for RTEMS alone. SOS2 has it
+  (sdk/runtime/threads.c). Without it every std::call_once, done or not,
+  locks one global mutex and builds a std::function: 1-2% of YouTube's main
+  thread on the Nexus 5.
+- The libraries go to the sysroot's lib, where links look first, never to a
+  multilib directory beside it: x86's compiler, gcc -m32, would name ../lib32,
+  leaving links the distro's 32-bit libstdc++ for glibc.
+
+--- a/libstdc++-v3/configure
++++ b/libstdc++-v3/configure
+@@ -15958,7 +15958,7 @@ $as_echo "$enable_libstdcxx_pch" >&6; }
+ 
+   { $as_echo "$as_me:${as_lineno-$LINENO}: checking for thread model used by GCC" >&5
+ $as_echo_n "checking for thread model used by GCC... " >&6; }
+-  target_thread_file=`$CXX -v 2>&1 | sed -n 's/^Thread model: //p'`
++  target_thread_file=posix # SOS2 native pthreads
+   { $as_echo "$as_me:${as_lineno-$LINENO}: result: $target_thread_file" >&5
+ $as_echo "$target_thread_file" >&6; }
+ 
+@@ -28574,6 +28574,7 @@ _ACEOF
+     $as_echo "#define HAVE_ICONV 1" >>confdefs.h
+ 
+     $as_echo "#define HAVE_MEMALIGN 1" >>confdefs.h
++    $as_echo "#define HAVE_TLS 1" >>confdefs.h # SOS2 TLS
+ 
+ 
+     case "${target}" in
+@@ -52072,7 +52073,7 @@ ac_compiler_gnu=$ac_cv_cxx_compiler_gnu
+   CXXFLAGS="$CXXFLAGS -fno-exceptions \
+ 	-I${toplevel_srcdir}/libgcc -I${toplevel_builddir}/libgcc"
+ 
+-  target_thread_file=`$CXX -v 2>&1 | sed -n 's/^Thread model: //p'`
++  target_thread_file=posix # SOS2 native pthreads
+   case $target_thread_file in
+     posix)
+       CXXFLAGS="$CXXFLAGS -DSUPPORTS_WEAK -DGTHREAD_USE_WEAK -D_PTHREADS"
+@@ -55622,7 +55623,7 @@ fi
+       glibcxx_toolexecdir='${libdir}/gcc/${host_alias}'
+       glibcxx_toolexeclibdir='${libdir}'
+     fi
+-    multi_os_directory=`$CXX -print-multi-os-directory`
++    multi_os_directory=. # SOS2: the sysroot's own lib
+     case $multi_os_directory in
+       .) ;; # Avoid trailing /.
+       *) glibcxx_toolexeclibdir=$glibcxx_toolexeclibdir/$multi_os_directory ;;

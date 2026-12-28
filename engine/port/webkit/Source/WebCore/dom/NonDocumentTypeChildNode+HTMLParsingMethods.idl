@@ -1,0 +1,19 @@
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#html-parsing-methods
+[
+    ImplementedBy=HTMLParsingMethods
+] partial interface mixin NonDocumentTypeChildNode {
+    [CEReactions=Needed] undefined beforeHTML(DOMString html, optional SetHTMLOptions options = {});
+    [CEReactions=Needed] undefined afterHTML(DOMString html, optional SetHTMLOptions options = {});
+    [CEReactions=Needed] undefined replaceWithHTML(DOMString html, optional SetHTMLOptions options = {});
+    [CEReactions=Needed] undefined beforeHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+    [CEReactions=Needed] undefined afterHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+    [CEReactions=Needed] undefined replaceWithHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#html-streaming-methods
+    [NewObject, CallWith=RelevantGlobalObject] WritableStream streamBeforeHTML(optional SetHTMLOptions options = {});
+    [NewObject, CallWith=RelevantGlobalObject] WritableStream streamAfterHTML(optional SetHTMLOptions options = {});
+    [CEReactions=Needed, NewObject, CallWith=RelevantGlobalObject] WritableStream streamReplaceWithHTML(optional SetHTMLOptions options = {});
+    [NewObject, CallWith=RelevantGlobalObject] WritableStream streamBeforeHTMLUnsafe(optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+    [NewObject, CallWith=RelevantGlobalObject] WritableStream streamAfterHTMLUnsafe(optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+    [CEReactions=Needed, NewObject, CallWith=RelevantGlobalObject] WritableStream streamReplaceWithHTMLUnsafe(optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+};

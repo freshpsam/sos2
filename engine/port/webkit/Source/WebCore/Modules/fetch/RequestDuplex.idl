@@ -1,0 +1,4 @@
+// https://fetch.spec.whatwg.org/#enumdef-requestduplex
+enum RequestDuplex {
+  "half"
+};

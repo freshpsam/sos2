@@ -1,0 +1,5 @@
+// https://wicg.github.io/sanitizer-api/#dictdef-sethtmloptions
+// Without the Sanitizer interface: a configuration or "default".
+dictionary SetHTMLOptions {
+    (SanitizerConfig or DOMString) sanitizer;
+};

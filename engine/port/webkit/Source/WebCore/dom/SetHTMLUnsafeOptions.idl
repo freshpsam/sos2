@@ -1,0 +1,8 @@
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#sethtmlunsafeoptions
+[
+    JSGenerateToJSObject,
+    JSGenerateToNativeObject
+] dictionary SetHTMLUnsafeOptions {
+    (SanitizerConfig or DOMString) sanitizer;
+    boolean runScripts = false;
+};

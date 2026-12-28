@@ -1,0 +1,11 @@
+// https://github.com/whatwg/websockets/pull/48 (WebSocketStream, tentative)
+
+[
+    EnabledBySetting=WebSocketEnabled,
+    Exposed=(Window,Worker)
+] interface WebSocketError : DOMException {
+    constructor(optional DOMString message = "", optional WebSocketCloseInfo init = {});
+
+    readonly attribute unsigned short? closeCode;
+    readonly attribute USVString reason;
+};

@@ -1,0 +1,56 @@
+# What a C app built in Shell can call: the SDK's interfaces and this subset of
+# Newlib and POSIX. engine/shell.py keeps these functions in the app runtime
+# (app.c), with EGL, OpenGL ES and all of sos2.h, sos2/terminal.h, sos2/gles.h and
+# sos2/graphics.h. A line [architecture] starts what one alone needs.
+malloc free calloc realloc posix_memalign
+memcpy memmove memset memcmp memchr memrchr strlen strnlen
+strcpy strncpy strcmp strncmp strcasecmp strncasecmp
+strchr strrchr strstr strcat strncat strdup strndup
+atoi strtol strtoul strtoll strtoull strtod strtof strtoimax strtoumax
+abs imaxabs imaxdiv qsort bsearch rand srand
+open read write pread pwrite close lseek stat fstat lstat access
+mkdir rmdir unlink rename remove fsync ftruncate fcntl realpath statvfs
+dup dup2 isatty fileno fopen freopen fclose fread fwrite fseek ftell fflush
+fgets fputs fgetc fputc getchar putchar getc putc puts ungetc
+printf fprintf sprintf snprintf vprintf vfprintf vsprintf vsnprintf
+scanf fscanf sscanf vscanf vfscanf vsscanf
+feof ferror clearerr perror strerror setbuf setvbuf
+opendir readdir closedir getcwd chdir
+time clock clock_gettime clock_getres nanosleep usleep sleep gettimeofday
+gmtime localtime mktime strftime difftime
+getentropy getpid sysconf mmap munmap mprotect madvise
+inet_pton htonl ntohl htons ntohs
+pthread_create pthread_join pthread_detach pthread_exit pthread_self pthread_equal pthread_once
+pthread_attr_init pthread_attr_destroy pthread_attr_setstacksize pthread_attr_getstacksize
+pthread_attr_setdetachstate pthread_attr_getdetachstate
+pthread_mutex_init pthread_mutex_destroy pthread_mutex_lock pthread_mutex_trylock
+pthread_mutex_timedlock pthread_mutex_unlock
+pthread_mutexattr_init pthread_mutexattr_destroy pthread_mutexattr_settype pthread_mutexattr_gettype
+pthread_cond_init pthread_cond_destroy pthread_cond_wait pthread_cond_timedwait
+pthread_cond_signal pthread_cond_broadcast
+pthread_condattr_init pthread_condattr_destroy pthread_condattr_setclock pthread_condattr_getclock
+pthread_rwlock_init pthread_rwlock_destroy pthread_rwlock_rdlock pthread_rwlock_tryrdlock
+pthread_rwlock_wrlock pthread_rwlock_trywrlock pthread_rwlock_unlock
+pthread_key_create pthread_key_delete pthread_getspecific pthread_setspecific
+sched_yield
+sqrt sqrtf sin sinf cos cosf tan tanf asin asinf acos acosf atan2 atan2f
+pow powf log logf exp expf floor floorf ceil ceilf round roundf fabs fabsf fmod fmodf hypot hypotf
+_ctype_ isalnum isalpha isblank iscntrl isdigit isgraph islower isprint ispunct isspace isupper isxdigit tolower toupper
+exit atexit abort __errno __getreent __assert_func __srget_r __swbuf_r
+
+# What TinyCC calls for arithmetic, conversions, and starting and copying values.
+[arm32]
+__aeabi_idiv __aeabi_uidiv __aeabi_idivmod __aeabi_uidivmod __aeabi_ldivmod __aeabi_uldivmod
+__aeabi_llsl __aeabi_llsr __aeabi_lasr
+__aeabi_f2lz __aeabi_d2lz __aeabi_f2ulz __aeabi_d2ulz __aeabi_l2f __aeabi_l2d __aeabi_ul2f __aeabi_ul2d
+__aeabi_memset __aeabi_memcpy __aeabi_memmove __aeabi_memmove4 __aeabi_memmove8
+[arm64]
+# A long double has 128 bits, so libgcc does its arithmetic.
+__addtf3 __subtf3 __multf3 __divtf3 __eqtf2 __netf2 __lttf2 __letf2 __gttf2 __getf2
+__extendsftf2 __extenddftf2 __trunctfsf2 __trunctfdf2 __fixtfsi __fixtfdi __fixunstfsi __fixunstfdi
+__floatsitf __floatditf __floatunsitf __floatunditf
+[x64]
+__va_arg __fixunsdfdi __fixunssfdi __fixunsxfdi __floatundidf __floatundisf __floatundixf
+[x86]
+__divdi3 __moddi3 __udivdi3 __umoddi3 __ashldi3 __lshrdi3 __ashrdi3
+__fixdfdi __fixsfdi __fixxfdi __fixunsdfdi __fixunssfdi __fixunsxfdi __floatundidf __floatundisf __floatundixf

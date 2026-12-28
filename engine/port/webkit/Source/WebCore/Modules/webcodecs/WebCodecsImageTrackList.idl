@@ -1,0 +1,15 @@
+// https://w3c.github.io/webcodecs/#imagetracklist-interface
+[
+    Conditional=WEB_CODECS,
+    EnabledBySetting=WebCodecsVideoEnabled,
+    Exposed=(Window,DedicatedWorker),
+    InterfaceName=ImageTrackList,
+    SecureContext,
+] interface WebCodecsImageTrackList {
+    getter WebCodecsImageTrack (unsigned long index);
+
+    readonly attribute Promise<undefined> ready;
+    readonly attribute unsigned long length;
+    readonly attribute long selectedIndex;
+    readonly attribute WebCodecsImageTrack? selectedTrack;
+};

@@ -1,0 +1,16 @@
+ARM32's enums are as small as their values, but the converters return byte
+counts as an xmlCharEncError, which cut them off at 128 bytes and more. A large
+value makes this enum an int on every target.
+
+--- a/include/libxml/encoding.h
++++ b/include/libxml/encoding.h
+@@ -40,7 +40,8 @@ typedef enum {
+     XML_ENC_ERR_INTERNAL    = -1,
+     XML_ENC_ERR_INPUT       = -2,
+     XML_ENC_ERR_SPACE       = -3,
+-    XML_ENC_ERR_MEMORY      = -4
++    XML_ENC_ERR_MEMORY      = -4,
++    XML_ENC_ERR_INT_SIZE    = 0x7fffffff
+ } xmlCharEncError;
+ 
+ /*

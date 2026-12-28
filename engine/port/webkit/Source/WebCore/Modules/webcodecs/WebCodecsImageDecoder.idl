@@ -1,0 +1,46 @@
+// https://w3c.github.io/webcodecs/#imagedecoder-interface
+[
+    ActiveDOMObject,
+    Conditional=WEB_CODECS,
+    EnabledBySetting=WebCodecsVideoEnabled,
+    Exposed=(Window,DedicatedWorker),
+    InterfaceName=ImageDecoder,
+    SecureContext,
+] interface WebCodecsImageDecoder {
+    [CallWith=CurrentScriptExecutionContext] constructor(WebCodecsImageDecoderInit init);
+
+    readonly attribute DOMString type;
+    readonly attribute boolean complete;
+    readonly attribute Promise<undefined> completed;
+    readonly attribute WebCodecsImageTrackList tracks;
+
+    Promise<WebCodecsImageDecodeResult> decode(optional WebCodecsImageDecodeOptions options = {});
+    undefined reset();
+    undefined close();
+
+    static Promise<boolean> isTypeSupported(DOMString type);
+};
+
+// colorSpaceConversion, desiredWidth, desiredHeight and preferAnimation are not supported.
+[
+    Conditional=WEB_CODECS,
+] dictionary WebCodecsImageDecoderInit {
+    required DOMString type;
+    required ([AllowShared] ArrayBufferView or [AllowShared] ArrayBuffer or ReadableStream) data;
+    sequence<ArrayBuffer> transfer = [];
+};
+
+// Frames are only returned once complete, so completeFramesOnly has no effect.
+[
+    Conditional=WEB_CODECS,
+] dictionary WebCodecsImageDecodeOptions {
+    [EnforceRange] unsigned long frameIndex = 0;
+};
+
+[
+    Conditional=WEB_CODECS,
+    JSGenerateToJSObject,
+] dictionary WebCodecsImageDecodeResult {
+    required WebCodecsVideoFrame image;
+    required boolean complete;
+};

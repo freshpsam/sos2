@@ -1,0 +1,17 @@
+{
+  "release": "merge_pr_65919",
+  "repository": "https://github.com/web-platform-tests/wpt.git",
+  "commit": "742664426f1052a36f1de4065b1f0f9e52e83330",
+  "manifests": [
+    {
+      "name": "MANIFEST.json.gz",
+      "url": "https://github.com/web-platform-tests/wpt/releases/download/merge_pr_65919/MANIFEST-742664426f1052a36f1de4065b1f0f9e52e83330.json.gz",
+      "sha256": "e5964e07e9743ea2177596baa22880882ac4abd13f5503e7c003b25559f77c21"
+    },
+    {
+      "name": "WEB_FEATURES_MANIFEST.json.gz",
+      "url": "https://github.com/web-platform-tests/wpt/releases/download/merge_pr_65919/WEB_FEATURES_MANIFEST-742664426f1052a36f1de4065b1f0f9e52e83330.json.gz",
+      "sha256": "a9c0aac3699ab5ca2c7540fda9ca347d7f11d5f27dfa2ca3812cf96526458eea"
+    }
+  ]
+}

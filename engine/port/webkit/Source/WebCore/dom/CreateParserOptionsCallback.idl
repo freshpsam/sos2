@@ -1,0 +1,2 @@
+// https://w3c.github.io/trusted-types/dist/spec/#callbackdef-createparseroptionscallback
+callback CreateParserOptionsCallback = SetHTMLUnsafeOptions? (SetHTMLUnsafeOptions options, any... arguments);
